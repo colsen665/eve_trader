@@ -1,0 +1,26 @@
+# 10. Deliver anywhere in a buy order's range
+
+- Status: Accepted
+- Date: 2026-11-30
+- Chosen by: user; gate distance on the full graph: plan
+
+## Context
+A buy order with a range can be filled from any station within it, in the same region. A shorter
+haul can therefore end well before the order's own station.
+
+## Decision
+- Every NPC station that passes the destination filter is a possible delivery point. Its book is all
+  the buy orders that reach it.
+- Range in jumps is the gate distance on the full stargate graph, whatever the security, limited to
+  the order's region.
+- Deals that fill the same buy orders from the same source station are one row, the best by the
+  sort key. Its details list the other delivery stations.
+
+## Consequences
+- More pairs to compare than with the orders' own stations. ADR 0012 covers that.
+- Whether the game counts jumps through another region towards a range is **unverified**. TODO has
+  the check.
+
+## Alternatives
+- Only stations that hold a buy order of their own: less to compute, and misses shorter hauls.
+- Only the order's own station.

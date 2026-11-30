@@ -1,0 +1,557 @@
+//! A client for EVE Online's ESI: caching, rate limits, retries, and parallel pages.
+
+pub mod cache;
+pub mod error;
+mod limits;
+pub mod markets;
+pub mod retry;
+#[cfg(test)]
+pub(crate) mod test_server;
+
+pub use limits::Budget;
+
+use cache::{Cache, Entry, Meta};
+pub use error::EsiError;
+use limits::{Limits, route_of};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, IF_NONE_MATCH};
+use reqwest::{Method, StatusCode};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+const DEFAULT_BASE_URL: &str = "https://esi.evetech.net";
+
+/// How long a response without an `Expires` header counts as current.
+const DEFAULT_LIFETIME: i64 = 60;
+
+/// What the program tells ESI and CCP's static data server it is. It carries no contact until the
+/// project has a public repository (ADR 0017).
+pub const USER_AGENT: &str = concat!("eve_trader/", env!("CARGO_PKG_VERSION"));
+
+/// Counters of one client's requests.
+#[derive(Debug, Clone, Default)]
+pub struct ClientStats {
+    pub in_flight: usize,
+    pub waiting: usize,
+    /// The older error limit: errors left in the window, and seconds until it resets.
+    pub errors_left: Option<(u32, u32)>,
+    /// The rate-limit group with the least of its budget left.
+    pub budget: Option<Budget>,
+    /// Responses with a body, and answers that the cached one is still current.
+    pub fetched: u64,
+    pub not_modified: u64,
+    pub cache_hits: u64,
+    pub errors: u64,
+    pub retries: u64,
+    /// The sum of `X-Ratelimit-Used`.
+    pub tokens: u64,
+    /// Bytes of bodies, after decompression.
+    pub bytes: u64,
+}
+
+/// Receives the client's log lines.
+pub type LogSink = Arc<dyn Fn(String) + Send + Sync>;
+
+pub struct EsiConfig {
+    pub base_url: String,
+    pub timeout: Duration,
+    pub cache_dir: Option<PathBuf>,
+    /// Asks ESI even when the cached response is current.
+    pub expire: bool,
+    /// How long past its expiry a cached response is still used without asking ESI.
+    pub cache_grace: Duration,
+    pub max_inflight: usize,
+    pub log: Option<LogSink>,
+}
+
+impl Default for EsiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: DEFAULT_BASE_URL.to_string(),
+            timeout: Duration::from_secs(30),
+            cache_dir: None,
+            expire: false,
+            cache_grace: Duration::ZERO,
+            max_inflight: 4,
+            log: None,
+        }
+    }
+}
+
+/// Whether a cached response that is still current may answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    Cached,
+    /// Ask ESI, sending the cached response's ETag.
+    Revalidate,
+}
+
+/// One page of a paginated endpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page<T> {
+    pub number: u32,
+    pub items: Vec<T>,
+    /// How many pages the endpoint said it has. 0 when ESI says this page does not exist.
+    pub pages: u32,
+    /// `Last-Modified` in unix seconds. Pages that differ are from different snapshots.
+    pub modified: Option<i64>,
+}
+
+/// A response: a body, or that the cached one is still current.
+enum Answer {
+    Body(Entry),
+    NotModified(Meta),
+}
+
+pub struct EsiClient {
+    http: reqwest::Client,
+    config: EsiConfig,
+    cache: Option<Cache>,
+    stats: Arc<Mutex<ClientStats>>,
+    permits: Semaphore,
+    limits: Limits,
+}
+
+/// Adds one to a counter of the stats until dropped.
+struct Counted(Arc<Mutex<ClientStats>>, fn(&mut ClientStats) -> &mut usize);
+
+impl Counted {
+    fn new(stats: &Arc<Mutex<ClientStats>>, field: fn(&mut ClientStats) -> &mut usize) -> Self {
+        *field(&mut stats.lock().unwrap()) += 1;
+        Self(stats.clone(), field)
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        *(self.1)(&mut self.0.lock().unwrap()) -= 1;
+    }
+}
+
+pub fn unix_now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+impl EsiClient {
+    pub fn new(config: EsiConfig) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(config.timeout)
+            .user_agent(USER_AGENT)
+            .build()
+            .expect("failed to build the HTTP client");
+        Self {
+            http,
+            cache: config.cache_dir.clone().map(Cache::new),
+            permits: Semaphore::new(config.max_inflight.max(1)),
+            stats: Arc::default(),
+            limits: Limits::default(),
+            config,
+        }
+    }
+
+    pub fn stats(&self) -> ClientStats {
+        let mut stats = self.stats.lock().unwrap().clone();
+        stats.budget = self.limits.tightest();
+        stats
+    }
+
+    fn log(&self, line: String) {
+        if let Some(sink) = &self.config.log {
+            sink(line);
+        }
+    }
+
+    fn count(&self, change: impl FnOnce(&mut ClientStats)) {
+        change(&mut self.stats.lock().unwrap());
+    }
+
+    fn url(&self, path: &str, query: &[(&str, String)]) -> Result<url::Url, EsiError> {
+        let mut url = url::Url::parse(&format!("{}/{}", self.config.base_url, path))?;
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        Ok(url)
+    }
+
+    /// GET a single document.
+    pub async fn get<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        freshness: Freshness,
+    ) -> Result<T, EsiError> {
+        let entry = self.entry(&self.url(path, query)?, freshness).await?;
+        Ok(serde_json::from_slice(&entry.body)?)
+    }
+
+    /// POST a document and read the answer. Neither is cached.
+    pub async fn post<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T, EsiError> {
+        let body = serde_json::to_vec(body)?;
+        let url = self.url(path, &[])?;
+        match self.send(Method::POST, &url, Some(body), None).await? {
+            Answer::Body(entry) => Ok(serde_json::from_slice(&entry.body)?),
+            Answer::NotModified(_) => Err(EsiError::UnexpectedNotModified),
+        }
+    }
+
+    /// GET one page. ESI answers 404 past the last page, which is an empty page with a count of 0
+    /// for page 2 and later. For page 1 it is an error: the endpoint itself is missing.
+    pub async fn page<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        number: u32,
+        freshness: Freshness,
+    ) -> Result<Page<T>, EsiError> {
+        let mut query = query.to_vec();
+        query.push(("page", number.to_string()));
+        match self.entry(&self.url(path, &query)?, freshness).await {
+            Ok(entry) => Ok(Page {
+                number,
+                items: serde_json::from_slice(&entry.body)?,
+                pages: entry.meta.pages.unwrap_or(1),
+                modified: entry.meta.modified,
+            }),
+            Err(error) if error.is_not_found() && number > 1 => Ok(Page {
+                number,
+                items: Vec::new(),
+                pages: 0,
+                modified: None,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// GET several pages of one endpoint in parallel, each reported as it arrives. The client's own
+    /// limit decides how many are in flight. Returns them in page order.
+    pub async fn pages<T: DeserializeOwned + Send + 'static>(
+        self: &Arc<Self>,
+        path: &str,
+        query: &[(&str, String)],
+        numbers: impl IntoIterator<Item = u32>,
+        freshness: Freshness,
+        mut on_page: impl FnMut(),
+    ) -> Vec<(u32, Result<Page<T>, EsiError>)> {
+        let query: Vec<(String, String)> = query
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.clone()))
+            .collect();
+        let mut tasks = JoinSet::new();
+        let mut number_of = std::collections::HashMap::new();
+        for number in numbers {
+            let (client, path, query) = (self.clone(), path.to_string(), query.clone());
+            let task = tasks.spawn(async move {
+                let query: Vec<(&str, String)> = query
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.clone()))
+                    .collect();
+                client.page(&path, &query, number, freshness).await
+            });
+            number_of.insert(task.id(), number);
+        }
+        let mut results = Vec::with_capacity(number_of.len());
+        while let Some(joined) = tasks.join_next_with_id().await {
+            on_page();
+            match joined {
+                Ok((id, result)) => results.push((number_of[&id], result)),
+                Err(failure) => results.push((
+                    number_of[&failure.id()],
+                    Err(EsiError::Task(failure.to_string())),
+                )),
+            }
+        }
+        results.sort_by_key(|(number, _)| *number);
+        results
+    }
+
+    /// The response for a URL, from the cache when it is current, else from ESI.
+    async fn entry(&self, url: &url::Url, freshness: Freshness) -> Result<Entry, EsiError> {
+        let key = cache::key_of(url);
+        let cached = match &self.cache {
+            Some(cache) => cache.read(&key).await,
+            None => None,
+        };
+        if let Some(entry) = &cached
+            && freshness == Freshness::Cached
+            && !self.config.expire
+            && unix_now() < entry.meta.expires + self.config.cache_grace.as_secs() as i64
+        {
+            self.count(|stats| stats.cache_hits += 1);
+            return Ok(cached.expect("checked above"));
+        }
+
+        let etag = cached.as_ref().and_then(|entry| entry.meta.etag.clone());
+        let answer = self.send(Method::GET, url, None, etag.as_deref()).await;
+        let entry = match (answer, cached) {
+            (Ok(Answer::Body(entry)), _) => entry,
+            // The body is the cached one. Headers the 304 left out keep their cached value.
+            (Ok(Answer::NotModified(meta)), Some(cached)) => Entry {
+                meta: Meta {
+                    etag: meta.etag.or(cached.meta.etag),
+                    modified: meta.modified.or(cached.meta.modified),
+                    pages: meta.pages.or(cached.meta.pages),
+                    expires: meta.expires,
+                },
+                body: cached.body,
+            },
+            (Ok(Answer::NotModified(_)), None) => return Err(EsiError::UnexpectedNotModified),
+            (Err(error), _) => return Err(error),
+        };
+        // The body is in hand, so a cache that cannot take it costs the next run a fetch rather
+        // than costing this one the result.
+        if let Some(cache) = &self.cache
+            && let Err(error) = cache.write(&key, entry.clone()).await
+        {
+            self.log(format!("[CACHE WRITE FAILED] {}: {error}", url.path()));
+        }
+        Ok(entry)
+    }
+
+    /// Sends a request until it is answered, retrying what can be retried, and counts the outcome.
+    async fn send(
+        &self,
+        method: Method,
+        url: &url::Url,
+        body: Option<Vec<u8>>,
+        etag: Option<&str>,
+    ) -> Result<Answer, EsiError> {
+        let answer = self.send_uncounted(method, url, body, etag).await;
+        self.count(|stats| match &answer {
+            Ok(Answer::Body(entry)) => {
+                stats.fetched += 1;
+                stats.bytes += entry.body.len() as u64;
+            }
+            Ok(Answer::NotModified(_)) => stats.not_modified += 1,
+            Err(_) => stats.errors += 1,
+        });
+        answer
+    }
+
+    async fn send_uncounted(
+        &self,
+        method: Method,
+        url: &url::Url,
+        body: Option<Vec<u8>>,
+        etag: Option<&str>,
+    ) -> Result<Answer, EsiError> {
+        let route = route_of(method.as_str(), url.path());
+        let mut attempt = 0u32;
+        let mut refused = 0u32;
+        loop {
+            let waiting = Counted::new(&self.stats, |stats| &mut stats.waiting);
+            let (permit, _gate) = self.turn(&route).await;
+            drop(waiting);
+            let in_flight = Counted::new(&self.stats, |stats| &mut stats.in_flight);
+
+            let mut request = self
+                .http
+                .request(method.clone(), url.clone())
+                .header(ACCEPT, "application/json");
+            if let Some(etag) = etag {
+                request = request.header(IF_NONE_MATCH, etag);
+            }
+            if let Some(body) = &body {
+                request = request
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(body.clone());
+            }
+            let response = match request.send().await {
+                Ok(response) => response,
+                // Nothing arrived: a timeout, a reset, or no connection.
+                Err(error) => {
+                    drop((in_flight, permit));
+                    self.back_off(&mut attempt, EsiError::Http(error)).await?;
+                    continue;
+                }
+            };
+            let status = response.status();
+            let headers = response.headers().clone();
+            self.limits.record(&route, &headers);
+            if let Some(used) = number(&headers, "x-ratelimit-used") {
+                self.count(|stats| stats.tokens += used);
+            }
+            let errors_left = number(&headers, "x-esi-error-limit-remain");
+            let resets_in = number(&headers, "x-esi-error-limit-reset");
+            if let (Some(remain), Some(reset)) = (errors_left, resets_in) {
+                self.count(|stats| stats.errors_left = Some((remain as u32, reset as u32)));
+                // With no errors left, ESI answers everything with 420 until the window resets.
+                // A response that succeeded is kept, since its body is valid.
+                if remain == 0 {
+                    if self.limits.hold(reset) {
+                        self.log(format!(
+                            "[ERROR LIMIT] no errors left in ESI's window; holding requests for {}s",
+                            reset + 1
+                        ));
+                    }
+                    if !status.is_success() && status != StatusCode::NOT_MODIFIED {
+                        return Err(EsiError::RateLimit {
+                            remain: 0,
+                            reset: reset as u32,
+                        });
+                    }
+                }
+            }
+
+            if status == StatusCode::NOT_MODIFIED {
+                return Ok(Answer::NotModified(meta(&headers)));
+            }
+            if status.is_success() {
+                match response.bytes().await {
+                    Ok(body) => {
+                        return Ok(Answer::Body(Entry {
+                            meta: meta(&headers),
+                            body: body.to_vec(),
+                        }));
+                    }
+                    // The connection broke partway through the body.
+                    Err(error) => {
+                        drop((in_flight, permit));
+                        self.back_off(&mut attempt, EsiError::Http(error)).await?;
+                        continue;
+                    }
+                }
+            }
+
+            // The group's budget is spent. ESI says when enough of it is back in Retry-After, so
+            // everything not yet sent waits that long. A 429 without the header comes from deeper
+            // in the game server, and only this request backs off.
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                if refused >= retry::MAX_RATE_LIMIT_RETRIES {
+                    let message = response.text().await.unwrap_or_default();
+                    return Err(EsiError::Esi {
+                        status: 429,
+                        message,
+                    });
+                }
+                drop((in_flight, permit));
+                self.count(|stats| stats.retries += 1);
+                match number(&headers, "retry-after") {
+                    Some(seconds) => {
+                        if self.limits.hold(seconds) {
+                            self.log(format!(
+                                "[RATE LIMIT] ESI answered 429 on {}; holding requests for {}s",
+                                url.path(),
+                                seconds + 1
+                            ));
+                        }
+                    }
+                    None => tokio::time::sleep(retry::backoff_delay(refused)).await,
+                }
+                refused += 1;
+                continue;
+            }
+
+            if status.as_u16() == 420 || status.is_server_error() {
+                drop((in_flight, permit));
+                let error = EsiError::Throttle {
+                    status: status.as_u16(),
+                };
+                self.back_off(&mut attempt, error).await?;
+                continue;
+            }
+
+            let message = response.text().await.unwrap_or_default();
+            return Err(EsiError::Esi {
+                status: status.as_u16(),
+                message,
+            });
+        }
+    }
+
+    /// Waits out the backoff of one more attempt, or returns `error` when there are none left.
+    async fn back_off(&self, attempt: &mut u32, error: EsiError) -> Result<(), EsiError> {
+        if *attempt >= retry::MAX_RETRIES {
+            return Err(error);
+        }
+        self.count(|stats| stats.retries += 1);
+        tokio::time::sleep(retry::backoff_delay(*attempt)).await;
+        *attempt += 1;
+        Ok(())
+    }
+
+    /// Waits until a request on `route` may be sent.
+    ///
+    /// While the route's group is low on budget its requests go one at a time: each holds the
+    /// group's gate until its answer is in, so when a hold ends one request finds out whether the
+    /// budget is back, instead of every waiting one at once. The hold is checked again with the
+    /// gate and a permit in hand, since another response may have started one meanwhile.
+    async fn turn(
+        &self,
+        route: &str,
+    ) -> (
+        tokio::sync::SemaphorePermit<'_>,
+        Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) {
+        loop {
+            self.limits.wait_for_hold().await;
+            let gate = match self.limits.low_gate(route) {
+                Some(gate) => Some(gate.lock_owned().await),
+                None => None,
+            };
+            if self.limits.held_until().is_some() {
+                continue;
+            }
+            // A request that waited for the gate may find the budget back, and then is not paced.
+            if let Some(line) = self.limits.pace(route).await {
+                self.log(line);
+            }
+            let permit = self
+                .permits
+                .acquire()
+                .await
+                .expect("the semaphore is never closed");
+            if self.limits.held_until().is_some() {
+                continue;
+            }
+            // The budget can turn low while this request waits for a permit. Without a gate it
+            // goes round again to take one, rather than adding to the requests in flight.
+            if gate.is_none() && self.limits.low_gate(route).is_some() {
+                continue;
+            }
+            return (permit, gate);
+        }
+    }
+}
+
+fn text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+fn number(headers: &HeaderMap, name: &str) -> Option<u64> {
+    text(headers, name)?.trim().parse().ok()
+}
+
+/// An HTTP date in unix seconds.
+fn date(headers: &HeaderMap, name: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc2822(text(headers, name)?)
+        .ok()
+        .map(|time| time.timestamp())
+}
+
+fn meta(headers: &HeaderMap) -> Meta {
+    // The lifetime is taken between two of the server's times, so a local clock that is off does
+    // not make responses look current or expired.
+    let now = unix_now();
+    let lifetime = date(headers, "expires")
+        .map_or(DEFAULT_LIFETIME, |expires| {
+            expires - date(headers, "date").unwrap_or(now)
+        })
+        .max(0);
+    Meta {
+        etag: text(headers, "etag").map(str::to_string),
+        modified: date(headers, "last-modified"),
+        expires: now + lifetime,
+        pages: number(headers, "x-pages").map(|pages| pages as u32),
+    }
+}
+
+#[cfg(test)]
+mod tests;

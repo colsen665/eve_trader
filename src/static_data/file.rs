@@ -1,0 +1,60 @@
+//! The one file kept in the data directory, extracted from the static data export.
+
+use super::StaticDataError;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+const FILE: &str = "static_data.json";
+
+/// Raised when a stored field changes meaning, so an older file is downloaded again.
+pub(super) const VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct TypeRow {
+    pub(super) id: i32,
+    pub(super) name: String,
+    /// Packaged, in m³.
+    pub(super) volume: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct DataFile {
+    pub(super) version: u32,
+    /// Id and name.
+    pub(super) regions: Vec<(i32, String)>,
+    /// Id, name, true security, and region.
+    pub(super) systems: Vec<(i32, String, f64, i32)>,
+    /// Both directions of every stargate connection.
+    pub(super) gates: Vec<(i32, i32)>,
+    /// Id and system.
+    pub(super) stations: Vec<(i64, i32)>,
+    pub(super) types: Vec<TypeRow>,
+}
+
+pub(super) fn path(data: &Path) -> PathBuf {
+    data.join(FILE)
+}
+
+/// The file under `data`, or `None` when it has to be downloaded: it is missing, damaged, or from
+/// a build with another layout.
+pub(super) fn read(data: &Path) -> Option<DataFile> {
+    let text = std::fs::read_to_string(path(data)).ok()?;
+    let file: DataFile = serde_json::from_str(&text).ok()?;
+    (file.version == VERSION).then_some(file)
+}
+
+pub(super) fn write(data: &Path, file: &DataFile) -> Result<(), StaticDataError> {
+    let path = path(data);
+    let text = serde_json::to_string(file).map_err(|source| StaticDataError::Json {
+        path: path.clone(),
+        source,
+    })?;
+    let io = |source| StaticDataError::Io {
+        path: path.clone(),
+        source,
+    };
+    std::fs::create_dir_all(data).map_err(io)?;
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&temp, text).map_err(io)?;
+    std::fs::rename(&temp, &path).map_err(io)
+}
