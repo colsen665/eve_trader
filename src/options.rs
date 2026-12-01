@@ -1,11 +1,12 @@
-//! What to search for, read from the command line.
+//! What to search for, as text from the command line or the view's forms, and what it means.
 
 use crate::cli::Args;
 use crate::deals::steady::BidFilter;
 use crate::deals::{Limits, Params, SortKey, sales_tax};
-use crate::format::parse_amount;
+use crate::format::{parse_amount, parse_whole};
 use crate::market::query::{Place, Query, parse_floor, parse_security};
 use crate::static_data::StaticData;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Options {
@@ -18,111 +19,292 @@ pub const DEFAULT_MIN_PROFIT: f64 = 1e6;
 
 const DEFAULT_DEPTH: usize = 10;
 
+/// The most deals that are listed.
+const MOST_DEPTH: u64 = 1000;
+
+/// One thing that can be set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Field {
+    From,
+    To,
+    FromSecurity,
+    ToSecurity,
+    RouteSecurity,
+    Cargo,
+    Budget,
+    Collateral,
+    MinProfit,
+    MinRoi,
+    Sort,
+    Accounting,
+    MinVolume,
+    MaxSpread,
+    MinImbalance,
+    MaxJumps,
+    Depth,
+    SkipBids,
+    MinBids,
+    Structures,
+    HideFlagged,
+}
+
+impl Field {
+    /// In the order mistakes are reported.
+    pub const ALL: [Self; 21] = [
+        Self::From,
+        Self::To,
+        Self::FromSecurity,
+        Self::ToSecurity,
+        Self::RouteSecurity,
+        Self::Cargo,
+        Self::Budget,
+        Self::Collateral,
+        Self::MinProfit,
+        Self::MinRoi,
+        Self::Sort,
+        Self::Accounting,
+        Self::MinVolume,
+        Self::MaxSpread,
+        Self::MinImbalance,
+        Self::MaxJumps,
+        Self::Depth,
+        Self::SkipBids,
+        Self::MinBids,
+        Self::Structures,
+        Self::HideFlagged,
+    ];
+
+    /// Its option on the command line.
+    pub fn option(self) -> &'static str {
+        match self {
+            Self::From => "--from",
+            Self::To => "--to",
+            Self::FromSecurity => "--from-security",
+            Self::ToSecurity => "--to-security",
+            Self::RouteSecurity => "--route-security",
+            Self::Cargo => "--cargo",
+            Self::Budget => "--budget",
+            Self::Collateral => "--collateral",
+            Self::MinProfit => "--min-profit",
+            Self::MinRoi => "--min-roi",
+            Self::Sort => "--sort",
+            Self::Accounting => "--accounting",
+            Self::MinVolume => "--min-volume",
+            Self::MaxSpread => "--max-spread",
+            Self::MinImbalance => "--min-imbalance",
+            Self::MaxJumps => "--max-jumps",
+            Self::Depth => "--depth",
+            Self::SkipBids => "--skip-bids",
+            Self::MinBids => "--min-bids",
+            Self::Structures => "--structures",
+            Self::HideFlagged => "--hide-flagged",
+        }
+    }
+
+    /// Whether it is either set or not, and has no text of its own.
+    pub fn is_flag(self) -> bool {
+        matches!(self, Self::Structures | Self::HideFlagged)
+    }
+}
+
+/// The text of every field that is set. A flag that is set has an empty text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Settings(BTreeMap<Field, String>);
+
+impl Settings {
+    /// Those given on the command line.
+    pub fn from_args(args: &Args) -> Self {
+        let given = |field: Field| match field.is_flag() {
+            true => args.has(field.option()).then(String::new),
+            false => args.value(field.option()).map(str::to_string),
+        };
+        Self(
+            Field::ALL
+                .into_iter()
+                .filter_map(|field| Some((field, given(field)?)))
+                .collect(),
+        )
+    }
+
+    pub fn get(&self, field: Field) -> Option<&str> {
+        self.0.get(&field).map(String::as_str)
+    }
+
+    pub fn has(&self, field: Field) -> bool {
+        self.0.contains_key(&field)
+    }
+
+    /// Sets a field, or with `None` leaves it at its default.
+    pub fn set(&mut self, field: Field, text: Option<&str>) {
+        match text {
+            Some(text) => self.0.insert(field, text.to_string()),
+            None => self.0.remove(&field),
+        };
+    }
+
+    pub fn set_flag(&mut self, field: Field, on: bool) {
+        self.set(field, on.then_some(""));
+    }
+
+    /// These settings, and those of `under` for every field not set here.
+    #[must_use]
+    pub fn over(mut self, under: Self) -> Self {
+        for (field, text) in under.0 {
+            self.0.entry(field).or_insert(text);
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Problem {
+    Invalid(String),
+    /// It takes something else, which is named.
+    Takes(String),
+    Missing,
+}
+
+/// What is wrong with a field's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mistake {
+    pub field: Field,
+    problem: Problem,
+}
+
+impl Mistake {
+    /// For the command line, where the option is named.
+    pub fn with_option(&self) -> String {
+        let name = self.field.option();
+        match &self.problem {
+            Problem::Invalid(text) => format!("{name}: {text}"),
+            Problem::Takes(what) => format!("{name} takes {what}"),
+            Problem::Missing => format!("{name} is needed, such as {name} 60k"),
+        }
+    }
+
+    /// For a form, where the text is beside its field.
+    pub fn message(&self) -> String {
+        match &self.problem {
+            Problem::Invalid(text) => text.clone(),
+            Problem::Takes(what) => format!("takes {what}"),
+            Problem::Missing => "is needed, such as 60k".to_string(),
+        }
+    }
+}
+
 impl Options {
     /// Reads every option, or says everything that is wrong. A hold's size is needed only where
     /// deals are searched for.
     pub fn read(args: &Args, statics: &StaticData, needs_cargo: bool) -> Result<Self, Vec<String>> {
-        let mut query = Query::default();
-        let mut params = Params {
-            limits: Limits {
-                cargo: f64::INFINITY,
-                budget: f64::INFINITY,
-                collateral: f64::INFINITY,
+        Self::parse(&Settings::from_args(args), statics, needs_cargo)
+            .map_err(|mistakes| mistakes.iter().map(Mistake::with_option).collect())
+    }
+
+    /// Reads every field that is set, or says everything that is wrong.
+    pub fn parse(
+        settings: &Settings,
+        statics: &StaticData,
+        needs_cargo: bool,
+    ) -> Result<Self, Vec<Mistake>> {
+        let mut options = Self {
+            query: Query::default(),
+            params: Params {
+                limits: Limits {
+                    cargo: f64::INFINITY,
+                    budget: f64::INFINITY,
+                    collateral: f64::INFINITY,
+                },
+                tax: sales_tax(0),
+                min_profit: DEFAULT_MIN_PROFIT,
+                min_roi: 0.0,
+                sort: SortKey::default(),
+                depth: DEFAULT_DEPTH,
+                hide_flagged: false,
+                bids: BidFilter::default(),
             },
-            tax: sales_tax(0),
-            min_profit: DEFAULT_MIN_PROFIT,
-            min_roi: 0.0,
-            sort: SortKey::default(),
-            depth: DEFAULT_DEPTH,
-            hide_flagged: args.has("--hide-flagged"),
-            bids: BidFilter::default(),
         };
-        let mut errors = Vec::new();
-        let mut read = |name: &str, set: &mut dyn FnMut(&str) -> Result<(), String>| {
-            if let Some(Err(error)) = args.value(name).map(set) {
-                errors.push(format!("{name}: {error}"));
+        let mut mistakes: Vec<Mistake> = Field::ALL
+            .into_iter()
+            .filter_map(|field| {
+                let problem = options.set(field, settings.get(field)?, statics).err()?;
+                Some(Mistake { field, problem })
+            })
+            .collect();
+        if needs_cargo && !settings.has(Field::Cargo) {
+            mistakes.push(Mistake {
+                field: Field::Cargo,
+                problem: Problem::Missing,
+            });
+        }
+        if mistakes.is_empty() {
+            Ok(options)
+        } else {
+            Err(mistakes)
+        }
+    }
+
+    fn set(&mut self, field: Field, text: &str, statics: &StaticData) -> Result<(), Problem> {
+        let Self { query, params } = self;
+        let whole = |least| parse_whole(text, least).map_err(Problem::Takes);
+        let read = match field {
+            Field::From => Place::parse(text, statics).map(|place| query.from = place),
+            Field::To => Place::parse(text, statics).map(|place| query.to = place),
+            Field::FromSecurity => parse_security(text).map(|filter| query.from_security = filter),
+            Field::ToSecurity => parse_security(text).map(|filter| query.to_security = filter),
+            Field::RouteSecurity => parse_floor(text).map(|filter| query.route_security = filter),
+            Field::Cargo => parse_amount(text).map(|m3| params.limits.cargo = m3),
+            Field::Budget => parse_amount(text).map(|isk| params.limits.budget = isk),
+            Field::Collateral => parse_amount(text).map(|isk| params.limits.collateral = isk),
+            Field::MinProfit => match text.trim() {
+                "0" => Ok(0.0),
+                text => parse_amount(text),
             }
-        };
-        read("--from", &mut |text| {
-            Place::parse(text, statics).map(|place| query.from = place)
-        });
-        read("--to", &mut |text| {
-            Place::parse(text, statics).map(|place| query.to = place)
-        });
-        read("--from-security", &mut |text| {
-            parse_security(text).map(|filter| query.from_security = filter)
-        });
-        read("--to-security", &mut |text| {
-            parse_security(text).map(|filter| query.to_security = filter)
-        });
-        read("--route-security", &mut |text| {
-            parse_floor(text).map(|filter| query.route_security = filter)
-        });
-        read("--cargo", &mut |text| {
-            parse_amount(text).map(|m3| params.limits.cargo = m3)
-        });
-        read("--budget", &mut |text| {
-            parse_amount(text).map(|isk| params.limits.budget = isk)
-        });
-        read("--collateral", &mut |text| {
-            parse_amount(text).map(|isk| params.limits.collateral = isk)
-        });
-        read("--min-profit", &mut |text| match text.trim() {
-            "0" => {
-                params.min_profit = 0.0;
-                Ok(())
-            }
-            text => parse_amount(text).map(|isk| params.min_profit = isk),
-        });
-        read("--min-roi", &mut |text| {
-            parse_amount(text.trim_end_matches('%')).map(|percent| params.min_roi = percent / 100.0)
-        });
-        read("--sort", &mut |text| {
-            SortKey::parse(text).map(|key| params.sort = key)
-        });
-        read(
-            "--accounting",
-            &mut |text| match text.trim().parse::<u8>() {
+            .map(|isk| params.min_profit = isk),
+            Field::MinRoi => parse_amount(text.trim_end_matches('%'))
+                .map(|percent| params.min_roi = percent / 100.0),
+            Field::Sort => SortKey::parse(text).map(|key| params.sort = key),
+            Field::Accounting => match text.trim().parse::<u8>() {
                 Ok(level) if level <= 5 => {
                     params.tax = sales_tax(level);
                     Ok(())
                 }
                 _ => Err(format!("'{text}' is not a level from 0 to 5")),
             },
-        );
-        read("--min-volume", &mut |text| {
-            parse_amount(text).map(|units| params.bids.min_volume = units.ceil() as u64)
-        });
-        read("--max-spread", &mut |text| {
-            percent(text, 0.0, f64::MAX).map(|most| params.bids.max_spread = Some(most))
-        });
-        read("--min-imbalance", &mut |text| {
-            percent(text, -100.0, 100.0).map(|least| params.bids.min_imbalance = Some(least))
-        });
-        for (name, least) in [
-            ("--max-jumps", 0),
-            ("--depth", 1),
-            ("--skip-bids", 0),
-            ("--min-bids", 0),
-        ] {
-            match args.whole(name, least) {
-                Ok(None) => {}
-                Ok(Some(number)) if name == "--depth" => params.depth = number.min(1000) as usize,
-                Ok(Some(number)) if name == "--skip-bids" => params.bids.skip = number as usize,
-                Ok(Some(number)) if name == "--min-bids" => params.bids.min_bids = number as usize,
-                Ok(Some(number)) => query.max_jumps = Some(number.min(10_000) as u16),
-                Err(error) => errors.push(error),
+            Field::MinVolume => {
+                parse_amount(text).map(|units| params.bids.min_volume = units.ceil() as u64)
             }
-        }
-        query.structures = args.has("--structures");
-        if needs_cargo && args.value("--cargo").is_none() {
-            errors.push("--cargo is needed, such as --cargo 60k".to_string());
-        }
-        if errors.is_empty() {
-            Ok(Self { query, params })
-        } else {
-            Err(errors)
-        }
+            Field::MaxSpread => {
+                percent(text, 0.0, f64::MAX).map(|most| params.bids.max_spread = Some(most))
+            }
+            Field::MinImbalance => {
+                percent(text, -100.0, 100.0).map(|least| params.bids.min_imbalance = Some(least))
+            }
+            Field::MaxJumps => {
+                query.max_jumps = Some(whole(0)?.min(10_000) as u16);
+                Ok(())
+            }
+            Field::Depth => {
+                params.depth = whole(1)?.min(MOST_DEPTH) as usize;
+                Ok(())
+            }
+            Field::SkipBids => {
+                params.bids.skip = whole(0)? as usize;
+                Ok(())
+            }
+            Field::MinBids => {
+                params.bids.min_bids = whole(0)? as usize;
+                Ok(())
+            }
+            Field::Structures => {
+                query.structures = true;
+                Ok(())
+            }
+            Field::HideFlagged => {
+                params.hide_flagged = true;
+                Ok(())
+            }
+        };
+        read.map_err(Problem::Invalid)
     }
 }
 
@@ -266,5 +448,65 @@ mod tests {
             "0",
         ]);
         assert_eq!(errors.unwrap_err().len(), 5, "and the missing cargo");
+    }
+
+    #[test]
+    fn the_least_of_a_whole_number_is_accepted() {
+        for (name, least) in [
+            ("--max-jumps", "0"),
+            ("--depth", "1"),
+            ("--skip-bids", "0"),
+            ("--min-bids", "0"),
+        ] {
+            assert!(read(&["--cargo", "1", name, least]).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn mistakes_are_worded_for_the_command_line_and_for_a_form() {
+        let errors = read(&["--max-jumps", "x", "--budget", "y", "--depth", "0"]).unwrap_err();
+        assert_eq!(
+            errors,
+            [
+                "--budget: 'y' is not an amount above zero, such as 60k, 1.5M, or 2B",
+                "--max-jumps takes a whole number of at least 0, not 'x'",
+                "--depth takes a whole number of at least 1, not '0'",
+                "--cargo is needed, such as --cargo 60k",
+            ]
+        );
+        let mut settings = Settings::default();
+        settings.set(Field::MaxJumps, Some("x"));
+        let mistakes = Options::parse(&settings, &world(&[(1, 0.9, 1)], &[]), true).unwrap_err();
+        let shown: Vec<_> = mistakes.iter().map(|it| (it.field, it.message())).collect();
+        let takes = "takes a whole number of at least 0, not 'x'".to_string();
+        let missing = "is needed, such as 60k".to_string();
+        assert_eq!(shown, [(Field::MaxJumps, takes), (Field::Cargo, missing)]);
+    }
+
+    #[test]
+    fn every_field_is_an_option_of_the_command_line() {
+        for field in Field::ALL {
+            let mut args = vec![field.option().to_string()];
+            if !field.is_flag() {
+                args.push("1".to_string());
+            }
+            let settings = Settings::from_args(&Args::parse(args).unwrap());
+            let expected = if field.is_flag() { "" } else { "1" };
+            assert_eq!(settings.get(field), Some(expected), "{field:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_set_goes_over_what_is_not() {
+        let mut over = Settings::default();
+        over.set(Field::From, Some("a"));
+        let mut under = Settings::default();
+        under.set(Field::From, Some("b"));
+        under.set(Field::To, Some("c"));
+        under.set_flag(Field::Structures, true);
+        let both = over.over(under);
+        assert_eq!(both.get(Field::From), Some("a"));
+        assert_eq!(both.get(Field::To), Some("c"));
+        assert!(both.has(Field::Structures));
     }
 }

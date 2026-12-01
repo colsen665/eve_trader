@@ -171,7 +171,16 @@ pub(crate) mod tests {
     /// Static data from (id, security, region) and connections. Each system has one NPC station,
     /// numbered 60,000,000 plus its ID.
     pub(crate) fn world(systems: &[(i32, f64, i32)], gates: &[(i32, i32)]) -> StaticData {
-        let station = |id: i32| 60_000_000 + i64::from(id);
+        crowded_world(systems, gates, 1)
+    }
+
+    /// The same with several NPC stations in each system, each numbered 1000 above the one before.
+    pub(crate) fn crowded_world(
+        systems: &[(i32, f64, i32)],
+        gates: &[(i32, i32)],
+        stations: i64,
+    ) -> StaticData {
+        let station = |id: i32, number: i64| 60_000_000 + i64::from(id) + 1000 * number;
         let systems_json: Vec<_> = systems
             .iter()
             .map(|(id, security, region)| {
@@ -184,7 +193,10 @@ pub(crate) mod tests {
             .map(|id| serde_json::json!([id, format!("R{id}")]))
             .collect();
         let gates: Vec<(i32, i32)> = gates.iter().flat_map(|&(a, b)| [(a, b), (b, a)]).collect();
-        let stations: Vec<_> = systems.iter().map(|s| (station(s.0), s.0)).collect();
+        let stations: Vec<_> = systems
+            .iter()
+            .flat_map(|s| (0..stations).map(move |number| (station(s.0, number), s.0)))
+            .collect();
         let types: Vec<_> = (1..=9)
             .map(|id| serde_json::json!({"id": id, "name": format!("T{id}"), "volume": 1.0}))
             .collect();

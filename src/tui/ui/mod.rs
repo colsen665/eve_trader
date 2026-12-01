@@ -1,0 +1,297 @@
+//! Drawing the view. Nothing here changes the state: `draw` returns how it was laid out.
+
+mod details;
+mod forms;
+mod order;
+mod popups;
+mod progress;
+mod table;
+mod text;
+
+#[cfg(test)]
+mod tests;
+
+use super::app::{App, Job, Layout, Overlay, Pane};
+use super::form::FormKind;
+use super::row::{Results, Row, State};
+use crate::deals::SortKey;
+use crate::deals::steady::BidFilter;
+use crate::esi::{Budget, ClientStats};
+use crate::format::{age, format_number, short};
+use crate::options::{Field, Settings};
+use crate::static_data::StaticData;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout as Split, Rect};
+use ratatui::style::Style;
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use text::{cut, distinct, tail, wrap, wrap_parts};
+
+pub(super) const MIN_WIDTH: u16 = 80;
+
+/// The thirteen filters need this much, with room for a mistake under them.
+pub(super) const MIN_HEIGHT: u16 = 24;
+
+/// What is drawn and is not part of the state.
+pub(super) struct Info<'a> {
+    pub statics: &'a StaticData,
+    pub stats: &'a ClientStats,
+    /// What is left of the group that order requests belong to.
+    pub orders_budget: Option<Budget>,
+    /// In unix seconds.
+    pub now: i64,
+}
+
+/// A row of text in one style.
+type Styled = (String, Style);
+
+pub(super) fn draw(frame: &mut Frame, app: &App, info: &Info) -> Layout {
+    let area = frame.area();
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        let text = format!(
+            "The terminal is too small: {}x{}. {MIN_WIDTH}x{MIN_HEIGHT} is needed.",
+            area.width, area.height
+        );
+        let rows = wrap(&text, usize::from(area.width), 0);
+        let lines: Vec<Line> = rows.into_iter().map(Line::from).collect();
+        frame.render_widget(Paragraph::new(lines), area);
+        return Layout::default();
+    }
+    let [body, footer] = Split::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(area);
+    let mut layout = Layout::default();
+    if app.shows_progress() {
+        progress::draw(frame, body, app, info);
+    } else if app.form.is_some() {
+        forms::draw(frame, body, app);
+    } else if let Some(results) = &app.results {
+        layout = results_screen(frame, body, app, results, info);
+    }
+    draw_footer(frame, footer, app);
+    match &app.overlay {
+        Overlay::None | Overlay::Find(_) => {}
+        Overlay::Help => layout.popup = popups::help(frame, body, app.popup_scroll),
+        Overlay::Warnings => layout.popup = popups::warnings(frame, body, app),
+        Overlay::Order(_) => layout.popup = order::draw(frame, body, app, info.now),
+    }
+    layout
+}
+
+/// The settings, the age of the data, the warnings, the table, and the details of what is selected.
+fn results_screen(
+    frame: &mut Frame,
+    area: Rect,
+    app: &App,
+    results: &Results,
+    info: &Info,
+) -> Layout {
+    let width = usize::from(area.width);
+    let mut head = vec![(cut(&places(&results.settings), width), Style::new().bold())];
+    head.push((cut(&limits(&results.settings), width), Style::new()));
+    head.push((cut(&search_line(results, info.now), width), Style::new()));
+    let bids = bids(&results.options.params.bids);
+    if !bids.is_empty() {
+        head.push((cut(&format!("Bids: {bids}"), width), Style::new().cyan()));
+    }
+    if let Some(line) = warning_line(results, width) {
+        head.push((line, Style::new().red().bold()));
+    }
+    // A short table leaves its room to the details.
+    let rows = results.rows.len().max(3) + 2;
+    let left = usize::from(area.height) - head.len();
+    let table = rows.min((left * 9).div_ceil(20)).max(5);
+    let [top, middle, bottom] = Split::vertical([
+        Constraint::Length(head.len() as u16),
+        Constraint::Length(table as u16),
+        Constraint::Min(0),
+    ])
+    .areas(area);
+    paragraph(frame, top, head);
+    let table = table::draw(frame, middle, app, results, info.now);
+    let details = details::draw(frame, bottom, app, info.now);
+    Layout {
+        table,
+        details,
+        popup: (0, 0),
+    }
+}
+
+fn paragraph(frame: &mut Frame, area: Rect, lines: Vec<Styled>) {
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|(text, style)| Line::styled(text, style))
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// A block with a title on a line above, highlighted when it has the focus.
+fn pane(title: String, focused: bool) -> Block<'static> {
+    let style = match focused {
+        true => Style::new().yellow(),
+        false => Style::new().dark_gray(),
+    };
+    Block::new()
+        .borders(Borders::TOP)
+        .border_style(style)
+        .title(format!(" {title} "))
+}
+
+fn set<'a>(settings: &'a Settings, field: Field, default: &'a str) -> &'a str {
+    settings.get(field).unwrap_or(default)
+}
+
+fn places(settings: &Settings) -> String {
+    let get = |field, default| set(settings, field, default);
+    let jumps = settings
+        .get(Field::MaxJumps)
+        .map_or(String::new(), |jumps| format!(", at most {jumps} jumps"));
+    let structures = match settings.has(Field::Structures) {
+        true => ", with structures",
+        false => "",
+    };
+    format!(
+        "{} ({}) to {} ({}), route {}{jumps}{structures}",
+        get(Field::From, "any"),
+        get(Field::FromSecurity, "0.5.."),
+        get(Field::To, "any"),
+        get(Field::ToSecurity, "0.5.."),
+        get(Field::RouteSecurity, "0.5"),
+    )
+}
+
+fn limits(settings: &Settings) -> String {
+    let get = |field, default| set(settings, field, default);
+    let limit = |field, name: &str| {
+        let text = settings.get(field);
+        text.map_or(String::new(), |text| format!(", {name} {text}"))
+    };
+    format!(
+        "{} m3{}{}, min profit {}{}, accounting {}",
+        get(Field::Cargo, "?"),
+        limit(Field::Budget, "budget"),
+        limit(Field::Collateral, "collateral"),
+        get(Field::MinProfit, "1M"),
+        limit(Field::MinRoi, "min ROI"),
+        get(Field::Accounting, "0"),
+    )
+}
+
+/// The age of the data, how much was found, and whether something is hidden.
+fn search_line(results: &Results, now: i64) -> String {
+    let data = match results.taken {
+        Some((oldest, newest)) if age(now - oldest) == age(now - newest) => {
+            format!("Data {} old", age(now - oldest))
+        }
+        Some((oldest, newest)) => {
+            format!("Data {} to {} old", age(now - newest), age(now - oldest))
+        }
+        None => "Data of unknown age".to_string(),
+    };
+    let hidden = match results.options.params.hide_flagged {
+        true => ", flagged items hidden",
+        false => "",
+    };
+    format!(
+        "{data}, {} deals of {} pairs{hidden}",
+        results.rows.len(),
+        format_number(results.pairs as f64, 0)
+    )
+}
+
+/// What is asked of the bids.
+fn bids(filter: &BidFilter) -> String {
+    let mut parts = Vec::new();
+    if filter.skip > 0 {
+        parts.push(format!("{} best skipped", filter.skip));
+    }
+    if filter.min_bids > 0 {
+        parts.push(format!("at least {}", filter.min_bids));
+    }
+    if filter.min_volume > 0 {
+        let units = format_number(filter.min_volume as f64, 0);
+        parts.push(format!("at least {units} units"));
+    }
+    if let Some(most) = filter.max_spread {
+        parts.push(format!("spread at most {most}%"));
+    }
+    if let Some(least) = filter.min_imbalance {
+        parts.push(format!("imbalance at least {least}%"));
+    }
+    parts.join(", ")
+}
+
+/// One line for all the warnings, which `w` shows in full.
+fn warning_line(results: &Results, width: usize) -> Option<String> {
+    let first = results.warnings.first()?;
+    let count = match results.warnings.len() {
+        1 => "1 warning (w)".to_string(),
+        count => format!("{count} warnings (w)"),
+    };
+    let failed = match results.failed_books {
+        0 => String::new(),
+        failed => format!(
+            ", {failed} of {} books failed or are incomplete",
+            results.books
+        ),
+    };
+    Some(cut(&format!("{count}{failed}: {first}"), width))
+}
+
+pub(super) fn sort_name(sort: SortKey) -> &'static str {
+    match sort {
+        SortKey::ProfitPerJump => "profit per jump",
+        SortKey::Profit => "profit",
+        SortKey::Roi => "ROI",
+        SortKey::ProfitPerM3 => "profit per m3",
+    }
+}
+
+fn security(tenths: i32) -> String {
+    format!("{:.1}", f64::from(tenths) / 10.0)
+}
+
+fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
+    let width = usize::from(area.width);
+    let status = match (&app.overlay, app.job, &app.status) {
+        (Overlay::Find(text), _, _) => {
+            (format!("/{}_", tail(text, width - 2)), Style::new().bold())
+        }
+        (_, Some(Job::Recheck), Some((text, false))) => {
+            let (done, total) = app.rechecking;
+            (format!("{text}, {done} of {total} in"), Style::new().cyan())
+        }
+        (_, _, Some((text, true))) => (text.clone(), Style::new().red()),
+        (_, _, Some((text, false))) => (text.clone(), Style::new().cyan()),
+        (_, _, None) => (String::new(), Style::new()),
+    };
+    let keys = match (&app.overlay, &app.form, app.job) {
+        (Overlay::Find(_), _, _) => "Enter looks  Esc closes  Ctrl-U clears",
+        (Overlay::Help | Overlay::Warnings, _, _) => {
+            "Up, Down, PgUp, PgDn scroll  any other closes"
+        }
+        (Overlay::Order(_), _, _) => {
+            "c sends the lines, without prices  Up, Down, PgUp, PgDn scroll  any other closes"
+        }
+        (_, _, Some(Job::Scan | Job::Extend)) => "Esc stops  q quits",
+        (_, Some(form), _) => match (form.kind, app.results.is_some()) {
+            (FormKind::Filters, false) => {
+                "Tab, Up, Down move  Enter runs  Ctrl-U clears  Esc or Ctrl-C quits"
+            }
+            (FormKind::Filters, true) => {
+                "Tab, Up, Down move  Enter runs  Ctrl-U clears  Esc closes"
+            }
+            (FormKind::Display, _) => {
+                "Tab, Up, Down move  Enter searches  Ctrl-U clears  Esc closes"
+            }
+        },
+        (_, None, Some(Job::Recheck)) => "Esc stops the re-check  q quits",
+        _ => "f filters v bids s/S sort F flags / find u scan r check e order ? help q quit",
+    };
+    paragraph(
+        frame,
+        area,
+        vec![
+            (cut(&status.0, width), status.1),
+            (cut(keys, width), Style::new().dark_gray()),
+        ],
+    );
+}

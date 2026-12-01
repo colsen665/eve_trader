@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod deals;
+pub mod engine;
 pub mod esi;
 pub mod format;
 pub mod graph;
@@ -10,7 +11,9 @@ pub mod names;
 pub mod options;
 pub mod paths;
 pub mod report;
+pub mod saved;
 pub mod static_data;
+pub mod tui;
 
 pub use esi::error::EsiError;
 pub use esi::{EsiClient, EsiConfig};

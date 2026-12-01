@@ -1,0 +1,1526 @@
+use super::*;
+use crate::deals::change::{Change, Figures};
+use crate::deals::flags::Flags;
+use crate::deals::tax::OwnTax;
+use crate::engine::Filter;
+use crate::engine::Step;
+use crate::esi::markets::Side;
+use crate::graph::tests::world;
+use crate::market::fetch::Progress;
+use crate::options::Options;
+use crate::tui::form::Form;
+use crate::tui::row::{Checked, Without};
+use crate::tui::test_support::{NOW, app, checked, key, letter, line, row, settings};
+use crossterm::event::KeyCode;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+fn stats() -> ClientStats {
+    ClientStats {
+        in_flight: 4,
+        waiting: 30,
+        errors_left: Some((98, 41)),
+        retries: 2,
+        ..ClientStats::default()
+    }
+}
+
+/// The screen as text, row by row, and how it was laid out.
+fn screen(app: &App, width: u16, height: u16) -> (Vec<String>, Layout) {
+    let statics = world(&[(1, 0.9, 1)], &[]);
+    let budget = Budget {
+        group: "market-order".to_string(),
+        remaining: 11_000,
+        limit: 12_000,
+        window: "15m".to_string(),
+    };
+    screen_with(app, width, height, &statics, &stats(), Some(budget))
+}
+
+fn screen_with(
+    app: &App,
+    width: u16,
+    height: u16,
+    statics: &StaticData,
+    stats: &ClientStats,
+    orders_budget: Option<Budget>,
+) -> (Vec<String>, Layout) {
+    let info = Info {
+        statics,
+        stats,
+        orders_budget,
+        now: NOW,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    let mut layout = Layout::default();
+    terminal
+        .draw(|frame| layout = draw(frame, app, &info))
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let rows = (0..height)
+        .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+        .collect();
+    (rows, layout)
+}
+
+fn text(app: &App, width: u16, height: u16) -> String {
+    screen(app, width, height).0.join("\n")
+}
+
+/// The text with every run of spaces, line breaks, and frames made one space.
+fn flat(text: &str) -> String {
+    let plain = text.replace(['│', '\n'], " ");
+    plain.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn has(text: &str, part: &str) {
+    assert!(flat(text).contains(part), "no '{part}' in:\n{text}");
+}
+
+fn has_not(text: &str, part: &str) {
+    assert!(!flat(text).contains(part), "'{part}' in:\n{text}");
+}
+
+fn first_row(app: &mut App) -> &mut Row {
+    &mut app.results.as_mut().unwrap().rows[0]
+}
+
+/// Every row of the details, joined.
+fn all_details(row: &Row, width: usize) -> String {
+    let lines = details::lines(row, width, NOW);
+    for (text, _) in &lines {
+        assert!(text.chars().count() <= width, "wider than {width}: {text}");
+    }
+    let rows: Vec<String> = lines.into_iter().map(|(text, _)| text).collect();
+    rows.join("\n")
+}
+
+const SIZES: [(u16, u16); 2] = [(80, 24), (120, 40)];
+
+#[test]
+fn the_list_shows_every_figure_of_a_deal() {
+    let mut app = app(3);
+    first_row(&mut app).deal.flags = Flags {
+        price: true,
+        new: true,
+        ..Flags::default()
+    };
+    for (width, height) in SIZES {
+        let text = text(&app, width, height);
+        has(&text, "jumps sec m3 cost profit /jump ROI flags age");
+        has(&text, "2 0.5 1.23k 200M 50.0M 25.0M 25.0% PN 1m");
+        has(&text, "2 0.5 1.23k 196M 49.0M 24.5M 25.0% 2m");
+        has(&text, "Deals by profit per jump, 1 of 3");
+        has(&text, "Data 2m to 10m old, 3 deals of 3,147 pairs");
+        has(&text, "any (0.5..) to any (0.5..), route 0.5");
+        has(&text, "60k m3, min profit 1M, accounting 0");
+        has_not(&text, "EHP");
+        has_not(&text, "warning");
+    }
+}
+
+#[test]
+fn the_settings_on_screen_are_those_of_the_deals() {
+    let mut app = app(1);
+    let results = app.results.as_mut().unwrap();
+    for (field, text) in [
+        (Field::From, "The Forge"),
+        (Field::To, "Domain"),
+        (Field::FromSecurity, "0.9.."),
+        (Field::ToSecurity, "any"),
+        (Field::RouteSecurity, "0.4"),
+        (Field::MaxJumps, "12"),
+        (Field::Budget, "2B"),
+        (Field::Collateral, "3B"),
+        (Field::MinProfit, "5M"),
+        (Field::MinRoi, "7"),
+        (Field::Accounting, "4"),
+        (Field::SkipBids, "1"),
+        (Field::MinBids, "2"),
+        (Field::MinVolume, "1500"),
+        (Field::MaxSpread, "20"),
+        (Field::MinImbalance, "-50"),
+    ] {
+        results.settings.set(field, Some(text));
+    }
+    let statics = StaticData::default();
+    results.settings.set(Field::From, None);
+    results.settings.set(Field::To, None);
+    results.settings.set_flag(Field::Structures, true);
+    results.settings.set_flag(Field::HideFlagged, true);
+    results.options = Options::parse(&results.settings, &statics, true).unwrap();
+    results.settings.set(Field::From, Some("The Forge"));
+    results.settings.set(Field::To, Some("Domain"));
+    app.settings = settings("1");
+    for (width, height) in SIZES {
+        let text = text(&app, width, height);
+        has(
+            &text,
+            "The Forge (0.9..) to Domain (any), route 0.4, at most 12 jumps, with structures",
+        );
+        has(
+            &text,
+            "60k m3, budget 2B, collateral 3B, min profit 5M, min ROI 7, accounting 4",
+        );
+        has(
+            &text,
+            "Bids: 1 best skipped, at least 2, at least 1,500 units",
+        );
+        has(&text, "flagged items hidden");
+    }
+    has(
+        &text(&app, 120, 40),
+        "spread at most 20%, imbalance at least -50%",
+    );
+}
+
+#[test]
+fn one_age_is_shown_where_all_the_data_is_of_one() {
+    let mut app = app(1);
+    let results = app.results.as_mut().unwrap();
+    results.taken = Some((NOW - 125, NOW - 121));
+    has(&text(&app, 80, 24), "Data 2m old, 1 deals");
+    app.results.as_mut().unwrap().taken = None;
+    has(&text(&app, 80, 24), "unknown age");
+}
+
+/// Where the figures of a list start and end, checked against its header on every row.
+fn check_columns(app: &App, width: u16) {
+    let (rows, layout) = screen(app, width, 40);
+    let at = rows
+        .iter()
+        .position(|row| row.contains(" jumps "))
+        .expect("a header");
+    let letters = |row: &str| row.chars().collect::<Vec<char>>();
+    let header = letters(&rows[at]);
+    // The columns end where the words of the header do.
+    let start = rows[at]
+        .find("jumps")
+        .map(|byte| rows[at][..byte].chars().count());
+    let ends: Vec<usize> = (start.unwrap()..header.len())
+        .filter(|&x| header[x] != ' ' && header.get(x + 1).is_none_or(|next| *next == ' '))
+        .collect();
+    assert_eq!(ends.len(), 9, "{}", rows[at]);
+    for (position, text) in rows[at + 1..].iter().take(layout.table).enumerate() {
+        let Some(row) = app.row_at(position) else {
+            break;
+        };
+        let shown = letters(text);
+        let mut from = start.unwrap() - 1;
+        for (figure, end) in table::figures(row, NOW).iter().zip(&ends) {
+            let cell: String = shown[from..=*end].iter().collect();
+            assert_eq!(cell.trim(), figure, "at {width}: {text}");
+            assert!(
+                figure.is_empty() || shown[*end] != ' ',
+                "not to the right at {width}: {text}"
+            );
+            from = end + 1;
+        }
+    }
+}
+
+#[test]
+fn columns_are_aligned_at_every_width() {
+    let mut app = app(12);
+    let rows = &mut app.results.as_mut().unwrap().rows;
+    rows[2].deal.profit = 3.2e12;
+    rows[3].deal.jumps = 104;
+    rows[4].route = vec![("Low".to_string(), -10)];
+    rows[5].deal.as_of = None;
+    rows[6].deal.flags = Flags {
+        price: true,
+        single: true,
+        new: true,
+        structure: true,
+    };
+    rows[7].from = "Short".to_string();
+    rows[8].from_system = "A System With A Name That Is Far Too Long".to_string();
+    rows[9].deal.cost = 1.0;
+    for width in MIN_WIDTH..=160 {
+        check_columns(&app, width);
+        let (rows, _) = screen(&app, width, 24);
+        assert!(
+            rows.iter()
+                .all(|row| row.chars().count() == usize::from(width))
+        );
+    }
+    has(&text(&app, 120, 24), "1.67M%");
+    let narrow = text(&app, 80, 24);
+    has(&narrow, "from sys");
+    has(&narrow, "From0 To0 2 0.5");
+    has(&text(&app, 160, 40), "Short To7 IV");
+}
+
+#[test]
+fn two_stations_never_look_the_same_in_the_list() {
+    let mut app = app(3);
+    let rows = &mut app.results.as_mut().unwrap().rows;
+    for (row, name) in rows.iter_mut().zip(["Assembly", "Testing", "Assembly"]) {
+        row.from = format!("Jita IV - Moon 4 - Caldari Navy Very Long {name} Plant Of The State");
+        row.to = format!("Amarr VIII - Moon 4 - Emperor Family Very Long {name} Academy");
+    }
+    for width in MIN_WIDTH..=160 {
+        let (shown, _) = screen(&app, width, 24);
+        let listed: Vec<&String> = shown.iter().filter(|row| row.contains("1.23k")).collect();
+        let start = |row: &str| {
+            row.chars()
+                .take(usize::from(width) - 60)
+                .collect::<String>()
+        };
+        let names: Vec<String> = listed.iter().map(|row| start(row)).collect();
+        let systems = shown.iter().any(|row| row.contains("from sys"));
+        assert_eq!(names.len(), 3);
+        assert_ne!(names[0], names[1], "at {width}");
+        assert_eq!(names[0] == names[2], !systems, "at {width}");
+    }
+}
+
+#[test]
+fn nothing_panics_at_any_size() {
+    let mut views: Vec<App> = vec![app(0), app(1), app(40)];
+    let mut help = app(3);
+    help.on_key(letter('?'));
+    let mut warned = app(3);
+    warned.results.as_mut().unwrap().warnings = vec!["long ".repeat(200)];
+    warned.on_key(letter('w'));
+    let mut finding = app(3);
+    finding.on_key(letter('/'));
+    let mut scanning = app(3);
+    scanning.started(Job::Scan, "Scanning".to_string(), 4);
+    for number in 0..80 {
+        scanning.push_log(format!("line {number}"));
+    }
+    let mut filters = App::new(settings("60k"));
+    filters.form.as_mut().unwrap().note = Some("note ".repeat(300));
+    let mut display = app(3);
+    display.on_key(letter('v'));
+    let mut scrolled = app(40);
+    scrolled.detail_scroll = 9999;
+    scrolled.selected = 39;
+    let mut order = app(1);
+    many_items(first_row(&mut order), 60);
+    order.on_key(letter('e'));
+    let mut order_scrolled = app(3);
+    long_names(first_row(&mut order_scrolled));
+    first_row(&mut order_scrolled).checked = Some(checked(State::Failed));
+    order_scrolled.on_key(letter('e'));
+    order_scrolled.popup_scroll = 9999;
+    views.extend([help, warned, finding, scanning, filters, display, scrolled]);
+    views.extend([order, order_scrolled]);
+    for view in &views {
+        for width in MIN_WIDTH..=160 {
+            screen(view, width, 24);
+        }
+        for width in [1, 2, 79, 80, 120, 240] {
+            for height in [1, 2, 23, 24, 25, 40, 100] {
+                screen(view, width, height);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_terminal_that_is_too_small_is_told_the_size_it_needs() {
+    let app = app(3);
+    for (width, height) in [(79, 24), (80, 23), (20, 5)] {
+        let shown = text(&app, width, height);
+        has(&shown, "too small");
+        has(&shown, "80x24");
+        has_not(&shown, "Deals");
+    }
+    has_not(&text(&app, 80, 24), "too small");
+}
+
+#[test]
+fn the_selected_deal_is_on_screen_and_marked() {
+    let mut app = app(40);
+    for selected in [0, 7, 20, 39] {
+        app.selected = selected;
+        let (rows, layout) = screen(&app, 120, 30);
+        let shown = rows
+            .iter()
+            .filter(|row| row.contains(&format!("From{selected} VIII")));
+        assert!(shown.count() >= 2, "in the list and in the details");
+        assert!(layout.table >= 5);
+    }
+    let statics = StaticData::default();
+    let info = Info {
+        statics: &statics,
+        stats: &stats(),
+        orders_budget: None,
+        now: NOW,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    app.selected = 1;
+    terminal
+        .draw(|frame| {
+            draw(frame, &app, &info);
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let reversed = |y: u16| {
+        let style = buffer[(5, y)].style();
+        style
+            .add_modifier
+            .contains(ratatui::style::Modifier::REVERSED)
+    };
+    let marked: Vec<u16> = (0..30).filter(|y| reversed(*y)).collect();
+    assert_eq!(
+        marked,
+        [6],
+        "the header, the title, the head, and the first"
+    );
+}
+
+#[test]
+fn a_list_turned_round_says_so() {
+    let mut app = app(3);
+    app.on_key(letter('S'));
+    let (rows, _) = screen(&app, 120, 30);
+    has(&rows.join("\n"), "worst of them first, 3 of 3");
+    let first = rows.iter().position(|row| row.contains("From2 VIII"));
+    let last = rows.iter().position(|row| row.contains("From0 VIII"));
+    assert!(first.unwrap() < last.unwrap());
+}
+
+#[test]
+fn every_sort_is_named() {
+    for (text, name) in [
+        ("jump", "profit per jump"),
+        ("profit", "profit"),
+        ("roi", "ROI"),
+        ("m3", "profit per m3"),
+    ] {
+        let mut app = app(1);
+        let options = &mut app.results.as_mut().unwrap().options;
+        options.params.sort = SortKey::parse(text).unwrap();
+        has(
+            &self::text(&app, 80, 24),
+            &format!("Deals by {name}, 1 of 1"),
+        );
+    }
+}
+
+fn many_items(row: &mut Row, count: i32) {
+    row.items = (0..count).map(|number| format!("Item {number}!")).collect();
+    row.deal.lines = (0..count).map(|number| line(number, 1e6)).collect();
+    for (number, line) in row.deal.lines.iter_mut().enumerate() {
+        line.units = 1_000 + number as u64;
+    }
+}
+
+/// Two items whose names differ in their last letter only, after more than any column has.
+fn long_names(row: &mut Row) {
+    let long =
+        "An Item Whose Name Is Longer Than Any Column That A Table Could Ever Have Room For Type";
+    row.items = vec![format!("{long} A"), format!("{long} B")];
+}
+
+#[test]
+fn the_details_have_every_name_in_full_at_every_width() {
+    let mut view = row(0);
+    long_names(&mut view);
+    view.others = vec![
+        "Other I - Moon 1 - A Station With A Name That Is Long Enough To Be Wrapped Here A".into(),
+        "Other I - Moon 1 - A Station With A Name That Is Long Enough To Be Wrapped Here B".into(),
+    ];
+    view.deal.others = vec![view.deal.others[0]; 2];
+    for width in 80..=160 {
+        let text = flat(&all_details(&view, width));
+        for name in [&view.from, &view.to]
+            .into_iter()
+            .chain(&view.items)
+            .chain(&view.others)
+        {
+            assert!(text.contains(name.as_str()), "{name} at {width}: {text}");
+        }
+        assert!(text.contains("From0 0.9 > Between 0.5 > To0 1.0"), "{text}");
+    }
+}
+
+#[test]
+fn every_row_of_the_details_can_be_scrolled_to() {
+    let mut app = app(1);
+    let row = first_row(&mut app);
+    many_items(row, 60);
+    for (width, height) in SIZES {
+        app.detail_scroll = 0;
+        app.focus = Pane::Details;
+        let mut seen = String::new();
+        for page in 0.. {
+            assert!(page < 50, "it never ends");
+            let (rows, layout) = screen(&app, width, height);
+            app.set_layout(layout);
+            seen.push_str(&rows.join("\n"));
+            let before = app.detail_scroll;
+            app.on_key(key(KeyCode::PageDown));
+            if app.detail_scroll == before {
+                break;
+            }
+        }
+        for number in 0..60 {
+            assert!(seen.contains(&format!("Item {number}!")), "{number}");
+        }
+        assert!(seen.contains("> To0 1.0"), "the route is last");
+        assert!(seen.contains("Other delivery places"));
+        has(&seen, "Details, rows 1 to");
+    }
+}
+
+#[test]
+fn the_items_are_listed_with_their_limits() {
+    let mut view = row(0);
+    view.deal.lines[1].flags.price = true;
+    view.route[1].1 = 4;
+    let wide = all_details(&view, 120);
+    has(&wide, "item units buy up to sell down to profit m3 flags");
+    has(&wide, "First Item 0 1,234 100.25 150.50 37.5M 617.0");
+    has(&wide, "Second Item 0 1,234 100.25 150.50 12.5M 617.0 P");
+    has(
+        &wide,
+        "Profit 50.0M (25.0M per jump), cost 200M, ROI 25.0%, sells for 250M, 1,234.0 m3",
+    );
+    has(&wide, "2 jumps, lowest security 0.4, data 1m old");
+    has(
+        &wide,
+        "Other0 I - Moon 1 - Other Station, 4 jumps, profit 25.0M",
+    );
+    // Every item has one row, with its figures under the header's.
+    let rows: Vec<&str> = wide.lines().filter(|row| row.contains("1,234 ")).collect();
+    assert_eq!(rows.len(), 2);
+    let head = wide.lines().find(|row| row.contains("buy up to")).unwrap();
+    for (name, value) in [
+        ("units", "1,234"),
+        ("buy up to", "100.25"),
+        ("down to", "150.50"),
+    ] {
+        let end = head.find(name).unwrap() + name.len();
+        for row in &rows {
+            assert_eq!(&row[end - value.len()..end], value, "{name}: {row}");
+        }
+    }
+    // Where a name leaves no room beside it, the figures are on a row of their own.
+    long_names(&mut view);
+    let narrow = all_details(&view, 80);
+    has(&narrow, "Type A 1,234 100.25 150.50 37.5M 617.0 An Item");
+}
+
+/// Half of the usual tax at Accounting 1, the level whose rates have the most digits.
+const OWN_TAX: OwnTax = OwnTax {
+    rate: 0.033375,
+    usual: 0.06675,
+    end: 1_809_907_200,
+};
+
+#[test]
+fn a_tax_that_is_not_the_usual_one_is_said() {
+    let said = "ales tax 3.3375% instead of 6.675% before 2027-05-10, unverified";
+    for width in [80, 120] {
+        let mut view = row(0);
+        has_not(&all_details(&view, width), "ales tax");
+        view.deal.own_tax = Some(OWN_TAX);
+        let lines: Vec<String> = details::lines(&view, width, NOW)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        let profit = lines.iter().position(|text| text.starts_with("Profit "));
+        assert!(
+            lines[profit.unwrap()..].contains(&format!("S{said}")),
+            "on a row of its own: {lines:?}"
+        );
+        assert_eq!(flat(&lines.join("\n")).matches(said).count(), 1);
+        view.deal.own_tax = None;
+        view.deal.others[0].own_tax = Some(OWN_TAX);
+        let other = format!("4 jumps, profit 25.0M, s{said}");
+        let text = all_details(&view, width);
+        has(&text, &other);
+        assert_eq!(flat(&text).matches(said).count(), 1);
+    }
+}
+
+#[test]
+fn the_flags_are_spelled_out() {
+    let mut view = row(0);
+    has_not(&all_details(&view, 80), "Flags");
+    view.deal.flags = Flags {
+        price: true,
+        single: true,
+        new: true,
+        structure: true,
+    };
+    has(
+        &all_details(&view, 80),
+        "Flags P1NS: a bid above 3 times the average price, a single buy order in the region, \
+         a buy order under an hour old, a player structure",
+    );
+}
+
+#[test]
+fn a_recheck_is_shown_with_what_changed() {
+    let figures = Figures {
+        units: 1_000,
+        highest_ask: 10.0,
+        lowest_bid: 20.0,
+        profit: 5e6,
+    };
+    let change = |before, after| Change {
+        type_id: 1,
+        before,
+        after,
+    };
+    let dearer = Figures {
+        units: 900,
+        highest_ask: 11.5,
+        lowest_bid: 19.0,
+        profit: 4e6,
+    };
+    let mut view = row(0);
+    view.checked = Some(Checked {
+        changes: vec![
+            ("Wheat".to_string(), change(Some(figures), Some(dearer))),
+            ("Water".to_string(), change(Some(figures), None)),
+            ("Coal".to_string(), change(None, Some(figures))),
+        ],
+        problems: vec!["Iron: the sell orders could not be fetched".to_string()],
+        ..checked(State::Changed)
+    });
+    for width in [80, 120] {
+        let text = all_details(&view, width);
+        has(&text, "Re-checked 12s ago: it changed");
+        has(
+            &text,
+            "Before: profit 50.0M, cost 200M, 1,234.0 m3. Now: profit 40.0M, cost 200M, 1,234.0 m3",
+        );
+        has(
+            &text,
+            "Wheat: units 1,000 to 900, buy up to 10.00 to 11.50, sell down to 20.00 to 19.00, \
+             profit 5.00M to 4.00M",
+        );
+        has(
+            &text,
+            "Water: no longer carried, was 1,000 units, buy up to 10.00, sell down to 20.00, profit 5.00M",
+        );
+        has(&text, "Coal: new, 1,000 units, buy up to 10.00");
+        has(&text, "! Iron: the sell orders could not be fetched");
+    }
+    // Only what differs is named.
+    let units = Figures {
+        units: 900,
+        ..figures
+    };
+    view.checked = Some(Checked {
+        changes: vec![("Wheat".to_string(), change(Some(figures), Some(units)))],
+        ..checked(State::Changed)
+    });
+    let text = all_details(&view, 120);
+    has(&text, "Wheat: units 1,000 to 900 From");
+}
+
+fn without(by: Filter, meets_minimums: bool, flags: &str) -> Option<Without> {
+    Some(Without {
+        by,
+        totals: [45e6, 210e6, 1300.0],
+        meets_minimums,
+        flags: flags.to_string(),
+    })
+}
+
+#[test]
+fn a_filtered_haul_says_by_what_and_that_its_figures_are_without_the_filters() {
+    let figures = |units| Figures {
+        units,
+        highest_ask: 10.0,
+        lowest_bid: 20.0,
+        profit: 5e6,
+    };
+    let change = Change {
+        type_id: 1,
+        before: Some(figures(5)),
+        after: Some(figures(4)),
+    };
+    for width in [80, 120] {
+        let show = |by, meets, flags: &str, changes: Vec<(String, Change)>| {
+            let mut view = row(0);
+            view.checked = Some(Checked {
+                without: without(by, meets, flags),
+                changes,
+                ..checked(State::Filtered)
+            });
+            all_details(&view, width)
+        };
+        let text = show(Filter::Flags, true, "N", Vec::new());
+        has(
+            &text,
+            "Left out by: flag toggle (F). Only without your filters: profit 45.0M, cost 210M, \
+             1,300.0 m3, flags N As it was",
+        );
+        has(
+            &text,
+            "Before: profit 50.0M, cost 200M, 1,234.0 m3. Now: nothing that your filters allow",
+        );
+        has_not(&text, "gone");
+        let text = show(Filter::Bids, true, "", Vec::new());
+        has(&text, "Left out by: bid filters (v). Only without");
+        has(
+            &text,
+            "1,300.0 m3 As it was before the re-check, and cannot be counted on now: From",
+        );
+        has_not(&text, "items, only without");
+        let text = show(Filter::Both, false, "", vec![("Wheat".into(), change)]);
+        has(&text, "Left out by: flags (F) and bids (v). Only without");
+        has(
+            &text,
+            "1,300.0 m3, which does not meet the minimum profit or ROI either",
+        );
+        has(
+            &text,
+            "What changed in its items, only without your filters: Wheat: units 5 to 4",
+        );
+    }
+}
+
+#[test]
+fn a_haul_kept_below_the_minimums_by_a_filter_says_so() {
+    let mut view = row(0);
+    view.checked = Some(Checked {
+        without: without(Filter::Bids, true, ""),
+        ..checked(State::BelowMinimum)
+    });
+    let text = all_details(&view, 80);
+    has(
+        &text,
+        "Below them because of: bid filters (v). Only without your filters: profit 45.0M",
+    );
+    has(&text, "Now: profit 40.0M");
+    has_not(&text, "As it was before");
+    view.checked = Some(checked(State::Gone));
+    has_not(&all_details(&view, 80), "without your filters");
+    has(&all_details(&view, 80), "As it was before");
+}
+
+#[test]
+fn every_outcome_of_a_recheck_is_told_apart() {
+    let cases = [
+        (State::Same, "nothing changed", "= "),
+        (State::Changed, "it changed", "* "),
+        (State::BelowMinimum, "no longer meets the minimum", "- "),
+        (
+            State::Filtered,
+            "it is still profitable, but your filters leave it out. What it was is below",
+            "f ",
+        ),
+        (State::Gone, "it is gone", "x "),
+        (State::Failed, "nothing could be fetched", "! "),
+    ];
+    for (state, said, mark) in cases {
+        let mut app = app(2);
+        first_row(&mut app).checked = Some(checked(state));
+        let (rows, _) = screen(&app, 120, 40);
+        has(&rows.join("\n"), said);
+        let listed = rows.iter().find(|row| row.contains("1.23k")).unwrap();
+        assert!(listed.starts_with(mark), "{state:?}: {listed}");
+        let other = rows.iter().filter(|row| row.contains("1.23k")).nth(1);
+        assert!(other.unwrap().starts_with("  "), "not re-checked");
+    }
+}
+
+#[test]
+fn warnings_have_a_line_of_their_own_and_a_popup() {
+    let mut app = app(3);
+    let results = app.results.as_mut().unwrap();
+    results.warnings = vec![
+        "The Forge sell orders are incomplete: 3 pages failed, the first with a long error".into(),
+        "Domain buy orders are from different snapshots".into(),
+        format!("station names could not be fetched: {}end", "x ".repeat(90)),
+    ];
+    results.failed_books = 1;
+    for (width, height) in SIZES {
+        let shown = text(&app, width, height);
+        has(
+            &shown,
+            "3 warnings (w), 1 of 2 books failed or are incomplete: The Forge",
+        );
+    }
+    app.on_key(letter('w'));
+    for (width, height) in SIZES {
+        let shown = text(&app, width, height);
+        has(&shown, "3 pages failed, the first with a long error");
+        has(&shown, "Domain buy orders are from different snapshots");
+        has(&shown, "x end");
+    }
+    app.results.as_mut().unwrap().warnings.clear();
+    app.push_log("a log line".to_string());
+    let shown = text(&app, 80, 24);
+    has(&shown, "There are no warnings");
+    has(&shown, "a log line");
+    app.on_key(key(KeyCode::Esc));
+    let results = app.results.as_mut().unwrap();
+    results.warnings = vec!["only one".to_string()];
+    results.failed_books = 0;
+    has(&text(&app, 80, 24), "1 warning (w): only one");
+}
+
+#[test]
+fn a_failed_book_does_not_look_like_an_empty_market() {
+    let mut app = app(0);
+    let empty = text(&app, 80, 24);
+    has(&empty, "No deal meets the limits");
+    has_not(&empty, "could not be fetched");
+    app.results.as_mut().unwrap().failed_books = 2;
+    let failed = text(&app, 80, 24);
+    has(
+        &failed,
+        "2 of 2 books could not be fetched in full, so deals may be missing",
+    );
+}
+
+#[test]
+fn the_filters_fit_with_their_hints_and_a_mistake() {
+    let statics = world(&[(1, 0.9, 1)], &[]);
+    let mut app = App::new(settings("60k"));
+    for (width, height) in SIZES {
+        let shown = text(&app, width, height);
+        for &field in FormKind::Filters.fields() {
+            let name = crate::tui::form::label(field);
+            has(&shown, name);
+            let hint = crate::tui::form::hint(field);
+            assert!(flat(&shown).contains(hint), "{hint} is cut at {width}");
+        }
+        has(&shown, "60k");
+        has(&shown, "[ ] no");
+    }
+    let form = app.form.as_mut().unwrap();
+    let form_settings = form_with(form, Field::To, "A Place That Is Not There At All");
+    form.set_mistakes(Options::parse(&form_settings, &statics, true).unwrap_err());
+    for (width, height) in SIZES {
+        let shown = text(&app, width, height);
+        has(
+            &shown,
+            "To: there is no region or system 'A Place That Is Not There At All'",
+        );
+        has(&shown, "… Is Not There At All_");
+    }
+    app.form.as_mut().unwrap().note = Some("The saved settings are not used".to_string());
+    has(&text(&app, 80, 24), "The saved settings are not used");
+}
+
+fn form_with(form: &mut Form, field: Field, text: &str) -> Settings {
+    form.focus = field;
+    form.clear();
+    text.chars().for_each(|letter| form.type_char(letter));
+    form.settings(&Settings::default())
+}
+
+#[test]
+fn the_focused_field_and_a_toggle_are_marked() {
+    let mut app = App::new(settings("60k"));
+    let form = app.form.as_mut().unwrap();
+    form.focus = Field::Structures;
+    form.type_char(' ');
+    let shown = text(&app, 80, 24);
+    has(&shown, "> Structures [x] yes");
+    has(&shown, "Docking is not checked");
+    has_not(&shown, "> From");
+}
+
+#[test]
+fn the_display_form_says_what_is_fetched_and_what_is_not_verified() {
+    let mut app = app(3);
+    app.on_key(letter('v'));
+    for (width, height) in SIZES {
+        let shown = text(&app, width, height);
+        for &field in FormKind::Display.fields() {
+            has(&shown, crate::tui::form::label(field));
+            has(&shown, crate::tui::form::hint(field));
+        }
+        has(&shown, "which is not verified in game");
+        has(&shown, "Those that are not in memory are fetched");
+        has_not(&shown, "Cargo");
+    }
+}
+
+fn plan(tokens: u64, remaining: u32) -> Step {
+    Step::Scan(Progress::Planned {
+        pages: tokens / 2,
+        tokens,
+        budget: Some(Budget {
+            group: "market-order".to_string(),
+            remaining,
+            limit: 12_000,
+            window: "15m".to_string(),
+        }),
+    })
+}
+
+#[test]
+fn a_scan_shows_its_pages_tokens_budget_and_errors() {
+    let mut app = App::new(settings("60k"));
+    app.started(Job::Scan, "Scanning 80 region books".to_string(), 4);
+    app.on_step(Step::Scan(Progress::Counting {
+        done: 12,
+        total: 80,
+    }));
+    for (width, height) in SIZES {
+        let shown = text(&app, width, height);
+        has(&shown, "Scanning 80 region books");
+        has(&shown, "First pages 12 of 80");
+        has(&shown, "Plan known when every first page is in");
+        has_not(&shown, "Pacing");
+    }
+    app.on_step(plan(3_074, 11_000));
+    app.on_step(Step::Scan(Progress::Fetching {
+        done: 384,
+        total: 1_537,
+    }));
+    app.on_step(Step::Scan(Progress::Again {
+        region: 1,
+        side: Side::Sell,
+        pages: 3,
+    }));
+    app.push_log("[RATE LIMIT] holding requests for 60s".to_string());
+    for (width, height) in SIZES {
+        let shown = text(&app, width, height);
+        has(&shown, "Plan 1,537 more pages, at most 3,074 tokens");
+        has(
+            &shown,
+            "Budget 11,000 of 12,000 tokens left per 15m (market-order)",
+        );
+        has(&shown, "Pacing Not needed");
+        has(&shown, "Pages 384 of 1,537, 24%");
+        has(
+            &shown,
+            "Requests 4 in flight, 30 waiting, 2 retries, 0 errors",
+        );
+        has(
+            &shown,
+            "Error limit 98 errors left, the window resets in 41 s",
+        );
+        has(
+            &shown,
+            "Refetch R1 sell: 3 pages are from an older snapshot, fetching them again",
+        );
+        has(&shown, "holding requests for 60s");
+        has(&shown, "Esc stops");
+        has_not(&shown, "Deals");
+    }
+    app.on_step(Step::Averages);
+    has(&text(&app, 80, 24), "Now Reading the average prices");
+    app.on_step(Step::Grouping);
+    has(&text(&app, 80, 24), "Now Sorting the orders");
+}
+
+#[test]
+fn a_scan_that_has_to_be_paced_says_so() {
+    let mut app = App::new(settings("60k"));
+    app.started(Job::Extend, "Fetching".to_string(), 4);
+    app.on_step(plan(3_074, 3_000));
+    has(
+        &text(&app, 80, 24),
+        "Pacing More than is left, so the scan waits",
+    );
+    let low = Budget {
+        group: "market-order".to_string(),
+        remaining: 1_199,
+        limit: 12_000,
+        window: "15m".to_string(),
+    };
+    let statics = StaticData::default();
+    let stats = ClientStats::default();
+    let show = |budget| {
+        let (rows, _) = screen_with(&app, 80, 24, &statics, &stats, budget);
+        rows.join("\n")
+    };
+    has(&show(Some(low.clone())), "requests are spaced out");
+    has_not(
+        &show(Some(Budget {
+            remaining: 1_200,
+            ..low
+        })),
+        "spaced out",
+    );
+    let unknown = show(None);
+    has(&unknown, "Budget ESI has not said yet");
+    has(&unknown, "Error limit ESI has not said");
+}
+
+#[test]
+fn pacing_is_not_judged_without_a_budget() {
+    let mut app = App::new(settings("60k"));
+    app.started(Job::Scan, "Scanning".to_string(), 4);
+    app.on_step(Step::Scan(Progress::Planned {
+        pages: 9,
+        tokens: 18,
+        budget: None,
+    }));
+    has(&text(&app, 80, 24), "Pacing Not known");
+}
+
+#[test]
+fn a_scan_with_nothing_after_its_first_pages_says_so() {
+    let mut app = App::new(settings("60k"));
+    app.started(Job::Scan, "Scanning".to_string(), 4);
+    app.on_step(plan(0, 11_000));
+    has(&text(&app, 80, 24), "Pages none to come");
+}
+
+#[test]
+fn the_newest_log_lines_are_those_that_fit() {
+    let mut app = App::new(settings("60k"));
+    app.started(Job::Scan, "Scanning".to_string(), 4);
+    for number in 0..90 {
+        app.push_log(format!("line {number}."));
+    }
+    let shown = text(&app, 80, 24);
+    has(&shown, "line 89.");
+    has_not(&shown, "line 5.");
+}
+
+#[test]
+fn the_help_has_every_key_and_the_flags() {
+    let mut app = app(3);
+    app.on_key(letter('?'));
+    let mut seen = String::new();
+    for _ in 0..6 {
+        let (rows, layout) = screen(&app, 80, 24);
+        app.set_layout(layout);
+        seen.push_str(&rows.join("\n"));
+        app.on_key(key(KeyCode::PageDown));
+    }
+    for part in [
+        "f filters",
+        "v bids",
+        "u scan",
+        "r re-check",
+        "e the selected deal's items as lines to import in multibuy. There, c sends them",
+        "Esc stop",
+        "s next sort",
+        "S turn",
+        "F leave flagged",
+        "/ look",
+        "n, N next",
+        "w the warnings",
+        "Tab to the other",
+        "Up, Down, j, k",
+        "PgUp, PgDn",
+        "q, Ctrl-C quit",
+        "not guaranteed to be the best mix",
+        "S: a player structure.",
+        "x it is gone",
+        "! nothing could be fetched. f and x stay until a re-check can fetch something.",
+        "f it is still profitable and your filters leave it out",
+    ] {
+        has(&seen, part);
+    }
+}
+
+#[test]
+fn the_footer_has_the_status_and_the_keys() {
+    let mut app = app(3);
+    let keys = "f filters v bids s/S sort F flags / find u scan r check e order ? help q quit";
+    let shown = text(&app, 80, 24);
+    has(&shown, "found");
+    has(&shown, keys);
+    for part in "/rare".chars() {
+        app.on_key(letter(part));
+    }
+    has(&text(&app, 80, 24), "/rare_");
+    app.on_key(key(KeyCode::Esc));
+    app.started(Job::Recheck, "Re-checking 2 items".to_string(), 4);
+    has(&text(&app, 80, 24), "Re-checking 2 items, 0 of 4 in");
+    app.rechecking.0 = 3;
+    has(&text(&app, 80, 24), "Re-checking 2 items, 3 of 4 in");
+}
+
+#[test]
+fn a_problem_during_a_recheck_is_not_said_with_how_far_it_is() {
+    let mut app = app(2);
+    app.results.as_mut().unwrap().rows[1].checked = Some(checked(State::Gone));
+    app.started(Job::Recheck, "Re-checking 2 items".to_string(), 4);
+    app.on_key(letter('j'));
+    app.on_key(letter('e'));
+    let (rows, _) = screen(&app, 80, 24);
+    assert_eq!(
+        rows[22].trim_end(),
+        "Not exported: a re-check found it gone, and its figures are from before it"
+    );
+}
+
+#[test]
+fn an_order_has_its_lines_at_the_left_edge_and_the_prices_beside_them() {
+    let mut view = app(3);
+    let row = first_row(&mut view);
+    row.deal.cost = 4_718_526.128;
+    row.deal.lines[0].units = 23_081;
+    row.deal.lines[0].highest_ask = 1_090.4;
+    view.on_key(letter('e'));
+    for (width, height) in SIZES {
+        let (rows, layout) = screen(&view, width, height);
+        let rows: Vec<&str> = rows.iter().map(|row| row.trim_end()).collect();
+        assert!(rows[0].starts_with(" Order, cost 4,718,526.13 ISK, orders 1m old ─"));
+        assert_eq!(rows[0].chars().count(), usize::from(width));
+        assert_eq!(rows[1], "item           units  buy up to");
+        assert_eq!(rows[2], "First Item 0   23081   1,090.40");
+        assert_eq!(rows[3], "Second Item 0   1234     100.25");
+        let keys = usize::from(height) - 1;
+        assert!(
+            rows[4..keys - 1].iter().all(|row| row.is_empty()),
+            "{rows:?}"
+        );
+        assert_eq!(
+            rows[keys],
+            "c sends the lines, without prices  Up, Down, PgUp, PgDn scroll  any other closes"
+        );
+        assert_eq!(layout.popup, (2, usize::from(height) - 5));
+        // Neither place is named, as the details are there for that.
+        let shown = rows.join("\n");
+        for part in ["From0", "To0", "Details", "Deals", "any (0.5"] {
+            has_not(&shown, part);
+        }
+    }
+    first_row(&mut view).deal.as_of = None;
+    has(&text(&view, 80, 24), "ISK, orders of unknown age ─");
+}
+
+#[test]
+fn the_order_on_screen_is_that_of_the_selected_deal() {
+    let mut app = app(5);
+    app.on_key(letter('S'));
+    app.on_key(key(KeyCode::Home));
+    app.on_key(letter('j'));
+    app.on_key(letter('e'));
+    let shown = text(&app, 80, 24);
+    has(&shown, "Order, cost 188,000,000.00 ISK, orders 4m old");
+    has(&shown, "First Item 3 1234 100.25 Second Item 3 1234 100.25");
+}
+
+/// What ends every line of an order on screen, with its header.
+fn order_ends(row: &Row) -> Vec<String> {
+    let mut cells = vec![("units".to_string(), "buy up to".to_string())];
+    let lines = row.deal.lines.iter();
+    cells.extend(lines.map(|it| (it.units.to_string(), format_number(it.highest_ask, 2))));
+    let units = cells.iter().map(|it| it.0.len()).max().unwrap();
+    let price = cells.iter().map(|it| it.1.len()).max().unwrap();
+    cells
+        .iter()
+        .map(|it| format!("  {:>units$}  {:>price$}", it.0, it.1))
+        .collect()
+}
+
+#[test]
+fn no_name_in_an_order_reaches_into_its_figures() {
+    let long = "x".repeat(50);
+    let sets: [[String; 3]; 3] = [
+        ["A", "B2", "C"].map(str::to_string),
+        // The longest name in the static data has 89 letters.
+        [1, 20, 85].map(|letters| format!("{} end", "Name ".repeat(18)[..letters].trim())),
+        // Two columns a letter, which no name in the static data has.
+        [
+            format!("{long}{long}"),
+            "漢".repeat(60),
+            format!("{long}漢漢漢漢"),
+        ],
+    ];
+    let amounts = [(1, 0.01), (23_081, 90.44), (9_999_999_999, 1.5e12)];
+    for names in &sets {
+        for &(units, price) in &amounts {
+            let mut view = app(1);
+            let row = first_row(&mut view);
+            row.items = names.to_vec();
+            row.deal.lines = vec![line(1, 3e6), line(2, 2e6), line(3, 1e6)];
+            row.deal.lines[1].units = units;
+            row.deal.lines[2].highest_ask = price;
+            let ends = order_ends(row);
+            view.on_key(letter('e'));
+            for width in MIN_WIDTH..=160 {
+                for height in [24, 40] {
+                    let (rows, _) = screen(&view, width, height);
+                    let room = usize::from(width) - ends[0].len();
+                    let columns = |text: &str| Line::raw(text).width();
+                    let widest = names.iter().map(|it| columns(it)).max().unwrap();
+                    let start = widest.max(4).min(room);
+                    let cut = names.iter().filter(|it| columns(it) > room).count();
+                    for (at, end) in ends.iter().enumerate() {
+                        // A character a column: one of two columns has an empty cell after it.
+                        let shown: Vec<char> = rows[1 + at].chars().collect();
+                        let figures: String = shown[start..].iter().collect();
+                        assert_eq!(figures.trim_end(), end.trim_end(), "at {width}");
+                        if at > 0 && columns(&names[at - 1]) <= room {
+                            let name: String = shown[..start].iter().collect();
+                            let solid = |text: &str| text.replace(' ', "");
+                            assert_eq!(solid(&name), solid(&names[at - 1]), "at {width}");
+                        }
+                    }
+                    let said = match cut {
+                        0 => String::new(),
+                        1 => "1 name is cut here with …, and c sends every name in full".into(),
+                        _ => format!(
+                            "{cut} names are cut here with …, and c sends every name in full"
+                        ),
+                    };
+                    let note = rows[usize::from(height) - 4].trim_end();
+                    assert_eq!(note, said, "at {width}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn names_that_are_cut_in_an_order_differ_and_are_sent_in_full() {
+    let mut view = app(1);
+    let row = first_row(&mut view);
+    long_names(row);
+    let sent = crate::tui::order::text(row);
+    for name in &row.items {
+        assert!(sent.contains(&format!("{name}\t1234\n")));
+    }
+    view.on_key(letter('e'));
+    let shown = text(&view, 80, 24);
+    has(
+        &shown,
+        "2 names are cut here with …, and c sends every name in full",
+    );
+    let rows: Vec<&str> = shown.lines().collect();
+    assert_ne!(rows[2], rows[3]);
+    assert!(rows[2].contains('…') && rows[3].contains('…'));
+    assert!(rows[2].ends_with("   1234     100.25"), "{}", rows[2]);
+    has_not(&text(&view, 120, 40), "…");
+}
+
+#[test]
+fn every_line_of_an_order_can_be_scrolled_to() {
+    let mut view = app(1);
+    many_items(first_row(&mut view), 60);
+    view.on_key(letter('e'));
+    for (width, height) in SIZES {
+        view.popup_scroll = 0;
+        let mut seen = std::collections::BTreeSet::new();
+        for page in 0.. {
+            assert!(page < 50, "it never ends");
+            let (rows, layout) = screen(&view, width, height);
+            view.set_layout(layout);
+            let first = view.popup_scroll;
+            let visible = usize::from(height) - 5;
+            assert_eq!(layout.popup, (60, visible));
+            let part = format!(", rows {} to {} of 60 ─", first + 1, first + visible);
+            assert!(rows[0].contains(&part), "{part}: {}", rows[0]);
+            assert!(rows[1].starts_with("item "), "the header stays");
+            for (at, row) in rows[2..2 + visible].iter().enumerate() {
+                let name = format!("Item {}! ", first + at);
+                assert!(row.starts_with(&name), "{name}: {row}");
+                let figures = format!("   {}     100.25", 1_000 + first + at);
+                assert!(row.trim_end().ends_with(&figures), "{figures}: {row}");
+                seen.insert(first + at);
+            }
+            view.on_key(key(KeyCode::PageDown));
+            if view.popup_scroll == first {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 60);
+    }
+    // All of them are sent, wherever it is scrolled to.
+    let row = view.selected_row().unwrap();
+    let sent = crate::tui::order::text(row);
+    assert_eq!(sent.lines().count(), 60);
+    assert!(sent.starts_with("Item 0!\t1000\n") && sent.ends_with("Item 59!\t1059\n"));
+}
+
+#[test]
+fn rows_are_named_only_where_an_order_does_not_fit() {
+    for (count, fits) in [(19, true), (20, false)] {
+        let mut view = app(1);
+        many_items(first_row(&mut view), count);
+        view.on_key(letter('e'));
+        let (rows, _) = screen(&view, 80, 24);
+        assert_eq!(rows[0].contains(", rows 1 to 19 of 20 ─"), !fits);
+        assert_eq!(rows[0].contains(", rows"), !fits);
+        assert!(rows[20].starts_with("Item 18! "));
+    }
+}
+
+#[test]
+fn what_was_sent_is_said_under_the_lines_without_moving_them() {
+    let mut view = app(1);
+    many_items(first_row(&mut view), 60);
+    view.on_key(letter('e'));
+    view.popup_scroll = 41;
+    for (width, height) in SIZES {
+        view.overlay = Overlay::Order(None);
+        let (before, layout) = screen(&view, width, height);
+        let sent = "Sent 60 lines to the clipboard through the terminal, which may block it";
+        view.said_of_order(sent.to_string(), false);
+        let (after, same) = screen(&view, width, height);
+        assert_eq!(layout, same);
+        let at = usize::from(height) - 3;
+        assert_eq!(before[at].trim(), "");
+        assert_eq!(after[at].trim_end(), sent);
+        assert_eq!(
+            (&before[..at], &before[at + 1..]),
+            (&after[..at], &after[at + 1..])
+        );
+        view.said_of_order("The terminal could not be written to".to_string(), true);
+        let (after, _) = screen(&view, width, height);
+        assert_eq!(after[at].trim_end(), "The terminal could not be written to");
+    }
+}
+
+#[test]
+fn an_order_says_what_the_last_recheck_found() {
+    for (state, said) in [
+        (State::Same, "nothing changed"),
+        (State::Changed, "it changed"),
+        (
+            State::BelowMinimum,
+            "it no longer meets the minimum profit or ROI",
+        ),
+        (
+            State::Failed,
+            "nothing could be fetched, so it is as it was",
+        ),
+    ] {
+        let mut view = app(1);
+        long_names(first_row(&mut view));
+        first_row(&mut view).checked = Some(checked(state));
+        view.on_key(letter('e'));
+        let (rows, layout) = screen(&view, 80, 24);
+        let rows: Vec<&str> = rows.iter().map(|row| row.trim_end()).collect();
+        assert_eq!(rows[19], format!("Re-checked 12s ago: {said}"));
+        assert!(rows[20].starts_with("2 names are cut here"), "{rows:?}");
+        assert_eq!(layout.popup, (2, 17));
+    }
+    let mut view = app(1);
+    view.on_key(letter('e'));
+    has_not(&text(&view, 80, 24), "Re-checked");
+}
+
+#[test]
+fn the_figures_to_compare_with_fit_in_the_title() {
+    let mut view = app(1);
+    many_items(first_row(&mut view), 60);
+    first_row(&mut view).deal.cost = 99_999_999_999.99;
+    first_row(&mut view).deal.as_of = Some(NOW - 59 * 60);
+    view.on_key(letter('e'));
+    view.popup_scroll = 41;
+    has(
+        &text(&view, 80, 24),
+        "Order, cost 99,999,999,999.99 ISK, orders 59m old, rows 42 to 60 of 60 ─",
+    );
+    // The last row of the title is the first to go.
+    first_row(&mut view).deal.cost = 999_999_999_999_999.99;
+    first_row(&mut view).deal.as_of = None;
+    has(
+        &text(&view, 80, 24),
+        "Order, cost 1,000,000,000,000,000.00 ISK, orders of unknown age, rows 42",
+    );
+}
+
+#[test]
+fn no_line_of_keys_is_cut_at_the_smallest_width() {
+    let mut views = vec![app(3), App::new(settings("60k"))];
+    for opens in "?w/efv".chars() {
+        let mut view = app(3);
+        view.on_key(letter(opens));
+        views.push(view);
+    }
+    for job in [Job::Scan, Job::Extend, Job::Search, Job::Recheck] {
+        let mut view = app(3);
+        view.started(job, "Running".to_string(), 4);
+        views.push(view);
+    }
+    for view in &views {
+        let (rows, _) = screen(view, 80, 24);
+        assert!(
+            !rows[23].trim().is_empty() && !rows[23].contains('…'),
+            "{}",
+            rows[23]
+        );
+    }
+}
+
+/// A re-check that could fetch nothing, 12 seconds ago, after another that found `state` 5 minutes
+/// ago.
+fn failed_after(state: State) -> Checked {
+    let figures = Figures {
+        units: 1_000,
+        highest_ask: 10.0,
+        lowest_bid: 20.0,
+        profit: 5e6,
+    };
+    let change = Change {
+        type_id: 1,
+        before: Some(figures),
+        after: None,
+    };
+    Checked {
+        problems: vec!["Wheat: refused".to_string()],
+        earlier: Some(Box::new(Checked {
+            at: NOW - 300,
+            changes: vec![("Wheat".to_string(), change)],
+            without: match state {
+                State::Filtered => without(Filter::Flags, true, "N"),
+                _ => None,
+            },
+            problems: vec!["Iron: too old".to_string()],
+            ..checked(state)
+        })),
+        ..checked(State::Failed)
+    }
+}
+
+const WHEAT: &str =
+    "Wheat: no longer carried, was 1,000 units, buy up to 10.00, sell down to 20.00, profit 5.00M";
+
+#[test]
+fn a_failed_recheck_of_a_deal_that_was_gone_tells_the_answers_apart() {
+    for width in [80, 120] {
+        let show = |state| {
+            let mut view = row(0);
+            view.checked = Some(failed_after(state));
+            flat(&all_details(&view, width))
+        };
+        let heading = "As it was before the re-check, and cannot be counted on now: From From0";
+        assert!(
+            show(State::Gone).starts_with(&format!(
+                "Re-checked 12s ago: nothing new could be fetched Last answer, 5m \
+                 ago: it was gone, nothing was profitable there. What it was before is below \
+                 Before: profit 50.0M, cost 200M, 1,234.0 m3. Then: gone {WHEAT} ! Iron: too old \
+                 What could not be fetched 12s ago: ! Wheat: refused {heading}"
+            )),
+            "{}",
+            show(State::Gone)
+        );
+        assert!(
+            show(State::Filtered).starts_with(&format!(
+                "Re-checked 12s ago: nothing new could be fetched Last answer, 5m \
+                 ago: it was still profitable, but your filters left it out. What it was before is \
+                 below Before: profit 50.0M, cost 200M, 1,234.0 m3. Then: nothing that your filters \
+                 allow Left out by: flag toggle (F). Only without your filters: profit 45.0M, cost \
+                 210M, 1,300.0 m3, flags N What changed in its items, only without your filters: \
+                 {WHEAT} ! Iron: too old What could not be fetched 12s ago: ! Wheat: refused \
+                 {heading}"
+            )),
+            "{}",
+            show(State::Filtered)
+        );
+    }
+}
+
+#[test]
+fn the_answers_have_the_colours_of_what_they_found() {
+    let style = |state, start: &str| {
+        let mut view = row(0);
+        view.checked = Some(failed_after(state));
+        let lines = details::lines(&view, 120, NOW);
+        let found = lines.into_iter().find(|it| it.0.starts_with(start));
+        found.unwrap().1
+    };
+    for state in [State::Gone, State::Filtered] {
+        assert_eq!(style(state, "Re-checked"), Style::new().red().bold());
+        assert_eq!(style(state, "What could"), Style::new().red().bold());
+    }
+    assert_eq!(style(State::Gone, "Last answer"), Style::new().red().bold());
+    let filtered = style(State::Filtered, "Last answer");
+    assert_eq!(filtered, Style::new().yellow().bold());
+}
+
+#[test]
+fn a_failed_recheck_of_a_deal_that_was_not_gone_looks_as_ever() {
+    let mut view = row(0);
+    let before = details::lines(&view, 80, NOW);
+    view.checked = Some(Checked {
+        problems: vec!["Wheat: refused".to_string()],
+        ..checked(State::Failed)
+    });
+    let red = Style::new().red();
+    let mut expected = vec![
+        (
+            "Re-checked 12s ago: nothing could be fetched, so it is as it was".to_string(),
+            red.bold(),
+        ),
+        ("! Wheat: refused".to_string(), red),
+        (String::new(), Style::new()),
+    ];
+    expected.extend(before);
+    assert_eq!(details::lines(&view, 80, NOW), expected);
+}
+
+/// The first deal as it is listed, with the style of each of its cells.
+fn listed(app: &App, width: u16, height: u16) -> Vec<(String, Style)> {
+    let statics = StaticData::default();
+    let info = Info {
+        statics: &statics,
+        stats: &stats(),
+        orders_budget: None,
+        now: NOW,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| {
+            draw(frame, app, &info);
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    // Below three lines of settings, the title, and the header.
+    (0..width)
+        .map(|x| (buffer[(x, 5)].symbol().to_string(), buffer[(x, 5)].style()))
+        .collect()
+}
+
+#[test]
+fn a_deal_that_was_gone_is_listed_as_gone_after_a_failed_recheck() {
+    for (width, height) in SIZES {
+        let show = |checked: Option<Checked>| {
+            let mut view = app(3);
+            view.selected = 1;
+            first_row(&mut view).checked = checked;
+            listed(&view, width, height)
+        };
+        let struck = |row: &[(String, Style)]| {
+            let crossed = ratatui::style::Modifier::CROSSED_OUT;
+            row.iter().all(|(_, it)| it.add_modifier.contains(crossed))
+        };
+        for (state, mark, colour) in [
+            (State::Gone, "x", ratatui::style::Color::DarkGray),
+            (State::Filtered, "f", ratatui::style::Color::Yellow),
+        ] {
+            let row = show(Some(failed_after(state)));
+            assert_eq!(row, show(Some(checked(state))), "{state:?} at {width}");
+            assert_eq!(row[0].0, mark);
+            assert_eq!(row[0].1.fg, Some(colour));
+            assert!(struck(&row));
+        }
+        let mut failed = show(Some(checked(State::Failed)));
+        assert_eq!(failed[0].0, "!");
+        assert!(!struck(&failed));
+        failed[0].0 = " ".to_string();
+        assert_eq!(
+            failed,
+            show(None),
+            "but for its mark as if never re-checked"
+        );
+    }
+}
+
+#[test]
+fn a_deal_that_was_gone_fits_on_screen_with_its_last_answer() {
+    for (width, height) in SIZES {
+        for (state, said) in [
+            (State::Gone, "it was gone"),
+            (State::Filtered, "filters left it out"),
+        ] {
+            let mut view = app(3);
+            first_row(&mut view).checked = Some(failed_after(state));
+            let (rows, _) = screen(&view, width, height);
+            assert!(rows[5].starts_with(if state == State::Gone { "x " } else { "f " }));
+            assert!(rows[6].starts_with("  "), "another deal");
+            let shown = rows.join("\n");
+            has(&shown, "Re-checked 12s ago: nothing new could be fetched");
+            has(&shown, said);
+            has_not(&shown, "it is gone");
+            has_not(&shown, "filters leave it out");
+            has_not(&shown, "as it was:");
+            has_not(&shown, "Now:");
+        }
+    }
+}

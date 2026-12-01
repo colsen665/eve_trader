@@ -90,7 +90,13 @@ impl Reach {
         if order.location_id == location {
             return true;
         }
-        location < FIRST_STRUCTURE_ID && order.range != OrderRange::Station
+        location < FIRST_STRUCTURE_ID && !Self::is_filled_only_there(order)
+    }
+
+    /// Whether the order can be filled at its own place alone. Any other can be filled at every NPC
+    /// station of the systems it reaches.
+    pub fn is_filled_only_there(order: &MarketOrder) -> bool {
+        order.range == OrderRange::Station
     }
 
     fn near(&self, origin: usize) -> Near {

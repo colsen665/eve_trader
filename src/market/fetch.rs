@@ -48,6 +48,22 @@ impl Progress {
 
 type Fetched = BTreeMap<u32, Result<Page<MarketOrder>, EsiError>>;
 
+/// Orders that ESI lists together: one side of a region, or of one type there.
+#[derive(Debug, Clone, Copy)]
+struct Listing {
+    region: i32,
+    side: Side,
+    type_id: Option<i32>,
+}
+
+impl Listing {
+    fn query(self) -> Vec<(&'static str, String)> {
+        let mut query = vec![("order_type", self.side.as_str().to_string())];
+        query.extend(self.type_id.map(|id| ("type_id", id.to_string())));
+        query
+    }
+}
+
 /// Downloads `books`, each a region and a side, and reports on the way. A book that could not be
 /// fetched, whole or in part, is returned with what failed.
 pub async fn scan(
@@ -60,13 +76,12 @@ pub async fn scan(
     let mut tasks = JoinSet::new();
     for &(region, side) in books {
         let client = client.clone();
-        tasks.spawn(async move {
-            (
-                region,
-                side,
-                page(&client, region, side, 1, freshness).await,
-            )
-        });
+        let listing = Listing {
+            region,
+            side,
+            type_id: None,
+        };
+        tasks.spawn(async move { (region, side, first_page(&client, listing, freshness).await) });
     }
     let mut firsts = Vec::new();
     while let Some(joined) = tasks.join_next().await {
@@ -78,11 +93,6 @@ pub async fn scan(
     }
     firsts.sort_by_key(|(region, side, _)| (*region, *side));
 
-    let rest = |first: &Result<Page<MarketOrder>, EsiError>| {
-        first
-            .as_ref()
-            .map_or(0, |page| page.pages.saturating_sub(1))
-    };
     let total: u64 = firsts
         .iter()
         .map(|(_, _, first)| u64::from(rest(first)))
@@ -90,7 +100,9 @@ pub async fn scan(
     on(Progress::Planned {
         pages: total,
         tokens: total * TOKENS_PER_PAGE,
-        budget: client.stats().budget,
+        budget: books
+            .first()
+            .and_then(|(region, _)| client.budget_of(&orders_path(*region))),
     });
 
     let (sender, mut receiver) = mpsc::unbounded_channel();
@@ -99,7 +111,12 @@ pub async fn scan(
         let (client, sender) = (client.clone(), sender.clone());
         let last = rest(&first) + 1;
         tasks.spawn(async move {
-            fetch_book(&client, region, side, first, last, freshness, sender).await
+            let listing = Listing {
+                region,
+                side,
+                type_id: None,
+            };
+            fetch_book(&client, listing, first, last, freshness, sender).await
         });
     }
     drop(sender);
@@ -121,32 +138,54 @@ pub async fn scan(
     fetched
 }
 
-async fn page(
-    client: &EsiClient,
+/// Downloads the orders of one type on one side of a region.
+pub async fn type_orders(
+    client: &Arc<EsiClient>,
     region: i32,
     side: Side,
-    number: u32,
+    type_id: i32,
+    freshness: Freshness,
+) -> RegionBook {
+    let listing = Listing {
+        region,
+        side,
+        type_id: Some(type_id),
+    };
+    let first = first_page(client, listing, freshness).await;
+    let last = rest(&first) + 1;
+    let (sender, _) = mpsc::unbounded_channel();
+    fetch_book(client, listing, first, last, freshness, sender).await
+}
+
+async fn first_page(
+    client: &EsiClient,
+    listing: Listing,
     freshness: Freshness,
 ) -> Result<Page<MarketOrder>, EsiError> {
-    let query = [("order_type", side.as_str().to_string())];
-    client
-        .page(&orders_path(region), &query, number, freshness)
-        .await
+    let path = orders_path(listing.region);
+    client.page(&path, &listing.query(), 1, freshness).await
+}
+
+/// How many pages come after the first.
+fn rest(first: &Result<Page<MarketOrder>, EsiError>) -> u32 {
+    first
+        .as_ref()
+        .map_or(0, |page| page.pages.saturating_sub(1))
 }
 
 /// Fetches the pages after the first, and again those from an older snapshot. `events` gets `None`
 /// for every page and the `Again` report.
 async fn fetch_book(
     client: &Arc<EsiClient>,
-    region: i32,
-    side: Side,
+    listing: Listing,
     first: Result<Page<MarketOrder>, EsiError>,
     last: u32,
     freshness: Freshness,
     events: mpsc::UnboundedSender<Option<Progress>>,
 ) -> RegionBook {
+    let Listing { region, side, .. } = listing;
     let path = orders_path(region);
-    let query = [("order_type", side.as_str().to_string())];
+    let query = listing.query();
     let mut pages: Fetched = BTreeMap::from([(1, first)]);
     let more = client
         .pages(&path, &query, 2..=last, freshness, || {
@@ -455,6 +494,54 @@ mod tests {
         assert_eq!(books[0].failed.len(), 1);
         assert!(books[0].orders.is_empty() && books[0].as_of.is_none());
         assert_eq!(ids(&books[1]), [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn the_orders_of_one_type_are_asked_for_by_it_on_every_page() {
+        let server = Server::start(|request| page_of(request, 2, OLD)).await;
+        let client = Arc::new(EsiClient::new(EsiConfig {
+            base_url: server.base.clone(),
+            ..EsiConfig::default()
+        }));
+        let book = type_orders(&client, 7, Side::Buy, 34, Freshness::Cached).await;
+        assert_eq!((book.region, book.side), (7, Side::Buy));
+        assert_eq!(ids(&book), [1, 2]);
+        for request in server.requests() {
+            assert!(request.target.starts_with("/markets/7/orders/"));
+            assert_eq!(request.query("type_id"), Some("34".into()));
+            assert_eq!(request.query("order_type"), Some("buy".into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plan_is_compared_with_the_budget_of_order_requests() {
+        // Another group has less left, and has nothing to do with the plan.
+        let server = Server::start(|request| match request.target.contains("orders") {
+            true => page_of(request, 2, OLD).budget("12000/15m", 11000),
+            false => Reply::new(200, "[]")
+                .header("x-ratelimit-group", "other")
+                .header("x-ratelimit-limit", "100/15m")
+                .header("x-ratelimit-remaining", 50),
+        })
+        .await;
+        let client = Arc::new(EsiClient::new(EsiConfig {
+            base_url: server.base.clone(),
+            ..EsiConfig::default()
+        }));
+        let prices: Vec<i32> = client
+            .get("markets/prices/", &[], Freshness::Cached)
+            .await
+            .unwrap();
+        assert!(prices.is_empty());
+        let mut remaining = None;
+        scan(&client, &[(1, Side::Sell)], Freshness::Cached, |event| {
+            if let Progress::Planned { budget, .. } = event {
+                remaining = budget.map(|budget| budget.remaining);
+            }
+        })
+        .await;
+        assert_eq!(remaining, Some(11000));
+        assert_eq!(client.stats().budget.unwrap().remaining, 50);
     }
 
     #[test]

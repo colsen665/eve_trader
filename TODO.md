@@ -28,6 +28,10 @@ implements, in `docs/decisions/`.
 | [0018](docs/decisions/0018-which-items-take-part.md) | Which items take part | plan | Accepted |
 | [0019](docs/decisions/0019-merge-near-identical-hauls.md) | Merge near-identical hauls | user | Accepted |
 | [0020](docs/decisions/0020-bids-a-cargo-may-count-on.md) | Bids a cargo may count on | user; asks from the whole region, usable bids: plan | Accepted |
+| [0021](docs/decisions/0021-what-the-view-fetches-and-keeps.md) | What the view fetches and keeps | user; when a form searches in memory, revalidation, the re-check's rules, and what is kept: plan, kept by the user on review | Accepted |
+| [0022](docs/decisions/0022-sales-tax-by-station.md) | Sales tax by station | user for the table and the rate; plan for the rest, confirmed by the user | Accepted |
+| [0023](docs/decisions/0023-order-export.md) | Order export | user for the key, the lines, `c`, and the price check; plan for the rest, confirmed by the user | Accepted |
+| [0024](docs/decisions/0024-stations-without-orders-of-their-own.md) | Stations without orders of their own | plan, confirmed by the user | Accepted |
 
 ## To verify in game
 
@@ -42,11 +46,14 @@ These need a person at the client. Each is an assumption the results depend on.
       in Exordium". That the two are the same is an inference. By that wording an immediate sale
       does not pay it. The thread the user named could not be read. To check: an immediate sale in
       Exordium
-- [ ] The sales tax at Amarr VIII (Oris) - Emperor Family Academy, station 60008494 (0004). CCP's notes
+- [ ] The sales tax at Amarr VIII (Oris) - Emperor Family Academy, station 60008494 (0022). CCP's notes
       of 2026-11-06 reduce the sales tax and the broker's fee there, and its article of 2026-10-28 says
       50% for six months. The expansion was released on 2026-11-10, so the end is near 2027-05-10, by
-      inference. The program charges the full tax there, so its profits are too low, by 1.6875% of
-      the sale at Accounting 5
+      inference. The program charges half of the usual tax there before that day, so its profits are
+      too high, by 1.6875% of the sale at Accounting 5, if the full tax is charged
+- [ ] That the 50% multiplies the tax of the Accounting level, and does not subtract from it (0022)
+- [ ] Whose sales tax applies when a bid is filled from another station within its range: that of the
+      station delivered to, as the program has it, or of the one where the order was placed (0022)
 - [ ] Whether buy orders lasting over 90 days are NPC orders that stay available (0020)
       Observed on 2026-12-01 on a 365-day sell order: between two snapshots, around a test purchase
       of 1 unit, its price fell by 0.11% and it had a new issue time, under the same order ID, with
@@ -77,6 +84,8 @@ These need a person at the client. Each is an assumption the results depend on.
       ESI's `secure` route gives 45 for Jita to Amarr. The two 34-jump routes differ in the systems
       between, so more than one is shortest
 - [ ] Whether an unpublished item with orders, such as an expired booster, can be bought (0018)
+- [ ] The import into multibuy of lines that `c` sent, also with a name that has letters outside ASCII
+      or a no-break space (0023)
 - [x] One top deal, end to end: prices, quantities, tax, and jumps (0004, 0012). The plan said the
       top three, and one was done. Checked by the user on 2026-12-01, on a deal between two NPC
       stations. The buy orders match, with and without `--structures`. The sell order matches in
@@ -203,25 +212,212 @@ and `cargo fmt --check` clean, and a commit offered.
 Starts once phase 4 is merged, since both change the search. The user chose a built-in table, and to
 use CCP's 50% without a check in game.
 
-- [ ] A table of stations with their own sales tax and its end date: Amarr VIII (Oris) - Emperor Family
+- [x] A table of stations with their own sales tax and its end date: Amarr VIII (Oris) - Emperor Family
       Academy, station 60008494, at 50% until 2027-05-10. The rate and the end date are marked as
-      unverified (0004)
-- [ ] The station's tax in the fill, the bounds, the lowest profitable bid, and the figures shown. A
-      bound has to use the lowest tax of a system's stations, or it can be too low (0012)
-- [ ] The tax of each deal shown where it is not the usual one
-- [ ] Tests: the search against evaluating every pair, with stations of different taxes in one
+      unverified (0022)
+- [x] The station's tax in the fill, the bounds, the lowest profitable bid, and the figures shown. A
+      bound has to use the lowest tax of a system's stations, or it can be too low (0012, 0022)
+- [x] The tax of each deal shown where it is not the usual one (0022)
+- [x] Tests: the search against evaluating every pair, with stations of different taxes in one
       system, and the end date on both sides
+  - 346 tests, 30 of them new. Two compare the search with rows found another way on 1,000 random
+    worlds of four stations in a system, in every sort, in chunks of 1, 2, 7, and 64 pairs. Without
+    bid filters and flags it pruned in 510, 501, 437, and 36 of 600 rounds, and with them in 139, 136,
+    117, and 12 of 400. Of 11,584 rows compared, each size counted, 8,288 are at a station with a tax
+    of its own, and 444 lose ISK at the usual tax.
+  - 101 mutations, 99 of them caught, each by a failing test. The two left change nothing. One leaves
+    out a station that is already in the list of places, and one lets bids through that the fill then
+    finds not to be profitable. Six others survived at first, and led to new tests.
+  - On the copy of all regions of 2026-12-01, 1,035 deals to station 60008494 in three reports were
+    recomputed from the raw orders by a separate script, at Accounting 0, 3, and 5. None differs. 190
+    of them lose ISK at the full tax. 47 were skipped, since not all of their items are listed or the
+    source has no name. The script reads the rules as the program does, so it does not settle what is
+    under *To verify in game*.
+  - 20 reports against the program before this phase, 3,781 rows, with the age of the data left out.
+    Three reports are the same. Of all rows, 2,704 are the same, 738 have the lower tax, 326 are
+    new and to the station, and 328 are gone: 102 have a source that now has a row to the station, and
+    226 are off the end of the list. 11 rows differ only in their other places. One has the station
+    among them, five have a source with a row to the station, which took places over or gave them up, and
+    five differ in which pairs were filled. Those five are the same when every pair is filled. Two
+    rows to other stations are new, since the row they had joined now has another cargo. One report
+    has the line that explains the flags as well, for a new row.
+  - Driven in a terminal of 80x24 on that copy: the details of the first deal have the line.
+  - The search takes as long as before: 0.08 s in nine of nine runs before and eight of nine after, any
+    to any with every filter open and no minimum profit.
+  - Checked again apart from that, on the same copy: 21 deals to the station, 121 item lines, and the
+    14 totals that list every item, recomputed by another script, without a difference. 28 were
+    skipped for their source's name. 14 other mutations are each caught by a failing test.
+  - The end, the display, and the other choices were confirmed by the user on 2026-12-01.
+
+### Phase 3.3: Stations without orders of their own
+
+- [x] A haul to the stations without buy orders of their own, where the first station of the system has
+      some (0010, 0024). That first station stood for them, so the haul to them alone was not listed.
+      It predates phase 3.2
+  - 368 tests, 22 of them new. 20 of the new ones fail on the code before this phase, and so do the four
+    random tests that were extended.
+  - Correction: those random tests could not have found this. The slow way they compare with had the
+    first station stand for the others too, unless an order was placed there, and the worlds either had
+    one station in each system or left the first one without orders. It now tries every station, and
+    orders are placed at all of them. The other places of a row are compared as well. On 1,600 random
+    worlds, in chunks of 1, 2, 7, and 64 pairs, 17,752 rows were compared, each size counted, and every
+    other place of 8,009 of them. 1,670 rows and other places are at a station that stands since the
+    first one has orders of its own. The slow way shares the fill, and the reach of an order, with the
+    search. With bid filters and flags it shares the fill of a pair of places.
+  - In the slow way, a share of exactly 80% was rounded to below it, so two rows were merged otherwise
+    than in the search. The search was right, and the slow way now divides last.
+  - Another random test compares the places of 22,538 pairs with the orders of every place in the
+    system. Of 54,502 places 249 are added, none has the orders of a station that is filled anyway,
+    and no set of orders is left out.
+  - 109 mutations, 108 of them caught, each by a failing test. The one left changes nothing: without
+    the early return, the same places are found more slowly. One other survived at first, and led to a
+    stricter test.
+  - 37 reports, 8 of them of 1,000 deals and the others of up to 100, against the program before this
+    phase, on the copies of all regions and of The Forge. 13 are the same but for the age of the data. Of
+    10,572 rows, 10,562 are the same. Six are new, in one report of 1,000, and move six off its end. Four
+    name another place, an added station where the haul scores the same, in reports by ROI and by
+    profit per m³. 454 rows differ in their other places: 709 are new, each at an added station, and 357 are
+    gone, each from a list that is full at 20. In the reports, 182 "or to" lines are new and 118 are gone.
+  - Filling every station gives the same 10,572 rows.
+  - Correction: that none of the rows differ when every station is filled, recorded here for six
+    reports, does not hold in general. Rows differ in four of these 37. Nor does the first station
+    always earn as much as those without orders: 5 of the 6,782 added places earn more than every other
+    place filled for their pair.
+  - By a separate script from the raw orders: at each of the 10 rows and 709 other places, the first
+    station has an order of its own and the named one has none. The 22 item lines of the 10 rows are
+    right. The whole cargo was filled again for 4 rows and 427 other places, without a difference. The
+    others have a filter or a limit that the script does not model, and it reads the rules as the program
+    does.
+  - In those reports the same 91,172 pairs are filled. The places filled for them go from 155,129 to
+    161,911, 4.4% more, and at most 8.5% more in one report. 929 of the 6,782 added have the cargo of
+    another station, since the limits or a filter leave the orders that differ unused, and 812 have
+    none, 747 of them with a bid filter. 5,980 places are filled beside another station with the usual
+    tax that has no order of its own either. They were before, since a place is added only where there
+    is no such station.
+  - Checked again apart from that, on another copy of the orders: 12 reports, 2,100 rows. None is gained,
+    lost, or of another profit, and 2,080 are the same to the byte but for the age of the data. 11 other
+    mutations are each caught by a failing test.
+  - Search time, as the median of 9 runs before and 9 after, taken in turns under load: 0.10 and
+    0.09 s, 0.16 and 0.19 s, 0.10 and 0.10 s, for three searches any to any. The ranges overlap.
 
 ### Phase 4: View
 
-- [ ] Filter form with validation and remembered settings (0002)
-- [ ] Scan progress with the token budget and error limit (0003)
-- [ ] Deals table with sorts, search, flag toggle, and data age (0006, 0014, 0016)
-- [ ] Details: items with price limits, the route, and the other delivery stations (0005, 0010)
-- [ ] `v` display form for the bid filters, which searches again without fetching unless a filter
+- [x] Filter form with validation and remembered settings (0002, 0021)
+- [x] Scan progress with the token budget and error limit (0003)
+- [x] Deals table with sorts, search, flag toggle, and data age (0006, 0014, 0016)
+- [x] Details: items with price limits, the route, and the other delivery stations (0005, 0010)
+- [x] `v` display form for the bid filters, which searches again without fetching unless a filter
       needs the destination's sell orders (0020)
-- [ ] `u` scans, and `r` re-checks the selected deal and shows what changed (0016)
-- [ ] Tests: key handling and render tests, and one driven run
+- [x] `u` scans, and `r` re-checks the selected deal and shows what changed (0016, 0021). Tested
+      against the local test server only
+- [x] Tests: key handling and render tests, and one driven run
+- [ ] `u` and `r` against ESI: the tokens they cost, that a listing by type has a `Last-Modified` no
+      older than the region's book, how often it is refused as older, and the peak memory of `u`.
+      None of this is verified live (0021)
+- [ ] The budget, pacing, error limit, and refetch lines of the progress view in a live scan. The
+      driven run was offline, where ESI says none of them (0003)
+  - 316 tests, 161 of them new. 349 mutations of the state, search, files, requests, and drawing of
+    phase 4. 348 are caught, each by a failing test. The one left changes nothing but how often the
+    hold is filled: without a filter set, the haul is filled once more to find that nothing is left
+    out. 26 others survived at first. One was in code that could not be reached, which was removed,
+    one changed nothing that could be seen and was replaced, and the others led to new or stricter
+    tests. The loop and the terminal in `src/tui/mod.rs` have no unit tests.
+  - Correction: of the 280 mutations first recorded as caught, two ran into the time limit without
+    the failing test being seen, since a test that scrolls to the end of the details never ended.
+    That test now ends, and both are caught by failing tests. Their hung test runs had been left
+    running. A mutation run now ends its own tests, and limits their memory.
+  - Correction: a re-check said that a haul was gone, with nothing profitable there, when it was the
+    flag toggle or the bid filters that left it out. Reproduced for both. It is now a state of its
+    own (0021), and an item that is no longer in the cargo is said to be no longer carried, not gone.
+  - Correction: a re-check, or any other job, started while station names were being fetched stopped
+    that, and the names were missing until the next search. They are now fetched beside the jobs.
+  - Driven in a terminal on an offline copy of the orders, on 2026-12-01. In six runs with other
+    sorts, bid filters, flags, and limits, 590 lines of 80 deals in the details were those of
+    `--report` with the same settings. The first run of one case ended early, since an interrupt
+    sent to another run by the program's path reached it, and it was done again.
+  - 17 reports, with other options and over two sets of orders, are the same as those of the program
+    before this phase, except for the age of the data.
+  - Restoring the terminal was checked for quitting, Ctrl-C, an interrupt from outside, and panics of
+    the UI, of a task, and of a search, in a copy that panics on a key. Correction: a panic in a task
+    restored the terminal while the view was being drawn, which wrote over the shell. The loop now
+    restores it.
+  - Correction: the plan of a scan was compared with the rate-limit group that had the least left. In
+    a view that had also fetched names or prices that could be another group. It is now the group of
+    the order requests. `--report` compared before anything else was fetched.
+  - Structures were tested only by unit tests.
+
+### Phase 4.1: Order export
+
+Starts once phase 3.2 is merged, since both change the view. The game imports several orders at once
+from pasted lines of an item name and an amount. The user chose the key, the separator, the copy
+by `c`, and the price check. The rest is the plan's.
+
+- [x] `e` opens a window with the selected deal's items, one line each: the item's full name, a tab,
+      and the units as plain digits. The window has no side borders or padding and starts at the left
+      edge. A tab is drawn as spaces there, so only `c` gives tabs
+- [x] For the check by hand, chosen by the user: the title has the deal's total cost and the age of its
+      orders, to compare with multibuy's total, and beside each line stands its "buy up to" price. A
+      total at or below the cost can still hide one item that got dearer and another cheaper.
+      Selecting with the mouse takes the prices along. The source station is not named: the user
+      chose the details for that
+- [x] `c` in the window sends those lines, without the prices, to the clipboard through the terminal
+      (OSC 52). The window says "sent to the clipboard", not "copied": the terminal may block it, and
+      the program cannot tell. Lines end with a line break, and no name is cut or wrapped. A name
+      wider than the screen is said to be cut in the window, and `c` still gives all of it
+- [x] A deal that a re-check found gone or left out by the filters is not exported. A line says why,
+      since its figures are from before the re-check
+- [x] The keys in the help, the footer, and a new ADR with its row here (0023)
+- [x] Tests: the text to the byte, names with quotes and non-ASCII letters, a long name at 80 columns,
+      a deal that changed in a re-check, and what is sent to the terminal
+- [x] In game: the import of lines with a tab, and the price it buys at. Checked by the user on
+      2026-12-01. Lines with a tab are imported. They open a multibuy window from the item and the
+      amount, and pasted prices are ignored, so the "buy up to" prices of the details are checked by
+      hand before buying. The window's station list is set to "current station", and other stations in
+      the region can be chosen depending on skills, as the user reports. So the total is comparable
+      with the deal's cost when docked at its source station, or with that station chosen
+  - Of 27,515 items in the static data, none has a tab, a line break, or two spaces in a row in its
+    name, and 113 end in a number, so the amount has to be on every line. The longest is 89
+    characters.
+  - 381 tests, 35 of them new. 143 mutations, 142 of them caught, each by a failing test, and none by the
+    time limit. The one left changes nothing: it keeps what an earlier re-check found where only a
+    failed one reads it. Five others survived at first, and led to stricter tests. The loop in
+    `src/tui/mod.rs`, which draws a frame and then does what a key asks for, has no unit test. The two
+    halves have, and it was driven.
+  - A trap that the tests hold: a re-check that fetches nothing replaces the state of one that found the
+    deal gone or left out, so the deal would be exported. The earlier state is now kept for that. The
+    details and the list said only that nothing could be fetched, until the task below.
+  - Driven in a terminal of tmux on an offline copy of all regions, on 2026-12-01, with the bytes the
+    program wrote kept and decoded. Opening and closing the window wrote no sequence, and each `c` one,
+    after the end of a frame. 114 item lines of 60 deals were those of `--report` by the program before
+    this phase, with the same names, units, prices, and costs. The report lists at most ten items a
+    deal. In another list of 50 deals the lines on the first screen of each, at most 19, were those
+    sent. The longest had 95 lines in 2,907 bytes. The first screen of one deal was read again at every
+    width from 80 to 160.
+  - tmux 3.8 passed the sequence on with `set-clipboard on`, and dropped it with its default, `external`.
+    The same sequence in tmux's pass-through was dropped too, unless `allow-passthrough` was on (0023).
+  - 12 runs of `--report`, `--scan-stats`, and a mistaken option have the same output as the program
+    before this phase, except for ages and times. Eight of them list deals, 326 in all.
+  - Checked again apart from that: 30 deals driven in a pseudo-terminal, each with the report's items and
+    units in what `c` wrote, and nothing written on opening. 17 other mutations are each caught by a
+    failing test. 38 item names have characters outside ASCII: quotation marks, dashes, and in 6 a
+    no-break space.
+  - In the footer `Tab pane` made room for `e order`. A problem that is said while a re-check runs no
+    longer has the re-check's progress after it, and is red.
+- [x] A row that was gone or left out, and that a later re-check could fetch nothing for, keeps its mark
+      and style, and the details say so. Chosen by the user on 2026-12-01 (0021)
+  - 390 tests, 9 of them new: 14 sequences of re-checks, and gone, failed, failed, gone, and back, and
+    left out and failed, against the local test server. 65 mutations, 64 of them caught, each by a
+    failing test, and none by the time limit. The one left changes nothing: an answer that could fetch
+    something has no earlier one to prefer.
+  - Driven in a terminal of tmux at 80x24 and 120x40, in a copy of the program that asks a local server
+    in place of ESI, on an offline copy of the orders. The row that was gone is the same, styles
+    included, after one and two failed re-checks. The screens after a failed re-check of a row that was
+    never gone, a second one, a haul found gone, and one found gone again are those of the program
+    before this task, styles included, except for ages. Left out was not driven.
+  - 12 runs of `--report`, `--scan-stats`, and a mistaken option have the same output as before, except
+    for ages and times. Nine of them list deals, 376 in all.
+- [ ] `c` in a terminal outside tmux, and the import of what it sent into multibuy. Neither is verified
+      (0023)
 
 ### Phase 5: Items of interest
 

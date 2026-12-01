@@ -10,7 +10,8 @@ for each pair is too slow. The need for pruning is an estimate, not a measuremen
 
 ## Decision
 1. Per source system, in parallel: for each type sold there, take the delivery systems by falling
-   best reachable bid until no margin is left after tax. Add each item's upper bound, its best
+   best reachable bid until no margin is left after tax, the lowest of any place in the delivery
+   system (ADR 0022). The order is by what that leaves of the bid. Add each item's upper bound, its best
    margin times the units that depth, hold, budget, and collateral allow, to the pair's bound.
    The pair's bound is at most that sum, the hold times the best ISK per m³, and the budget times
    the best ROI.

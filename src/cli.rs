@@ -1,5 +1,7 @@
 //! The command line: one table of options, which parsing and `--help` both read.
 
+use crate::format::parse_whole;
+
 /// An option, the name of its value if it takes one, and its help line.
 struct Spec {
     name: &'static str,
@@ -217,12 +219,9 @@ impl Args {
         let Some(text) = self.value(name) else {
             return Ok(None);
         };
-        match text.trim().parse() {
-            Ok(number) if number >= least => Ok(Some(number)),
-            _ => Err(format!(
-                "{name} takes a whole number of at least {least}, not '{text}'"
-            )),
-        }
+        parse_whole(text, least)
+            .map(Some)
+            .map_err(|what| format!("{name} takes {what}"))
     }
 }
 

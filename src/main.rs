@@ -1,19 +1,17 @@
 use eve_trader::cli::{self, Args};
-use eve_trader::deals::search::{Market, search};
+use eve_trader::engine::{Engine, NOTHING_MATCHES, Step};
 use eve_trader::esi::cache::Cache;
-use eve_trader::esi::markets::{AveragePrice, PRICES_PATH};
 use eve_trader::esi::{Freshness, LogSink, unix_now};
 use eve_trader::format::format_number;
 use eve_trader::graph::Graph;
 use eve_trader::market::fetch::{Progress, scan};
 use eve_trader::market::query::Ends;
-use eve_trader::market::reach::Reach;
 use eve_trader::market::snapshot::Snapshot;
-use eve_trader::names::StationNames;
-use eve_trader::options::Options;
+use eve_trader::options::{Options, Settings};
 use eve_trader::report::Report;
+use eve_trader::tui;
 use eve_trader::{EsiClient, EsiConfig, Paths, StaticData};
-use std::collections::HashMap;
+use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -62,6 +60,12 @@ async fn run(args: Args) -> Result<(), String> {
         println!("Deleted {count} cached responses");
         return Ok(());
     }
+    let opens_view = !["--report", "--scan-stats", "--update-static"]
+        .into_iter()
+        .any(|option| args.has(option));
+    if opens_view && !std::io::stdout().is_terminal() {
+        return Err("the view needs a terminal. Use --report to print the deals".to_string());
+    }
     cache.prune();
 
     let loaded = if args.has("--update-static") {
@@ -79,10 +83,21 @@ async fn run(args: Args) -> Result<(), String> {
         }
     };
     if args.has("--report") {
-        return report(&args, &paths, &statics).await;
+        return report(&args, &paths, statics).await;
     }
     if args.has("--scan-stats") {
         return scan_stats(&args, &paths, &statics).await;
+    }
+    if opens_view {
+        options(&args, &statics, false)?;
+        return tui::run(
+            statics,
+            config(&args, &paths)?,
+            &paths,
+            Settings::from_args(&args),
+        )
+        .await
+        .map_err(|error| error.to_string());
     }
     let counts = statics.counts();
     println!(
@@ -96,9 +111,9 @@ fn options(args: &Args, statics: &StaticData, needs_cargo: bool) -> Result<Optio
     Options::read(args, statics, needs_cargo).map_err(|errors| errors.join("\n       "))
 }
 
-fn client(args: &Args, paths: &Paths) -> Result<Arc<EsiClient>, String> {
+fn config(args: &Args, paths: &Paths) -> Result<EsiConfig, String> {
     let defaults = EsiConfig::default();
-    Ok(Arc::new(EsiClient::new(EsiConfig {
+    Ok(EsiConfig {
         cache_dir: Some(paths.cache.clone()),
         expire: args.has("--expire"),
         cache_grace: Duration::from_secs(60 * args.whole("--cache-minutes", 0)?.unwrap_or(0)),
@@ -109,7 +124,7 @@ fn client(args: &Args, paths: &Paths) -> Result<Arc<EsiClient>, String> {
             .has("--verbose")
             .then(|| Arc::new(|line: String| eprintln!("{line}")) as LogSink),
         ..defaults
-    })))
+    })
 }
 
 /// Prints how a scan goes, with `line`.
@@ -144,70 +159,40 @@ fn print_progress(statics: &StaticData, progress: &Progress, line: fn(String)) {
     }
 }
 
-const NOTHING_MATCHES: &str = "no system passes the filters at both ends with a route between them. \
-                               Widen the places, the security filters, or --max-jumps";
-
-async fn report(args: &Args, paths: &Paths, statics: &StaticData) -> Result<(), String> {
-    let options = options(args, statics, true)?;
-    let client = client(args, paths)?;
-    let graph = Arc::new(Graph::new(statics));
-    let ends = Ends::find(&options.query, &graph, statics);
-    let wanted = ends.books(&graph, options.params.bids.needs_asks());
-    if wanted.is_empty() {
-        return Err(NOTHING_MATCHES.to_string());
+async fn report(args: &Args, paths: &Paths, statics: StaticData) -> Result<(), String> {
+    let options = options(args, &statics, true)?;
+    let client = Arc::new(EsiClient::new(config(args, paths)?));
+    let engine = Engine::new(statics, client, &paths.data);
+    let plan = engine.plan(&options.query, options.params.bids.needs_asks())?;
+    let loaded = engine
+        .load(options.query, plan, Freshness::Cached, |step| {
+            if let Step::Scan(progress) = step {
+                print_progress(&engine.statics, &progress, |line| eprintln!("{line}"));
+            }
+        })
+        .await;
+    if let Some(error) = &loaded.averages_error {
+        eprintln!("warning: {error}");
     }
-    let books = scan(&client, &wanted, Freshness::Cached, |progress| {
-        print_progress(statics, &progress, |line| eprintln!("{line}"));
-    })
-    .await;
-    let averages: HashMap<i32, f64> = match client
-        .get::<Vec<AveragePrice>>(PRICES_PATH, &[], Freshness::Cached)
-        .await
-    {
-        Ok(prices) => prices
-            .into_iter()
-            .filter_map(|price| Some((price.type_id, price.average_price?)))
-            .collect(),
-        Err(error) => {
-            eprintln!("warning: prices cannot be flagged, the averages failed: {error}");
-            HashMap::new()
-        }
-    };
-    let snapshot = Snapshot::new(&books, options.query.structures, statics);
-    let reach = Reach::new(graph.clone());
     let now = unix_now();
-    let market = Market {
-        statics,
-        graph: &graph,
-        reach: &reach,
-        snapshot: &snapshot,
-        averages: &averages,
-        now,
-    };
     let started = Instant::now();
-    let found = search(&market, &options.query, &ends, &options.params);
+    let found = engine.search(&loaded, &options.params, now);
     eprintln!(
         "{} pairs could be profitable, {} filled, in {:.2} s\n",
         format_number(found.pairs as f64, 0),
         format_number(found.filled as f64, 0),
         started.elapsed().as_secs_f64()
     );
-    let mut names = StationNames::load(&paths.data);
-    let shown = found.deals.iter().flat_map(|deal| {
-        let others = deal.others.iter().map(|other| other.0.location);
-        [deal.from.location, deal.to.location]
-            .into_iter()
-            .chain(others)
-    });
-    if let Err(error) = names.fetch(&client, statics, shown).await {
+    if let Err(error) = engine.fetch_names(&found.deals).await {
         eprintln!("warning: station names could not be fetched: {error}");
     }
+    let names = engine.names.lock().map_err(|error| error.to_string())?;
     let report = Report {
         found: &found,
         options: &options,
-        books: &books,
-        statics,
-        graph: &graph,
+        books: &loaded.books,
+        statics: &engine.statics,
+        graph: &engine.graph,
         names: &names,
         now,
     };
@@ -218,7 +203,7 @@ async fn report(args: &Args, paths: &Paths, statics: &StaticData) -> Result<(), 
 async fn scan_stats(args: &Args, paths: &Paths, statics: &StaticData) -> Result<(), String> {
     let options = options(args, statics, false)?;
     let query = options.query;
-    let client = client(args, paths)?;
+    let client = Arc::new(EsiClient::new(config(args, paths)?));
     let graph = Graph::new(statics);
     let ends = Ends::find(&query, &graph, statics);
     let wanted = ends.books(&graph, options.params.bids.needs_asks());

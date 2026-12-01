@@ -83,6 +83,14 @@ pub fn parse_amount(text: &str) -> Result<f64, String> {
     }
 }
 
+/// Reads a whole number of at least `least`, or says what is needed instead.
+pub fn parse_whole(text: &str, least: u64) -> Result<u64, String> {
+    match text.trim().parse() {
+        Ok(number) if number >= least => Ok(number),
+        _ => Err(format!("a whole number of at least {least}, not '{text}'")),
+    }
+}
+
 /// A time span in its largest unit, such as `4m`.
 pub fn age(seconds: i64) -> String {
     match seconds.max(0) {
@@ -129,6 +137,15 @@ mod tests {
         }
         for bad in ["", "k", "-5", "0", "1e9", "inf", "nan", "5x", "1.2.3", "é"] {
             assert!(parse_amount(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_whole_number_may_be_the_least() {
+        assert_eq!(parse_whole("0", 0), Ok(0));
+        assert_eq!(parse_whole(" 1 ", 1), Ok(1));
+        for bad in ["0", "-1", "1.5", "x", ""] {
+            assert!(parse_whole(bad, 1).is_err(), "{bad}");
         }
     }
 

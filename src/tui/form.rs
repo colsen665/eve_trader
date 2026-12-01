@@ -1,0 +1,309 @@
+//! The two forms: the filters, which decide what is fetched and carried, and the display form with
+//! the bid filters, which are applied to what is in memory. They hold text, and `Options` says what
+//! it means.
+
+use crate::options::{Field, Mistake, Settings};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormKind {
+    Filters,
+    Display,
+}
+
+impl FormKind {
+    pub fn fields(self) -> &'static [Field] {
+        match self {
+            Self::Filters => &[
+                Field::From,
+                Field::To,
+                Field::FromSecurity,
+                Field::ToSecurity,
+                Field::RouteSecurity,
+                Field::Cargo,
+                Field::Budget,
+                Field::Collateral,
+                Field::MaxJumps,
+                Field::MinProfit,
+                Field::MinRoi,
+                Field::Accounting,
+                Field::Structures,
+            ],
+            Self::Display => &[
+                Field::SkipBids,
+                Field::MinBids,
+                Field::MinVolume,
+                Field::MaxSpread,
+                Field::MinImbalance,
+                Field::Depth,
+            ],
+        }
+    }
+}
+
+/// A form being filled in, and what was wrong when it was last applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Form {
+    pub kind: FormKind,
+    pub focus: Field,
+    typed: Settings,
+    mistakes: Vec<Mistake>,
+    /// Something that belongs to no field: a note, or why nothing can be found.
+    pub note: Option<String>,
+}
+
+impl Form {
+    pub fn new(kind: FormKind, settings: &Settings) -> Self {
+        let mut typed = Settings::default();
+        for &field in kind.fields() {
+            typed.set(field, settings.get(field));
+        }
+        Self {
+            kind,
+            focus: kind.fields()[0],
+            typed,
+            mistakes: Vec::new(),
+            note: None,
+        }
+    }
+
+    /// `base` with what is typed here. A blank field is at its default.
+    pub fn settings(&self, base: &Settings) -> Settings {
+        let mut settings = base.clone();
+        for &field in self.kind.fields() {
+            let text = self.typed.get(field).map(str::trim);
+            let set = text.filter(|text| field.is_flag() || !text.is_empty());
+            settings.set(field, set);
+        }
+        settings
+    }
+
+    pub fn text(&self, field: Field) -> &str {
+        self.typed.get(field).unwrap_or("")
+    }
+
+    pub fn is_on(&self, field: Field) -> bool {
+        self.typed.has(field)
+    }
+
+    pub fn next(&mut self) {
+        self.step(1);
+    }
+
+    pub fn previous(&mut self) {
+        self.step(self.kind.fields().len() - 1);
+    }
+
+    fn step(&mut self, by: usize) {
+        let fields = self.kind.fields();
+        let at = fields.iter().position(|field| *field == self.focus);
+        self.focus = fields[(at.unwrap_or(0) + by) % fields.len()];
+    }
+
+    pub fn type_char(&mut self, letter: char) {
+        if self.focus.is_flag() {
+            if letter == ' ' {
+                self.typed.set_flag(self.focus, !self.is_on(self.focus));
+                self.edited();
+            }
+            return;
+        }
+        let text = format!("{}{letter}", self.text(self.focus));
+        self.put(&text);
+    }
+
+    pub fn backspace(&mut self) {
+        if !self.focus.is_flag() {
+            let mut text = self.text(self.focus).to_string();
+            text.pop();
+            self.put(&text);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        if !self.focus.is_flag() {
+            self.put("");
+        }
+    }
+
+    fn put(&mut self, text: &str) {
+        self.typed.set(self.focus, Some(text));
+        self.edited();
+    }
+
+    fn edited(&mut self) {
+        let focus = self.focus;
+        self.mistakes.retain(|mistake| mistake.field != focus);
+        self.note = None;
+    }
+
+    /// Shows what is wrong. The first field with a mistake gets the focus.
+    pub fn set_mistakes(&mut self, mistakes: Vec<Mistake>) {
+        let fields = self.kind.fields();
+        let (here, elsewhere): (Vec<Mistake>, Vec<Mistake>) = mistakes
+            .into_iter()
+            .partition(|mistake| fields.contains(&mistake.field));
+        let first = fields
+            .iter()
+            .find(|field| here.iter().any(|mistake| mistake.field == **field));
+        self.focus = first.copied().unwrap_or(self.focus);
+        self.mistakes = here;
+        let elsewhere: Vec<String> = elsewhere.iter().map(Mistake::with_option).collect();
+        self.note = (!elsewhere.is_empty()).then(|| elsewhere.join(". "));
+    }
+
+    pub fn mistake(&self, field: Field) -> Option<String> {
+        self.mistakes
+            .iter()
+            .find(|mistake| mistake.field == field)
+            .map(Mistake::message)
+    }
+}
+
+pub fn label(field: Field) -> &'static str {
+    match field {
+        Field::From => "From",
+        Field::To => "To",
+        Field::FromSecurity => "From security",
+        Field::ToSecurity => "To security",
+        Field::RouteSecurity => "Route security",
+        Field::Cargo => "Cargo m3",
+        Field::Budget => "Budget",
+        Field::Collateral => "Collateral",
+        Field::MaxJumps => "Max jumps",
+        Field::MinProfit => "Min profit",
+        Field::MinRoi => "Min ROI %",
+        Field::Accounting => "Accounting",
+        Field::Structures => "Structures",
+        Field::SkipBids => "Skip bids",
+        Field::MinBids => "Min bids",
+        Field::MinVolume => "Min volume",
+        Field::MaxSpread => "Max spread %",
+        Field::MinImbalance => "Min imbalance %",
+        Field::Depth => "Depth",
+        Field::HideFlagged => "Hide flagged",
+        Field::Sort => "Sort",
+    }
+}
+
+/// What a field takes, and what leaving it blank means. Short enough to be beside it on the
+/// narrowest screen.
+pub fn hint(field: Field) -> &'static str {
+    match field {
+        Field::From | Field::To => "any, region, or system. Blank: any",
+        Field::FromSecurity | Field::ToSecurity => "0.5, 0.5..0.7, or any. Blank: 0.5..",
+        Field::RouteSecurity => "lowest on the way, or any. Blank: 0.5",
+        Field::Cargo => "the hold's size, such as 60k. Needed",
+        Field::Budget => "most to pay, as 2B. Blank: no limit",
+        Field::Collateral => "most it may sell for. Blank: no limit",
+        Field::MaxJumps => "a whole number. Blank: no limit",
+        Field::MinProfit => "of a deal, 0 for none. Blank: 1M",
+        Field::MinRoi => "in percent of the cost. Blank: none",
+        Field::Accounting => "the skill, 0 to 5. Blank: 0",
+        Field::Structures => "space toggles. Docking is not checked",
+        Field::SkipBids => "price as if the N best were gone",
+        Field::MinBids => "least bids within 10% of the best",
+        Field::MinVolume => "least units on those bids",
+        Field::MaxSpread => "most the best ask is above the bid *",
+        Field::MinImbalance => "bid less offered, -100 to 100 *",
+        Field::Depth => "deals to list, to 1000. Blank: 10",
+        Field::HideFlagged | Field::Sort => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::tests::world;
+    use crate::options::Options;
+
+    fn type_into(form: &mut Form, field: Field, text: &str) {
+        form.focus = field;
+        form.clear();
+        text.chars().for_each(|letter| form.type_char(letter));
+    }
+
+    #[test]
+    fn the_forms_share_out_every_field_but_sort_and_flags() {
+        for field in Field::ALL {
+            let holders = [FormKind::Filters, FormKind::Display]
+                .into_iter()
+                .filter(|kind| kind.fields().contains(&field))
+                .count();
+            let expected = usize::from(!matches!(field, Field::Sort | Field::HideFlagged));
+            assert_eq!(holders, expected, "{field:?}");
+            assert!(label(field).len() < 16);
+        }
+    }
+
+    #[test]
+    fn what_is_typed_becomes_settings_and_the_rest_is_kept() {
+        let mut base = Settings::default();
+        base.set(Field::From, Some("S1"));
+        base.set(Field::Budget, Some("2B"));
+        base.set(Field::SkipBids, Some("1"));
+        let mut form = Form::new(FormKind::Filters, &base);
+        assert_eq!(form.text(Field::From), "S1", "prefilled");
+        type_into(&mut form, Field::Cargo, " 60k ");
+        type_into(&mut form, Field::Budget, "  ");
+        form.focus = Field::Structures;
+        form.type_char(' ');
+        let settings = form.settings(&base);
+        assert_eq!(settings.get(Field::From), Some("S1"));
+        assert_eq!(settings.get(Field::Cargo), Some("60k"));
+        assert_eq!(settings.get(Field::Budget), None, "blank is the default");
+        assert_eq!(settings.get(Field::SkipBids), Some("1"), "not on this form");
+        assert!(settings.has(Field::Structures));
+        form.type_char('x');
+        assert!(form.is_on(Field::Structures), "only space toggles");
+        form.type_char(' ');
+        assert!(!form.settings(&base).has(Field::Structures));
+    }
+
+    #[test]
+    fn the_focus_goes_round_both_ways() {
+        let mut form = Form::new(FormKind::Display, &Settings::default());
+        form.previous();
+        assert_eq!(form.focus, Field::Depth);
+        form.next();
+        assert_eq!(form.focus, Field::SkipBids);
+        form.next();
+        assert_eq!(form.focus, Field::MinBids);
+    }
+
+    #[test]
+    fn letters_are_taken_back_one_at_a_time_or_all_at_once() {
+        let mut form = Form::new(FormKind::Filters, &Settings::default());
+        type_into(&mut form, Field::From, "Jitaé");
+        form.backspace();
+        assert_eq!(form.text(Field::From), "Jita");
+        form.clear();
+        form.backspace();
+        assert_eq!(form.text(Field::From), "");
+    }
+
+    #[test]
+    fn mistakes_are_beside_their_field_until_it_is_edited() {
+        let statics = world(&[(1, 0.9, 1)], &[]);
+        let mut base = Settings::default();
+        base.set(Field::SkipBids, Some("x"));
+        let mut form = Form::new(FormKind::Filters, &base);
+        type_into(&mut form, Field::To, "Nowhere");
+        type_into(&mut form, Field::MaxJumps, "x");
+        form.focus = Field::Accounting;
+        let mistakes = Options::parse(&form.settings(&base), &statics, true).unwrap_err();
+        form.set_mistakes(mistakes);
+        assert_eq!(form.focus, Field::To, "the first in the form's order");
+        assert!(form.mistake(Field::To).unwrap().contains("Nowhere"));
+        assert!(form.mistake(Field::Cargo).unwrap().contains("needed"));
+        assert!(form.mistake(Field::MaxJumps).unwrap().contains("whole"));
+        assert_eq!(form.mistake(Field::From), None);
+        assert!(
+            form.note.as_ref().unwrap().contains("--skip-bids"),
+            "a mistake of the other form is not lost"
+        );
+        form.focus = Field::To;
+        form.backspace();
+        assert_eq!(form.mistake(Field::To), None);
+        assert!(form.mistake(Field::Cargo).is_some());
+    }
+}

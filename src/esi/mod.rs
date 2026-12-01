@@ -6,6 +6,8 @@ mod limits;
 pub mod markets;
 pub mod retry;
 #[cfg(test)]
+pub(crate) mod test_market;
+#[cfg(test)]
 pub(crate) mod test_server;
 
 pub use limits::Budget;
@@ -157,6 +159,11 @@ impl EsiClient {
         let mut stats = self.stats.lock().unwrap().clone();
         stats.budget = self.limits.tightest();
         stats
+    }
+
+    /// What is left of the rate-limit group that GET requests of `path` belong to.
+    pub fn budget_of(&self, path: &str) -> Option<Budget> {
+        self.limits.of_route(&route_of("GET", path))
     }
 
     fn log(&self, line: String) {

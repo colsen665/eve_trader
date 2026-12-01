@@ -1,0 +1,1544 @@
+use super::*;
+use crate::esi::cache::scratch_dir;
+use crate::esi::markets::Side;
+use crate::esi::test_market::{TAKEN, TestMarket, order, statics};
+use crate::market::fetch::Progress;
+use crate::options::Field;
+use crate::tui::app::Overlay;
+use crate::tui::test_support::{clipboard, key, letter};
+use crate::tui::{act, order};
+use crate::{EsiClient, EsiConfig};
+use crossterm::event::KeyCode;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+/// The view without a terminal, on a market of its own.
+struct View {
+    app: App,
+    session: Session,
+    receiver: UnboundedReceiver<Message>,
+    market: TestMarket,
+    dir: PathBuf,
+    /// Every step that was reported.
+    steps: Vec<Step>,
+    /// What was written to the terminal beside the frames.
+    out: Vec<u8>,
+}
+
+impl View {
+    async fn new(name: &str) -> Self {
+        let dir = scratch_dir(&format!("session_{name}"));
+        let market = TestMarket::start().await;
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let client = EsiClient::new(EsiConfig {
+            base_url: market.server.base.clone(),
+            cache_dir: Some(dir.join("cache")),
+            ..EsiConfig::default()
+        });
+        let engine = Arc::new(Engine::new(statics(), Arc::new(client), &dir.join("data")));
+        Self {
+            app: App::new(Settings::default()),
+            session: Session::new(engine, dir.join("config"), sender),
+            receiver,
+            market,
+            dir,
+            steps: Vec::new(),
+            out: Vec::new(),
+        }
+    }
+
+    fn press(&mut self, code: KeyCode) {
+        let action = self.app.on_key(key(code));
+        act(&mut self.out, &mut self.app, &mut self.session, action);
+    }
+
+    fn type_text(&mut self, text: &str) {
+        for it in text.chars() {
+            let action = self.app.on_key(letter(it));
+            self.session.perform(&mut self.app, action);
+        }
+    }
+
+    /// Types into a field of the open form.
+    fn fill(&mut self, field: Field, text: &str) {
+        let form = self.app.form.as_mut().expect("a form is open");
+        form.focus = field;
+        form.clear();
+        self.type_text(text);
+    }
+
+    /// Takes in what jobs report until `done`.
+    async fn until(&mut self, done: impl Fn(&App) -> bool) {
+        for _ in 0..2000 {
+            self.session.receive(&mut self.app, &mut self.receiver);
+            self.steps.extend(self.app.scan.step.clone());
+            if done(&self.app) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("it took too long: {:?} {:?}", self.app.job, self.app.status);
+    }
+
+    async fn idle(&mut self) {
+        self.until(|app| app.job.is_none()).await;
+    }
+
+    /// A view with the deals from system 1 to system 4 on screen.
+    async fn with_deals(name: &str) -> Self {
+        let mut view = Self::new(name).await;
+        view.fill(Field::From, "S1");
+        view.fill(Field::To, "S4");
+        view.fill(Field::Cargo, "1000");
+        view.fill(Field::MinProfit, "0");
+        view.press(KeyCode::Enter);
+        view.idle().await;
+        // The names of the stations come after the deals.
+        view.until(|app| {
+            app.selected_row()
+                .is_some_and(|it| it.from.starts_with("Station"))
+        })
+        .await;
+        view
+    }
+
+    fn requests(&self) -> usize {
+        self.market.server.requests().len()
+    }
+
+    fn status(&self) -> String {
+        self.app.status.clone().unwrap_or_default().0
+    }
+
+    fn saved(&self) -> Settings {
+        saved::load(&self.dir.join("config"), &statics()).settings
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[tokio::test]
+async fn nothing_runs_while_a_field_is_wrong() {
+    let mut view = View::new("wrong").await;
+    view.fill(Field::From, "Nowhere");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, None);
+    let form = view.app.form.as_ref().unwrap();
+    assert!(form.mistake(Field::From).is_some());
+    assert!(form.mistake(Field::Cargo).is_some());
+    assert_eq!(view.requests(), 0);
+    assert_eq!(view.app.settings, Settings::default());
+    assert!(!view.dir.join("config").exists(), "and nothing is kept");
+}
+
+#[tokio::test]
+async fn filters_that_allow_nothing_say_so_on_the_form() {
+    let mut view = View::new("nothing").await;
+    view.fill(Field::From, "S1");
+    view.fill(Field::To, "S4");
+    view.fill(Field::Cargo, "1k");
+    view.fill(Field::MaxJumps, "1");
+    view.press(KeyCode::Enter);
+    let note = view.app.form.as_ref().unwrap().note.clone();
+    assert!(note.unwrap().contains("Widen"));
+    assert_eq!((view.app.job, view.requests()), (None, 0));
+}
+
+#[tokio::test]
+async fn filters_are_scanned_searched_kept_and_shown_with_their_names() {
+    let mut view = View::new("scan").await;
+    view.fill(Field::From, "S1");
+    view.fill(Field::To, "S4");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Scan));
+    assert!(view.app.form.is_none());
+    assert_eq!(view.app.scan.title, "Scanning 2 region books");
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    assert_eq!(row.deal.profit, 100_000.0f64.min(80.0 * 8.5 + 40.0 * 3.875));
+    assert_eq!(row.items, ["T1", "T2"]);
+    let route: Vec<_> = row.route.iter().map(|it| (it.0.as_str(), it.1)).collect();
+    assert_eq!(route, [("S1", 9), ("S2", 9), ("S3", 7), ("S4", 6)]);
+    assert_eq!(row.lowest_security(), Some(6));
+    let results = view.app.results.as_ref().unwrap();
+    assert_eq!(results.taken, Some((TAKEN, TAKEN)));
+    assert_eq!((results.books, results.failed_books), (2, 0));
+    assert!(results.warnings.is_empty());
+    assert!(view.status().contains("1 filled"), "{}", view.status());
+    assert_eq!(view.saved().get(Field::From), Some("S1"));
+    view.until(|app| app.selected_row().unwrap().from == "Station 60000001")
+        .await;
+    assert_eq!(view.app.selected_row().unwrap().to, "Station 60000004");
+    assert_eq!(view.app.scan.pages, (0, 0));
+    assert!(matches!(view.app.scan.plan, Some(Progress::Planned { .. })));
+    assert!(view.steps.contains(&Step::Grouping));
+    assert_eq!(view.session.orders_budget().unwrap().remaining, 11_000);
+}
+
+#[tokio::test]
+async fn names_that_fail_are_a_warning_and_the_deals_stay() {
+    let mut view = View::new("names").await;
+    view.market
+        .change(|state| state.refused.push("/universe/names"));
+    view.fill(Field::From, "S1");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.press(KeyCode::Enter);
+    view.until(|app| {
+        app.results
+            .as_ref()
+            .is_some_and(|it| !it.warnings.is_empty())
+    })
+    .await;
+    let results = view.app.results.as_ref().unwrap();
+    assert!(results.warnings[0].contains("station names"));
+    assert_eq!(results.rows[0].from, "S1 (station 60000001)");
+}
+
+#[tokio::test]
+async fn averages_that_fail_are_a_warning() {
+    let mut view = View::new("averages").await;
+    view.market
+        .change(|state| state.refused.push("/markets/prices"));
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    let warnings = &view.app.results.as_ref().unwrap().warnings;
+    assert!(warnings[0].contains("cannot be flagged"), "{warnings:?}");
+}
+
+#[tokio::test]
+async fn a_failed_book_is_a_warning_and_counted() {
+    let mut view = View::new("failed").await;
+    view.market
+        .change(|state| state.refused.push("/markets/2/orders/?order_type=buy"));
+    view.fill(Field::From, "S1");
+    view.fill(Field::To, "S4");
+    view.fill(Field::Cargo, "1000");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    let results = view.app.results.as_ref().unwrap();
+    assert!(results.rows.is_empty());
+    assert_eq!((results.books, results.failed_books), (2, 1));
+    assert!(results.warnings[0].contains("R2 buy orders are incomplete"));
+}
+
+#[tokio::test]
+async fn a_mixed_book_is_a_warning() {
+    let mut view = View::new("mixed").await;
+    view.market.change(|state| state.mixed.push("/markets/2/"));
+    view.fill(Field::Cargo, "1000");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    let warnings = &view.app.results.as_ref().unwrap().warnings;
+    assert!(warnings.iter().any(|it| it.contains("different snapshots")));
+    assert!(!view.app.scan.again.is_empty(), "and it was fetched again");
+}
+
+#[tokio::test]
+async fn a_scan_that_fetches_nothing_goes_back_to_the_form_with_why() {
+    let mut view = View::new("all_failed").await;
+    view.market.change(|state| state.refused.push("/orders/"));
+    view.fill(Field::From, "S1");
+    view.fill(Field::Cargo, "1000");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(view.app.results.is_none());
+    let form = view.app.form.as_ref().unwrap();
+    assert!(form.note.as_ref().unwrap().contains("refused"));
+    assert_eq!(form.text(Field::From), "S1");
+}
+
+#[tokio::test]
+async fn a_rescan_that_fails_leaves_the_deals_and_their_orders() {
+    let mut view = View::with_deals("rescan_failed").await;
+    view.market.change(|state| state.refused.push("/orders/"));
+    view.press(KeyCode::Char('u'));
+    view.idle().await;
+    assert!(view.status().contains("Nothing could be fetched"));
+    assert!(view.app.selected_row().is_some());
+    view.press(KeyCode::Char('s'));
+    view.idle().await;
+    assert!(view.app.selected_row().is_some(), "still in memory");
+}
+
+#[tokio::test]
+async fn a_rescan_fetches_the_orders_again() {
+    let mut view = View::with_deals("rescan").await;
+    let before = view.requests();
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders[3].1.price = 30.0;
+    });
+    view.press(KeyCode::Char('u'));
+    assert_eq!(view.app.job, Some(Job::Scan));
+    view.idle().await;
+    let orders = view.market.targets(before);
+    let orders = orders.iter().filter(|it| it.contains("/orders/"));
+    assert_eq!(orders.count(), 2);
+    let row = view.app.selected_row().unwrap();
+    assert_eq!(row.deal.lines[0].lowest_bid, 30.0);
+    assert_eq!(row.deal.as_of, Some(TAKEN + 300));
+    view.press(KeyCode::Char('s'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    assert_eq!(row.deal.lines[0].lowest_bid, 30.0, "and kept");
+}
+
+#[tokio::test]
+async fn a_sort_and_the_flag_toggle_search_in_memory() {
+    let mut view = View::with_deals("sort").await;
+    let before = view.requests();
+    view.press(KeyCode::Char('s'));
+    view.idle().await;
+    let options = view.app.results.as_ref().unwrap().options;
+    assert_eq!(options.params.sort, crate::deals::SortKey::Profit);
+    view.press(KeyCode::Char('F'));
+    view.idle().await;
+    let results = view.app.results.as_ref().unwrap();
+    assert!(results.options.params.hide_flagged);
+    assert_eq!(results.rows.len(), 0, "each item has a single buy order");
+    assert_eq!(view.requests(), before);
+    assert!(view.status().contains("Nothing was fetched"));
+    let saved = view.saved();
+    assert_eq!(saved.get(Field::Sort), Some("profit"));
+    assert!(saved.has(Field::HideFlagged));
+}
+
+#[tokio::test]
+async fn limits_for_the_same_places_search_in_memory_and_other_places_are_scanned() {
+    let mut view = View::with_deals("limits").await;
+    let before = view.requests();
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::Budget, "100");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Search));
+    view.idle().await;
+    assert!(view.app.selected_row().unwrap().deal.cost <= 100.0);
+    assert_eq!(view.requests(), before);
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::To, "S2");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Scan));
+    view.idle().await;
+    assert_eq!(view.app.selected_row().unwrap().to_system, "S2");
+}
+
+#[tokio::test]
+async fn bid_filters_search_in_memory() {
+    let mut view = View::with_deals("bids").await;
+    let before = view.requests();
+    view.press(KeyCode::Char('v'));
+    view.fill(Field::SkipBids, "1");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Search));
+    view.idle().await;
+    assert!(view.app.selected_row().is_none());
+    assert_eq!(view.requests(), before);
+    assert_eq!(view.saved().get(Field::SkipBids), Some("1"));
+    view.press(KeyCode::Char('v'));
+    view.fill(Field::SkipBids, "x");
+    view.press(KeyCode::Enter);
+    let form = view.app.form.as_ref().unwrap();
+    assert!(form.mistake(Field::SkipBids).is_some());
+    assert_eq!(view.app.job, None);
+    view.fill(Field::SkipBids, "");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(view.app.selected_row().is_some());
+}
+
+#[tokio::test]
+async fn a_filter_that_compares_fetches_only_the_books_that_are_missing() {
+    let mut view = View::with_deals("spread").await;
+    view.market.change(|state| {
+        state.orders.push((2, order(31, Side::Sell, 1, 4, 21.0, 5)));
+    });
+    let before = view.requests();
+    view.press(KeyCode::Char('v'));
+    view.fill(Field::MaxSpread, "10");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Extend));
+    assert!(view.app.shows_progress());
+    assert!(view.app.scan.title.contains("1 region book that"));
+    view.idle().await;
+    assert_eq!(
+        view.market.targets(before),
+        ["/markets/2/orders/?order_type=sell&page=1"]
+    );
+    assert!(view.status().starts_with("Fetched 1 region book"));
+    assert_eq!(view.app.selected_row().unwrap().items, ["T1"]);
+    assert_eq!(view.app.results.as_ref().unwrap().books, 3);
+    // Now they are in memory.
+    let before = view.requests();
+    view.press(KeyCode::Char('v'));
+    view.fill(Field::MaxSpread, "20");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Search));
+    view.idle().await;
+    assert_eq!(view.requests(), before);
+}
+
+#[tokio::test]
+async fn a_missing_book_that_fails_is_a_warning() {
+    let mut view = View::with_deals("spread_failed").await;
+    view.market
+        .change(|state| state.refused.push("/markets/2/orders/?order_type=sell"));
+    view.press(KeyCode::Char('v'));
+    view.fill(Field::MaxSpread, "10");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    let results = view.app.results.as_ref().unwrap();
+    assert_eq!((results.rows.len(), results.failed_books), (0, 1));
+    assert!(results.warnings[0].contains("R2 sell orders are incomplete"));
+}
+
+#[tokio::test]
+async fn a_recheck_shows_what_changed_and_its_age() {
+    let mut view = View::with_deals("recheck").await;
+    let before = view.app.selected_row().unwrap().deal.clone();
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders[0].1.price = 12.0;
+        state.orders.retain(|(_, order)| order.order_id != 22);
+    });
+    view.press(KeyCode::Char('r'));
+    assert_eq!(view.app.job, Some(Job::Recheck));
+    assert_eq!(view.app.rechecking, (0, 4));
+    assert!(view.status().contains("4 requests, about 8 tokens"));
+    view.idle().await;
+    assert_eq!(view.app.rechecking, (4, 4));
+    let row = view.app.selected_row().unwrap();
+    let checked = row.checked.as_ref().unwrap();
+    assert_eq!(checked.state, State::Changed);
+    assert_eq!(checked.before[0], before.profit);
+    assert_eq!(checked.after.unwrap()[0], row.deal.profit);
+    let names: Vec<&str> = checked.changes.iter().map(|it| it.0.as_str()).collect();
+    assert_eq!(names, ["T1", "T2"]);
+    assert_eq!(checked.changes[0].1.after.unwrap().highest_ask, 12.0);
+    assert_eq!(checked.changes[1].1.after, None);
+    assert_eq!(row.items, ["T1"], "the names follow the new lines");
+    assert_eq!(row.deal.as_of, Some(TAKEN + 300));
+    assert_eq!(row.deal.others, before.others);
+    assert!(view.status().contains("2 items changed"));
+    assert!(!view.app.status.as_ref().unwrap().1);
+    // The next search starts from what was fetched.
+    let rechecked = row.deal.clone();
+    view.press(KeyCode::Char('s'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    assert_eq!(row.deal.profit, rechecked.profit);
+    assert_eq!(row.deal.as_of, Some(TAKEN + 300));
+    let results = view.app.results.as_ref().unwrap();
+    assert_eq!(results.taken, Some((TAKEN, TAKEN + 300)));
+    assert_eq!(row.checked, None);
+}
+
+#[tokio::test]
+async fn a_recheck_that_changes_nothing_says_so() {
+    let mut view = View::with_deals("recheck_same").await;
+    let before = view.app.selected_row().unwrap().deal.clone();
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    let checked = row.checked.as_ref().unwrap();
+    assert_eq!(checked.state, State::Same);
+    assert!(checked.changes.is_empty() && checked.problems.is_empty());
+    assert_eq!(row.deal, before);
+    assert!(view.status().contains("nothing changed"));
+}
+
+#[tokio::test]
+async fn a_haul_that_is_gone_keeps_its_figures() {
+    let mut view = View::with_deals("recheck_gone").await;
+    let before = view.app.selected_row().unwrap().deal.clone();
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders.retain(|(_, order)| !order.is_buy_order);
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    let checked = row.checked.as_ref().unwrap();
+    assert_eq!((checked.state, checked.after), (State::Gone, None));
+    assert_eq!(row.deal, before);
+    let (said, problem) = view.app.status.clone().unwrap();
+    assert!(said.contains("gone") && problem);
+}
+
+#[tokio::test]
+async fn a_haul_below_the_minimum_is_told_from_one_that_is_gone() {
+    let mut view = View::with_deals("recheck_below").await;
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::MinProfit, "800");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders[4].1.price = 12.0;
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let checked = view.app.selected_row().unwrap().checked.clone().unwrap();
+    assert_eq!(checked.state, State::BelowMinimum);
+    assert!(checked.after.unwrap()[0] > 0.0);
+    assert!(view.status().contains("minimums"));
+}
+
+#[tokio::test]
+async fn a_return_below_the_minimum_counts_too() {
+    let mut view = View::with_deals("recheck_roi").await;
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::MinRoi, "60");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders[3].1.price = 12.0;
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let checked = view.app.selected_row().unwrap().checked.clone().unwrap();
+    assert_eq!(checked.state, State::BelowMinimum);
+}
+
+#[tokio::test]
+async fn a_recheck_that_fetches_nothing_changes_nothing_and_says_so() {
+    let mut view = View::with_deals("recheck_failed").await;
+    let before = view.app.selected_row().unwrap().deal.clone();
+    view.market.change(|state| state.refused.push("type_id"));
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    let checked = row.checked.as_ref().unwrap();
+    assert_eq!(checked.state, State::Failed);
+    assert_eq!(checked.problems.len(), 4);
+    assert_eq!(row.deal, before);
+    let (said, problem) = view.app.status.clone().unwrap();
+    assert!(said.contains("could be re-checked") && problem);
+}
+
+#[tokio::test]
+async fn a_row_stays_as_it_was_shown_when_nothing_could_be_fetched() {
+    // What is in memory can be newer than a row, when the re-check of another shared its items.
+    let view = View::with_deals("recheck_newer").await;
+    let row = view.app.selected_row().unwrap();
+    let mut newer = row.deal.clone();
+    newer.lines[0].units -= 1;
+    newer.profit -= 1.0;
+    let found = crate::engine::Rechecked {
+        deal: Some(newer),
+        problems: vec!["refused".to_string()],
+        left_out: None,
+        replaced: false,
+    };
+    let options = view.app.results.as_ref().unwrap().options;
+    let after = row.rechecked(found, &options, &view.session.engine, TAKEN);
+    assert_eq!(after.deal, row.deal);
+    let checked = after.checked.unwrap();
+    assert_eq!(checked.state, State::Failed);
+    assert!(checked.changes.is_empty());
+    assert_eq!(checked.after, Some(checked.before));
+}
+
+#[tokio::test]
+async fn a_recheck_in_part_names_what_failed() {
+    let mut view = View::with_deals("recheck_part").await;
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders[0].1.price = 12.0;
+        state.refused.push("order_type=buy&type_id=2&");
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    let checked = row.checked.as_ref().unwrap();
+    assert_eq!(checked.state, State::Changed);
+    assert!(checked.problems[0].contains("T2"));
+    assert_eq!(row.deal.as_of, Some(TAKEN), "the oldest it still uses");
+    let (said, problem) = view.app.status.clone().unwrap();
+    assert!(said.contains("1 listings could not be replaced") && problem);
+}
+
+#[tokio::test]
+async fn a_stopped_scan_reports_nothing_more() {
+    let mut view = View::with_deals("stopped").await;
+    let shown = view.app.results.clone();
+    let before = view.requests();
+    view.market.change(|state| {
+        state.delay = Duration::from_millis(100);
+        state.modified = Some(TAKEN + 300);
+    });
+    view.press(KeyCode::Char('u'));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    view.press(KeyCode::Esc);
+    assert_eq!(view.app.job, None);
+    assert_eq!(view.status(), "Stopped");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    view.session.receive(&mut view.app, &mut view.receiver);
+    assert_eq!(view.app.results, shown);
+    assert_eq!(view.app.job, None);
+    let asked = view.market.targets(before);
+    assert!(!asked.is_empty());
+    assert!(
+        !asked.iter().any(|it| it.contains("prices")),
+        "it went on to the prices: {asked:?}"
+    );
+}
+
+#[tokio::test]
+async fn what_an_older_job_reports_is_ignored() {
+    let mut view = View::with_deals("older").await;
+    let old = Reporter {
+        run: view.session.run,
+        sender: view.session.sender.clone(),
+    };
+    view.session.stop();
+    let mut results = view.app.results.clone().unwrap();
+    results.pairs = 777;
+    let shown = view.app.results.clone();
+    old.send(Event::Found(Box::new(results.clone()), "old".to_string()));
+    old.send(Event::Failed("old".to_string()));
+    old.send(Event::Listings(77));
+    view.session.receive(&mut view.app, &mut view.receiver);
+    assert_eq!(view.app.results, shown);
+    assert_ne!(view.status(), "old");
+    assert_ne!(view.app.rechecking.0, 77);
+    let new = Reporter {
+        run: view.session.run,
+        ..old
+    };
+    new.send(Event::Found(Box::new(results), "new".to_string()));
+    view.session.receive(&mut view.app, &mut view.receiver);
+    assert_eq!(view.app.results.as_ref().unwrap().pairs, 777);
+}
+
+#[tokio::test]
+async fn orders_of_a_scan_stopped_before_its_search_are_not_used() {
+    let mut view = View::with_deals("incoming").await;
+    let held = view.session.data.clone().unwrap();
+    let reporter = Reporter {
+        run: view.session.run,
+        sender: view.session.sender.clone(),
+    };
+    let other = View::with_deals("incoming_other").await;
+    reporter.send(Event::Loaded(other.session.data.clone().unwrap()));
+    view.session.receive(&mut view.app, &mut view.receiver);
+    view.session.stop();
+    assert!(Arc::ptr_eq(view.session.data.as_ref().unwrap(), &held));
+    view.press(KeyCode::Char('s'));
+    view.idle().await;
+    assert!(Arc::ptr_eq(view.session.data.as_ref().unwrap(), &held));
+}
+
+#[tokio::test]
+async fn settings_that_cannot_be_kept_are_only_logged() {
+    let mut view = View::new("unwritable").await;
+    std::fs::create_dir_all(&view.dir).unwrap();
+    std::fs::write(view.dir.join("config"), "a file where the directory goes").unwrap();
+    view.fill(Field::From, "S1");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(view.app.selected_row().is_some());
+    assert!(view.app.log.iter().any(|it| it.contains("not be saved")));
+}
+
+#[tokio::test]
+async fn log_lines_arrive_whatever_job_runs() {
+    let mut view = View::new("log").await;
+    let message = Message {
+        run: None,
+        event: Event::Log("holding requests".to_string()),
+    };
+    assert!(view.session.sender.send(message).is_ok());
+    view.session.receive(&mut view.app, &mut view.receiver);
+    assert_eq!(view.app.log, ["holding requests"]);
+    assert_eq!(view.app.overlay, Overlay::None);
+}
+
+/// The deals from system 1 to region 1: item 3 is wanted in systems 2 and 3 at one price, which is
+/// one haul, and item 2 in system 1 itself is not.
+async fn with_two_places(name: &str) -> View {
+    let mut view = View::new(name).await;
+    view.market.change(|state| {
+        state.orders.push((1, order(24, Side::Buy, 3, 3, 14.0, 20)));
+    });
+    view.fill(Field::From, "S1");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.press(KeyCode::Enter);
+    view.until(|app| {
+        let rows = app.results.as_ref().map_or(&[][..], |it| &it.rows);
+        rows.len() == 2 && rows.iter().all(|row| row.from.starts_with("Station"))
+    })
+    .await;
+    view
+}
+
+#[tokio::test]
+async fn other_places_are_named_and_stay_after_a_recheck() {
+    let mut view = with_two_places("others").await;
+    let at = |view: &View| {
+        let rows = &view.app.results.as_ref().unwrap().rows;
+        rows.iter().position(|row| row.to_system == "S2").unwrap()
+    };
+    let index = at(&view);
+    let others = vec!["Station 60000003".to_string()];
+    let row = view.app.results.as_ref().unwrap().rows[index].clone();
+    assert_eq!(row.others, others);
+    for _ in 0..index {
+        view.press(KeyCode::Char('j'));
+    }
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders[2].1.price = 11.0;
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let after = view.app.results.as_ref().unwrap().rows[index].clone();
+    assert_eq!(after.checked.as_ref().unwrap().state, State::Changed);
+    assert_eq!((after.others, after.deal.others), (others, row.deal.others));
+    assert_eq!(after.deal.lines[0].highest_ask, 11.0);
+}
+
+#[tokio::test]
+async fn the_selected_deal_is_the_one_re_checked() {
+    let mut view = with_two_places("selected").await;
+    view.press(KeyCode::Char('j'));
+    let items = view.app.selected_row().unwrap().deal.lines.len();
+    let before = view.requests();
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    assert_eq!(view.market.targets(before).len(), 2 * items);
+    let rows = &view.app.results.as_ref().unwrap().rows;
+    assert!(rows[0].checked.is_none() && rows[1].checked.is_some());
+    assert_eq!(rows[1].checked.as_ref().unwrap().state, State::Same);
+}
+
+/// A view whose two items have a second buy order each, so neither is flagged for having one.
+async fn with_two_bids_each(name: &str) -> View {
+    let mut view = View::new(name).await;
+    view.market.change(|state| {
+        let second = [
+            order(24, Side::Buy, 1, 4, 19.0, 80),
+            order(25, Side::Buy, 2, 4, 14.0, 80),
+        ];
+        state.orders.extend(second.map(|order| (2, order)));
+    });
+    view.fill(Field::From, "S1");
+    view.fill(Field::To, "S4");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    view
+}
+
+fn make_new(view: &View, types: &[i32]) {
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 60);
+        for (_, order) in &mut state.orders {
+            if order.is_buy_order && types.contains(&order.type_id) {
+                order.issued = unix_now();
+            }
+        }
+    });
+}
+
+#[tokio::test]
+async fn a_haul_that_flags_hide_is_filtered_and_not_gone() {
+    let mut view = with_two_bids_each("filtered_flags").await;
+    view.press(KeyCode::Char('F'));
+    view.idle().await;
+    let before = view.app.selected_row().unwrap().deal.clone();
+    make_new(&view, &[1, 2]);
+    view.market
+        .change(|state| state.orders[3].1.volume_remain = 70);
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    let checked = row.checked.as_ref().unwrap();
+    assert_eq!(checked.state, State::Filtered);
+    assert_eq!(checked.after, None);
+    assert_eq!(row.deal, before, "what it was, and not what it would be");
+    let without = checked.without.as_ref().unwrap();
+    assert_eq!(without.by, crate::engine::Filter::Flags);
+    assert!(without.meets_minimums);
+    assert_eq!(without.flags, "N");
+    assert!(without.totals[0] > 0.0 && without.totals[0] < before.profit);
+    assert_eq!(checked.changes.len(), 1, "compared with what it would be");
+    assert!(checked.changes[0].1.after.is_some());
+    let (said, problem) = view.app.status.clone().unwrap();
+    assert_eq!(
+        said,
+        "Re-checked, still profitable, but your filters leave it out: flag toggle (F)"
+    );
+    assert!(problem && said.chars().count() <= 80);
+    // It can be re-checked again, and is back when the orders are no longer new.
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 120);
+        state.orders.iter_mut().for_each(|it| it.1.issued = 0);
+        state.orders[3].1.volume_remain = 80;
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let checked = view.app.selected_row().unwrap().checked.clone().unwrap();
+    assert_eq!((checked.state, checked.without), (State::Same, None));
+}
+
+#[tokio::test]
+async fn a_haul_that_a_bid_filter_drops_is_filtered_and_says_so() {
+    let mut view = with_two_bids_each("filtered_bids").await;
+    view.press(KeyCode::Char('v'));
+    view.fill(Field::SkipBids, "1");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::MinProfit, "200");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 60);
+        state.orders.retain(|(_, order)| order.order_id < 24);
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let checked = view.app.selected_row().unwrap().checked.clone().unwrap();
+    assert_eq!(checked.state, State::Filtered);
+    assert!(view.status().ends_with("leave it out: bid filters (v)"));
+    // Both a filter and a minimum exclude it.
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 120);
+        state.orders[4].1.price = 10.9;
+        state.orders[3].1.price = 10.9;
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let checked = view.app.selected_row().unwrap().checked.clone().unwrap();
+    assert_eq!(checked.state, State::Filtered);
+    assert!(!checked.without.unwrap().meets_minimums);
+    let said = view.status();
+    assert!(
+        said.ends_with("leave it out: bid filters (v). Below the minimums too"),
+        "{said}"
+    );
+}
+
+#[tokio::test]
+async fn a_part_that_flags_hide_is_an_ordinary_change() {
+    let mut view = with_two_bids_each("filtered_part").await;
+    view.press(KeyCode::Char('F'));
+    view.idle().await;
+    make_new(&view, &[2]);
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    let checked = row.checked.as_ref().unwrap();
+    assert_eq!((checked.state, &checked.without), (State::Changed, &None));
+    assert_eq!(row.items, ["T1"]);
+    assert_eq!(checked.changes.last().unwrap().1.after, None);
+}
+
+#[tokio::test]
+async fn a_remainder_that_a_filter_keeps_below_the_minimums_says_so() {
+    let mut view = with_two_bids_each("filtered_below").await;
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::MinProfit, "500");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    view.press(KeyCode::Char('F'));
+    view.idle().await;
+    make_new(&view, &[1]);
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    let checked = row.checked.as_ref().unwrap();
+    assert_eq!(checked.state, State::BelowMinimum);
+    assert_eq!(row.items, ["T2"], "what the filters allow");
+    assert_eq!(checked.changes[0].0, "T1");
+    assert_eq!(checked.changes[0].1.after, None);
+    assert_eq!(checked.after.unwrap()[0], row.deal.profit);
+    assert!(checked.without.is_some());
+    assert!(
+        view.status()
+            .ends_with(". It would without: flag toggle (F)")
+    );
+}
+
+/// A view with the deals of two systems on screen, whose names are still being fetched.
+async fn while_names_load(name: &str) -> View {
+    let mut view = View::new(name).await;
+    let slow = Duration::from_millis(500);
+    view.market.change(|state| state.names_delay = slow);
+    view.fill(Field::From, "S1");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(!has_names(&view.app), "they are not here yet");
+    assert!(view.session.naming);
+    asked_for_names(&view).await;
+    view
+}
+
+/// Waits until the server has been asked for names, so what it answers is settled.
+async fn asked_for_names(view: &View) {
+    for _ in 0..2000 {
+        if name_requests(view) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(name_requests(view) > 0, "it is never asked");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
+fn has_names(app: &App) -> bool {
+    let rows = app.results.as_ref().map_or(&[][..], |it| &it.rows);
+    let named = |row: &Row| row.from.starts_with("Station") && row.to.starts_with("Station");
+    !rows.is_empty() && rows.iter().all(named)
+}
+
+fn name_requests(view: &View) -> usize {
+    let targets = view.market.targets(0);
+    targets.iter().filter(|it| it.contains("names")).count()
+}
+
+#[tokio::test]
+async fn names_arrive_after_a_recheck_and_leave_it_as_it_is() {
+    let mut view = while_names_load("names_after_r").await;
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 60);
+        state.orders.retain(|(_, order)| order.order_id != 22);
+        state.orders[0].1.price = 11.0;
+        state.orders[2].1.price = 11.0;
+    });
+    view.press(KeyCode::Char('j'));
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    assert!(!has_names(&view.app), "the re-check is done first");
+    let before = view.app.selected_row().unwrap().clone();
+    let status = view.app.status.clone();
+    assert_eq!(before.checked.as_ref().unwrap().state, State::Changed);
+    view.app.detail_scroll = 3;
+    view.until(has_names).await;
+    let row = view.app.selected_row().unwrap();
+    assert_eq!(view.app.selected, 1);
+    assert_eq!(view.app.detail_scroll, 3);
+    assert_eq!(view.app.status, status);
+    assert_eq!((&row.deal, &row.checked), (&before.deal, &before.checked));
+    assert_eq!((&row.items, &row.route), (&before.items, &before.route));
+    assert_eq!(name_requests(&view), 1);
+    assert!(!view.session.naming);
+}
+
+#[tokio::test]
+async fn names_that_arrive_during_a_recheck_are_not_lost_with_its_row() {
+    let mut view = while_names_load("names_during_r").await;
+    view.market
+        .change(|state| state.delay = Duration::from_millis(1500));
+    view.press(KeyCode::Char('r'));
+    view.until(has_names).await;
+    assert_eq!(view.app.job, Some(Job::Recheck), "it is still running");
+    view.idle().await;
+    assert!(view.app.selected_row().unwrap().checked.is_some());
+    assert!(has_names(&view.app));
+}
+
+#[tokio::test]
+async fn names_arrive_in_the_list_of_a_second_search() {
+    let mut view = while_names_load("names_second").await;
+    view.press(KeyCode::Char('s'));
+    view.idle().await;
+    let sort = |app: &App| app.results.as_ref().unwrap().options.params.sort;
+    assert_eq!(sort(&view.app), crate::deals::SortKey::Profit);
+    assert!(!has_names(&view.app), "the search does not wait for them");
+    view.press(KeyCode::Char('j'));
+    let pairs = |app: &App| -> Vec<_> {
+        let rows = &app.results.as_ref().unwrap().rows;
+        rows.iter()
+            .map(|row| (row.deal.from, row.deal.to))
+            .collect()
+    };
+    let before = pairs(&view.app);
+    view.until(has_names).await;
+    assert_eq!(sort(&view.app), crate::deals::SortKey::Profit);
+    assert_eq!(pairs(&view.app), before);
+    assert_eq!(view.app.selected, 1);
+    assert!(!view.session.naming, "all of them are here");
+    assert_eq!(name_requests(&view), 1, "and were asked for once");
+}
+
+#[tokio::test]
+async fn names_that_a_newer_list_lacks_are_fetched_after_the_others() {
+    let mut view = View::new("names_again").await;
+    let slow = Duration::from_millis(500);
+    view.market.change(|state| state.names_delay = slow);
+    view.fill(Field::From, "S1");
+    view.fill(Field::To, "S2");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::To, "S4");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(view.session.naming && view.session.naming_again);
+    view.until(has_names).await;
+    assert_eq!(view.app.selected_row().unwrap().to, "Station 60000004");
+    assert_eq!(name_requests(&view), 2);
+    assert!(!view.session.naming && !view.session.naming_again);
+}
+
+#[tokio::test]
+async fn a_stopped_recheck_does_not_stop_the_names() {
+    let mut view = while_names_load("names_stopped").await;
+    view.press(KeyCode::Char('r'));
+    view.press(KeyCode::Esc);
+    assert_eq!(view.app.job, None);
+    view.until(has_names).await;
+    assert_eq!(view.app.selected_row().unwrap().checked, None);
+    assert_eq!(view.status(), "Stopped");
+}
+
+#[tokio::test]
+async fn names_arrive_while_a_scan_runs_and_after_it_is_stopped() {
+    let mut view = while_names_load("names_scan").await;
+    view.market
+        .change(|state| state.delay = Duration::from_millis(1500));
+    view.press(KeyCode::Char('u'));
+    view.until(has_names).await;
+    assert_eq!(view.app.job, Some(Job::Scan));
+    view.press(KeyCode::Esc);
+    assert!(has_names(&view.app));
+}
+
+#[tokio::test]
+async fn names_that_failed_are_asked_for_again_for_a_newer_list() {
+    let mut view = View::new("names_failed_again").await;
+    view.market.change(|state| {
+        state.names_delay = Duration::from_millis(500);
+        state.refused.push("/universe/names");
+    });
+    view.fill(Field::From, "S1");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    view.press(KeyCode::Char('s'));
+    view.idle().await;
+    asked_for_names(&view).await;
+    view.market.change(|state| state.refused.clear());
+    view.until(has_names).await;
+    assert_eq!(name_requests(&view), 2);
+    let warnings = &view.app.results.as_ref().unwrap().warnings;
+    assert!(warnings.is_empty(), "nothing is lacking: {warnings:?}");
+}
+
+#[tokio::test]
+async fn a_list_that_lacks_no_name_gets_no_warning_of_an_older_one() {
+    let mut view = View::with_deals("names_old_warning").await;
+    let shown = view.app.results.clone();
+    view.session.naming = true;
+    let message = Message {
+        run: None,
+        event: Event::Named(Some("refused".to_string())),
+    };
+    assert!(view.session.sender.send(message).is_ok());
+    view.session.receive(&mut view.app, &mut view.receiver);
+    assert_eq!(view.app.results, shown);
+    assert!(!view.session.naming);
+}
+
+#[tokio::test]
+async fn nothing_is_asked_for_where_every_name_is_known() {
+    let mut view = View::with_deals("names_known").await;
+    let before = name_requests(&view);
+    view.press(KeyCode::Char('s'));
+    view.idle().await;
+    assert!(has_names(&view.app));
+    assert!(!view.session.naming);
+    assert_eq!(name_requests(&view), before);
+}
+
+#[tokio::test]
+async fn names_that_arrived_during_a_search_are_in_its_list() {
+    let mut view = View::with_deals("names_found").await;
+    let before = view.requests();
+    let mut results = view.app.results.clone().unwrap();
+    results.rows[0].from = "S1 (station 60000001)".to_string();
+    let reporter = Reporter {
+        run: view.session.run,
+        sender: view.session.sender.clone(),
+    };
+    reporter.send(Event::Found(Box::new(results), "found".to_string()));
+    view.session.receive(&mut view.app, &mut view.receiver);
+    assert_eq!(view.app.selected_row().unwrap().from, "Station 60000001");
+    assert_eq!(view.requests(), before);
+}
+
+/// The lines of the selected deal, when its window opens.
+fn lines_of(view: &mut View) -> Option<String> {
+    view.press(KeyCode::Char('e'));
+    if view.app.overlay == Overlay::None {
+        return None;
+    }
+    assert_eq!(view.app.overlay, Overlay::Order(None));
+    view.out.clear();
+    view.press(KeyCode::Char('c'));
+    let sent = clipboard(&view.out);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    view.press(KeyCode::Esc);
+    assert_eq!(view.app.overlay, Overlay::None);
+    sent.into_iter().next()
+}
+
+#[tokio::test]
+async fn an_order_is_sent_by_c_alone_and_asks_nobody() {
+    let mut view = View::with_deals("order").await;
+    let (before, shown) = (view.requests(), view.app.results.clone());
+    view.press(KeyCode::Char('c'));
+    view.press(KeyCode::Char('e'));
+    view.press(KeyCode::Down);
+    view.press(KeyCode::Up);
+    view.press(KeyCode::Char('e'));
+    assert_eq!(view.app.overlay, Overlay::None);
+    view.press(KeyCode::Char('c'));
+    assert_eq!(view.out, b"", "only c in the window writes");
+    assert_eq!(lines_of(&mut view).unwrap(), "T1\t80\nT2\t40\n");
+    view.press(KeyCode::Char('c'));
+    assert_eq!(clipboard(&view.out).len(), 1, "the window is closed");
+    assert_eq!((view.app.job, view.requests()), (None, before));
+    assert_eq!(view.app.results, shown);
+}
+
+#[tokio::test]
+async fn the_order_of_a_deal_that_changed_has_what_the_recheck_found() {
+    let mut view = View::with_deals("order_changed").await;
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders[0].1.volume_remain = 70;
+        state.orders.retain(|(_, order)| order.order_id != 22);
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    assert_eq!(row.checked.as_ref().unwrap().state, State::Changed);
+    assert_eq!((row.deal.cost, row.deal.as_of), (700.0, Some(TAKEN + 300)));
+    assert_eq!(lines_of(&mut view).unwrap(), "T1\t70\n");
+}
+
+#[tokio::test]
+async fn the_order_of_a_deal_that_is_the_same_or_below_the_minimums_is_sent() {
+    let mut view = View::with_deals("order_same").await;
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let state = |view: &View| {
+        view.app
+            .selected_row()
+            .unwrap()
+            .checked
+            .clone()
+            .unwrap()
+            .state
+    };
+    assert_eq!(state(&view), State::Same);
+    assert_eq!(lines_of(&mut view).unwrap(), "T1\t80\nT2\t40\n");
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::MinProfit, "800");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders[4].1.volume_remain = 12;
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    assert_eq!(state(&view), State::BelowMinimum);
+    assert_eq!(lines_of(&mut view).unwrap(), "T1\t80\nT2\t12\n");
+}
+
+#[tokio::test]
+async fn a_failed_recheck_leaves_the_order_as_it_was() {
+    let mut view = View::with_deals("order_failed").await;
+    view.market.change(|state| state.refused.push("type_id"));
+    for _ in 0..2 {
+        view.press(KeyCode::Char('r'));
+        view.idle().await;
+        let row = view.app.selected_row().unwrap();
+        assert_eq!(row.checked.as_ref().unwrap().state, State::Failed);
+        assert_eq!(lines_of(&mut view).unwrap(), "T1\t80\nT2\t40\n");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_recheck_does_not_make_a_deal_that_is_gone_exportable() {
+    let mut view = View::with_deals("order_gone").await;
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders.retain(|(_, order)| !order.is_buy_order);
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let gone = "Not exported: a re-check found it gone, and its figures are from before it";
+    assert_eq!(lines_of(&mut view), None);
+    assert_eq!(view.app.status, Some((gone.to_string(), true)));
+    view.market.change(|state| state.refused.push("type_id"));
+    for _ in 0..2 {
+        view.press(KeyCode::Char('r'));
+        view.idle().await;
+        let row = view.app.selected_row().unwrap();
+        assert_eq!(row.checked.as_ref().unwrap().state, State::Failed);
+        assert_eq!(lines_of(&mut view), None);
+        assert_eq!(view.app.status, Some((gone.to_string(), true)));
+    }
+    view.press(KeyCode::Char('c'));
+    assert_eq!(view.out, b"");
+    // It is back, and then a failure leaves it as that found it.
+    view.market.change(|state| {
+        state.refused.clear();
+        state.modified = Some(TAKEN + 600);
+        state.orders.push((2, order(21, Side::Buy, 1, 4, 20.0, 60)));
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    assert_eq!(lines_of(&mut view).unwrap(), "T1\t60\n");
+    view.market.change(|state| state.refused.push("type_id"));
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    assert_eq!(lines_of(&mut view).unwrap(), "T1\t60\n");
+}
+
+#[tokio::test]
+async fn a_deal_that_filters_leave_out_is_not_exported() {
+    let mut view = with_two_bids_each("order_filtered").await;
+    view.press(KeyCode::Char('F'));
+    view.idle().await;
+    make_new(&view, &[1, 2]);
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let left_out = "Not exported: in a re-check your filters left it out. Its figures are older";
+    assert_eq!(lines_of(&mut view), None);
+    assert_eq!(view.app.status, Some((left_out.to_string(), true)));
+    view.market.change(|state| state.refused.push("type_id"));
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    assert_eq!(lines_of(&mut view), None);
+    assert_eq!(view.app.status, Some((left_out.to_string(), true)));
+}
+
+#[tokio::test]
+async fn a_part_that_is_left_out_is_not_in_the_order() {
+    let mut view = with_two_bids_each("order_part").await;
+    let all = lines_of(&mut view).unwrap();
+    assert!(all.contains("T2\t"), "{all}");
+    view.press(KeyCode::Char('F'));
+    view.idle().await;
+    make_new(&view, &[2]);
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    assert_eq!(lines_of(&mut view).unwrap(), "T1\t100\n");
+}
+
+#[tokio::test]
+async fn an_order_window_closes_when_its_recheck_or_a_search_lands() {
+    let mut view = View::with_deals("order_lands").await;
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders[0].1.volume_remain = 70;
+        state.delay = Duration::from_millis(50);
+    });
+    view.press(KeyCode::Char('r'));
+    view.press(KeyCode::Char('e'));
+    assert_eq!(view.app.overlay, Overlay::Order(None), "it can be read");
+    view.press(KeyCode::Char('c'));
+    assert_eq!(clipboard(&view.out), ["T1\t80\nT2\t40\n"], "what is shown");
+    view.idle().await;
+    assert_eq!(view.app.overlay, Overlay::None);
+    let said = view.status();
+    assert!(
+        said.starts_with("Order window closed. Re-checked, 1 items"),
+        "{said}"
+    );
+    view.press(KeyCode::Char('c'));
+    assert_eq!(clipboard(&view.out).len(), 1, "a late key sends nothing");
+    assert_eq!(lines_of(&mut view).unwrap(), "T1\t70\nT2\t40\n");
+    view.press(KeyCode::Char('s'));
+    view.press(KeyCode::Char('e'));
+    assert_eq!(view.app.overlay, Overlay::Order(None));
+    view.idle().await;
+    assert_eq!(view.app.overlay, Overlay::None);
+    assert!(
+        view.status()
+            .starts_with("Order window closed. Nothing was fetched. ")
+    );
+}
+
+#[tokio::test]
+async fn an_order_window_stays_when_the_recheck_of_another_deal_lands() {
+    let mut view = with_two_places("order_other").await;
+    view.market
+        .change(|state| state.delay = Duration::from_millis(50));
+    let expected = order::text(&view.app.results.as_ref().unwrap().rows[1]);
+    view.press(KeyCode::Char('r'));
+    view.press(KeyCode::Char('j'));
+    view.press(KeyCode::Char('e'));
+    view.idle().await;
+    assert_eq!(view.app.overlay, Overlay::Order(None));
+    assert!(view.status().starts_with("Re-checked"), "{}", view.status());
+    view.press(KeyCode::Char('c'));
+    assert_eq!(clipboard(&view.out), [expected]);
+}
+
+#[tokio::test]
+async fn the_order_is_that_of_the_deal_selected_in_the_list_turned_round() {
+    let mut view = with_two_places("order_turned").await;
+    let rows = view.app.results.as_ref().unwrap().rows.clone();
+    let texts: Vec<String> = rows.iter().map(order::text).collect();
+    assert_ne!(texts[0], texts[1]);
+    assert_eq!(lines_of(&mut view).unwrap(), texts[0]);
+    view.press(KeyCode::Char('S'));
+    assert_eq!(lines_of(&mut view).unwrap(), texts[0], "it stays selected");
+    view.press(KeyCode::Home);
+    assert_eq!(lines_of(&mut view).unwrap(), texts[1]);
+    // The re-check of the deal in the window is told from that of another there too.
+    view.market
+        .change(|state| state.delay = Duration::from_millis(50));
+    view.press(KeyCode::Char('r'));
+    view.press(KeyCode::Char('e'));
+    view.idle().await;
+    assert_eq!(view.app.overlay, Overlay::None);
+}
+
+#[tokio::test]
+async fn an_order_window_goes_on_while_names_arrive() {
+    let mut view = while_names_load("order_names").await;
+    view.press(KeyCode::Char('e'));
+    let expected = order::text(view.app.selected_row().unwrap());
+    view.until(has_names).await;
+    assert_eq!(view.app.overlay, Overlay::Order(None));
+    view.press(KeyCode::Char('c'));
+    assert_eq!(clipboard(&view.out), [expected]);
+}
+
+/// A row taken through re-checks that find `found`, one every 100 seconds from 100 on.
+fn rechecked_by(view: &View, found: &[&str]) -> Row {
+    let row = view.app.selected_row().unwrap();
+    let options = view.app.results.as_ref().unwrap().options;
+    let mut rechecked = row.clone();
+    for (number, what) in found.iter().enumerate() {
+        let left_out = crate::engine::LeftOut {
+            by: crate::engine::Filter::Flags,
+            deal: row.deal.clone(),
+        };
+        let found = crate::engine::Rechecked {
+            deal: (*what == "same").then(|| row.deal.clone()),
+            left_out: (*what == "filtered").then_some(left_out),
+            problems: vec![format!("problem {number}")],
+            replaced: *what != "failed",
+        };
+        let at = 100 * (number as i64 + 1);
+        rechecked = rechecked.rechecked(found, &options, &view.session.engine, at);
+    }
+    rechecked
+}
+
+#[tokio::test]
+async fn failed_rechecks_keep_the_last_answer_and_when_it_was() {
+    /// What re-checks find, what the row is shown as after them, and the answer it is lost by.
+    type Case = (&'static [&'static str], State, Option<(State, i64)>);
+    let view = View::with_deals("last_answer").await;
+    let cases: [Case; 14] = [
+        (&["failed"], State::Failed, None),
+        (&["failed", "failed"], State::Failed, None),
+        (&["gone"], State::Gone, Some((State::Gone, 100))),
+        (&["gone", "failed"], State::Gone, Some((State::Gone, 100))),
+        (
+            &["gone", "failed", "failed"],
+            State::Gone,
+            Some((State::Gone, 100)),
+        ),
+        (
+            &["gone", "failed", "gone"],
+            State::Gone,
+            Some((State::Gone, 300)),
+        ),
+        (
+            &["gone", "failed", "gone", "failed"],
+            State::Gone,
+            Some((State::Gone, 300)),
+        ),
+        (&["gone", "failed", "same"], State::Same, None),
+        (&["gone", "failed", "same", "failed"], State::Failed, None),
+        (
+            &["filtered", "failed"],
+            State::Filtered,
+            Some((State::Filtered, 100)),
+        ),
+        (
+            &["filtered", "failed", "failed"],
+            State::Filtered,
+            Some((State::Filtered, 100)),
+        ),
+        (
+            &["filtered", "failed", "gone"],
+            State::Gone,
+            Some((State::Gone, 300)),
+        ),
+        (
+            &["gone", "filtered", "failed"],
+            State::Filtered,
+            Some((State::Filtered, 200)),
+        ),
+        (
+            &["failed", "filtered", "failed"],
+            State::Filtered,
+            Some((State::Filtered, 200)),
+        ),
+    ];
+    for (found, shown, last) in cases {
+        let row = rechecked_by(&view, found);
+        assert_eq!(row.state(), Some(shown), "{found:?}");
+        let lost = row.lost().map(|it| (it.state, it.at));
+        assert_eq!(lost, last, "{found:?}");
+        let refused = order::refusal(&row).is_some();
+        assert_eq!(refused, last.is_some(), "{found:?}");
+        // The answer is kept whole, and not one inside another.
+        if let Some(lost) = row.lost() {
+            assert_eq!(lost.problems, [format!("problem {}", lost.at / 100 - 1)]);
+            assert_eq!(lost.without.is_some(), lost.state == State::Filtered);
+            assert_eq!(lost.earlier, None, "{found:?}");
+        }
+        let checked = row.checked.as_ref().unwrap();
+        assert_eq!(
+            checked.at,
+            100 * found.len() as i64,
+            "the last one is dated too"
+        );
+        assert_eq!(row.deal, view.app.selected_row().unwrap().deal);
+    }
+    assert_eq!(view.app.selected_row().unwrap().state(), None);
+}
+
+#[tokio::test]
+async fn the_footer_says_what_was_last_found_when_nothing_new_could_be_fetched() {
+    let view = View::with_deals("last_said").await;
+    let said = |found: &[&str]| said_of(&rechecked_by(&view, found), 2);
+    let gone = "Nothing could be re-checked. Last found: gone. See the details";
+    let filtered = "Nothing could be re-checked. Last found: left out by filters. See the details";
+    let filtered = filtered.to_string();
+    assert!(filtered.len() <= 80);
+    for found in [&["gone", "failed"][..], &["gone", "failed", "failed"]] {
+        assert_eq!(said(found), (gone.to_string(), true));
+    }
+    assert_eq!(said(&["filtered", "failed"]), (filtered, true));
+    let plain = "Nothing could be re-checked. 1 listings could not be replaced, see the details";
+    for found in [&["failed"][..], &["gone", "same", "failed"]] {
+        assert_eq!(said(found), (plain.to_string(), true));
+    }
+}
+
+fn row_of(view: &View) -> &Row {
+    view.app.selected_row().unwrap()
+}
+
+#[tokio::test]
+async fn a_deal_that_is_gone_stays_so_until_a_recheck_can_fetch_something() {
+    let mut view = View::with_deals("stays_gone").await;
+    let before = row_of(&view).deal.clone();
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders.retain(|(_, order)| !order.is_buy_order);
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let answer = row_of(&view).checked.clone();
+    view.market.change(|state| state.refused.push("type_id"));
+    for _ in 0..2 {
+        view.press(KeyCode::Char('r'));
+        view.idle().await;
+        let row = row_of(&view);
+        assert_eq!(row.checked.as_ref().unwrap().state, State::Failed);
+        assert_eq!(
+            (row.state(), row.lost()),
+            (Some(State::Gone), answer.as_ref())
+        );
+        assert_eq!(row.checked.as_ref().unwrap().problems.len(), 4);
+        assert_eq!(row.deal, before);
+        assert!(
+            view.status().contains("Last found: gone"),
+            "{}",
+            view.status()
+        );
+        assert!(view.app.status.as_ref().unwrap().1);
+    }
+    // Asked again and answered, it is gone once more.
+    view.market.change(|state| {
+        state.refused.clear();
+        state.modified = Some(TAKEN + 600);
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let checked = row_of(&view).checked.clone().unwrap();
+    assert_eq!((checked.state, checked.earlier), (State::Gone, None));
+    assert!(view.status().contains("it is gone"));
+    // And back, after another failure in between.
+    view.market.change(|state| state.refused.push("type_id"));
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    assert_eq!(row_of(&view).state(), Some(State::Gone));
+    view.market.change(|state| {
+        state.refused.clear();
+        state.modified = Some(TAKEN + 900);
+        state.orders.push((2, order(21, Side::Buy, 1, 4, 20.0, 60)));
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    assert_eq!(
+        (row_of(&view).state(), row_of(&view).lost()),
+        (Some(State::Changed), None)
+    );
+    assert_eq!(row_of(&view).items, ["T1"]);
+    let names = &row_of(&view).checked.as_ref().unwrap().changes;
+    assert_eq!(
+        names.len(),
+        2,
+        "compared with what it was before it was gone"
+    );
+}
+
+#[tokio::test]
+async fn a_deal_that_is_left_out_stays_so_when_nothing_can_be_fetched() {
+    let mut view = with_two_bids_each("stays_filtered").await;
+    view.press(KeyCode::Char('F'));
+    view.idle().await;
+    make_new(&view, &[1, 2]);
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let answer = row_of(&view).checked.clone();
+    assert!(answer.as_ref().unwrap().without.is_some());
+    view.market.change(|state| state.refused.push("type_id"));
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let row = row_of(&view);
+    assert_eq!(
+        (row.state(), row.lost()),
+        (Some(State::Filtered), answer.as_ref())
+    );
+    assert!(view.status().contains("Last found: left out by filters"));
+    assert!(row.matches("t1"), "it is still found by a name");
+    // A search lists what there is, and forgets what re-checks found.
+    view.press(KeyCode::Char('F'));
+    view.idle().await;
+    assert_eq!(row_of(&view).checked, None);
+}

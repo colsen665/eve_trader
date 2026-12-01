@@ -20,6 +20,13 @@ pub struct RegionBook {
     pub mixed: bool,
 }
 
+impl RegionBook {
+    /// Whether nothing of it could be fetched, so it says nothing about the market there.
+    pub fn is_missing(&self) -> bool {
+        self.failed.iter().any(|(number, _)| *number == 1)
+    }
+}
+
 /// Orders of one side by type.
 pub type ByType = BTreeMap<i32, Vec<MarketOrder>>;
 
@@ -32,6 +39,8 @@ pub struct Snapshot {
     pub buys: ByType,
     /// When ESI took each book.
     pub as_of: BTreeMap<(i32, Side), i64>,
+    /// When ESI took the orders of a type that a re-check fetched apart from its book.
+    pub rechecked: BTreeMap<(i32, Side, i32), i64>,
     pub left_out: LeftOut,
 }
 
@@ -49,45 +58,94 @@ pub struct LeftOut {
 impl Snapshot {
     pub fn new(books: &[RegionBook], structures: bool, statics: &StaticData) -> Self {
         let mut snapshot = Self::default();
+        snapshot.add(books, structures, statics);
+        snapshot
+    }
+
+    /// Adds books that are not in it yet.
+    pub fn add(&mut self, books: &[RegionBook], structures: bool, statics: &StaticData) {
         let mut seen: HashSet<(Side, i64)> = HashSet::new();
         for book in books {
             if let Some(as_of) = book.as_of {
-                snapshot.as_of.insert((book.region, book.side), as_of);
+                self.as_of.insert((book.region, book.side), as_of);
             }
             for order in &book.orders {
-                if order.volume_remain <= 0 || !seen.insert((book.side, order.order_id)) {
-                    continue;
-                }
-                if order.in_structure() && !structures {
-                    snapshot.left_out.structures += 1;
-                } else if statics.item(order.type_id).is_none() {
-                    snapshot.left_out.of_unknown_types += 1;
-                    snapshot.left_out.unknown_types.insert(order.type_id);
-                } else {
-                    let side = match book.side {
-                        Side::Sell => &mut snapshot.sells,
-                        Side::Buy => &mut snapshot.buys,
-                    };
-                    side.entry(order.type_id).or_default().push(*order);
+                if order.volume_remain > 0 && seen.insert((book.side, order.order_id)) {
+                    self.admit(order, book.side, structures, statics);
                 }
             }
         }
-        for orders in snapshot.sells.values_mut() {
-            orders.sort_unstable_by(|a, b| {
-                (a.location_id, a.price)
-                    .partial_cmp(&(b.location_id, b.price))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then(a.order_id.cmp(&b.order_id))
-            });
+        self.sells
+            .values_mut()
+            .for_each(|orders| sort(orders, Side::Sell));
+        self.buys
+            .values_mut()
+            .for_each(|orders| sort(orders, Side::Buy));
+    }
+
+    /// Puts an order with the others of its type, or counts it as left out.
+    fn admit(&mut self, order: &MarketOrder, side: Side, structures: bool, statics: &StaticData) {
+        if order.in_structure() && !structures {
+            self.left_out.structures += 1;
+        } else if statics.item(order.type_id).is_none() {
+            self.left_out.of_unknown_types += 1;
+            self.left_out.unknown_types.insert(order.type_id);
+        } else {
+            let orders = self.side_mut(side).entry(order.type_id).or_default();
+            orders.push(*order);
         }
-        for orders in snapshot.buys.values_mut() {
-            orders.sort_unstable_by(|a, b| {
-                b.price
-                    .total_cmp(&a.price)
-                    .then(a.order_id.cmp(&b.order_id))
-            });
+    }
+
+    fn side_mut(&mut self, side: Side) -> &mut ByType {
+        match side {
+            Side::Sell => &mut self.sells,
+            Side::Buy => &mut self.buys,
         }
-        snapshot
+    }
+
+    /// Replaces the orders of one type in one region by `book`, which holds only those. What was
+    /// left out is not counted again.
+    pub fn replace_type(
+        &mut self,
+        book: &RegionBook,
+        type_id: i32,
+        structures: bool,
+        statics: &StaticData,
+    ) {
+        let left_out = self.left_out.clone();
+        let fresh: HashSet<i64> = book.orders.iter().map(|order| order.order_id).collect();
+        let in_region = |order: &MarketOrder| {
+            let system = statics.system(order.system_id);
+            system.is_some_and(|system| system.region == book.region)
+        };
+        let orders = self.side_mut(book.side).entry(type_id).or_default();
+        orders.retain(|order| !in_region(order) && !fresh.contains(&order.order_id));
+        let mut seen = HashSet::new();
+        for order in &book.orders {
+            if order.volume_remain > 0 && order.type_id == type_id && seen.insert(order.order_id) {
+                self.admit(order, book.side, structures, statics);
+            }
+        }
+        self.left_out = left_out;
+        let side = self.side_mut(book.side);
+        if let Some(orders) = side.get_mut(&type_id) {
+            sort(orders, book.side);
+            if orders.is_empty() {
+                side.remove(&type_id);
+            }
+        }
+        if let Some(as_of) = book.as_of {
+            self.rechecked
+                .insert((book.region, book.side, type_id), as_of);
+        }
+    }
+
+    /// When ESI took the orders of a type in one book.
+    pub fn taken(&self, region: i32, side: Side, type_id: i32) -> Option<i64> {
+        let rechecked = self.rechecked.get(&(region, side, type_id));
+        rechecked
+            .or_else(|| self.as_of.get(&(region, side)))
+            .copied()
     }
 
     pub fn counts(&self) -> (usize, usize) {
@@ -101,6 +159,23 @@ impl Snapshot {
             .keys()
             .filter(|id| self.buys.contains_key(id))
             .count()
+    }
+}
+
+/// Sell orders by place and then cheapest first, and buy orders highest first.
+fn sort(orders: &mut [MarketOrder], side: Side) {
+    match side {
+        Side::Sell => orders.sort_unstable_by(|a, b| {
+            (a.location_id, a.price)
+                .partial_cmp(&(b.location_id, b.price))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.order_id.cmp(&b.order_id))
+        }),
+        Side::Buy => orders.sort_unstable_by(|a, b| {
+            b.price
+                .total_cmp(&a.price)
+                .then(a.order_id.cmp(&b.order_id))
+        }),
     }
 }
 
@@ -159,6 +234,114 @@ mod tests {
             vec![with(1, 1, 6, 5.0), with(1, 1, 6, 5.0)],
         )];
         assert_eq!(snapshot(&books, false).counts(), (0, 1));
+    }
+
+    /// Type 1 on both sides of regions 1 and 2, which are systems 1 and 2, and type 2 in region 1.
+    fn two_regions() -> (Snapshot, StaticData) {
+        let statics = world(&[(1, 0.9, 1), (2, 0.9, 2)], &[]);
+        let at = |id, type_id, system, price| MarketOrder {
+            system_id: system,
+            ..with(id, type_id, 60_000_000 + i64::from(system), price)
+        };
+        let book = |region, side, orders| RegionBook {
+            region,
+            ..book(side, orders)
+        };
+        let books = [
+            book(1, Side::Sell, vec![at(1, 1, 1, 5.0), at(2, 2, 1, 5.0)]),
+            book(2, Side::Sell, vec![at(3, 1, 2, 5.0)]),
+            book(1, Side::Buy, vec![at(4, 1, 1, 4.0)]),
+        ];
+        (Snapshot::new(&books, false, &statics), statics)
+    }
+
+    fn ids(orders: Option<&Vec<MarketOrder>>) -> Vec<i64> {
+        orders.map_or(Vec::new(), |orders| {
+            orders.iter().map(|order| order.order_id).collect()
+        })
+    }
+
+    #[test]
+    fn a_type_is_replaced_in_its_own_region_and_side_only() {
+        let (mut snapshot, statics) = two_regions();
+        let mut fresh = book(
+            Side::Sell,
+            vec![with(9, 1, 60_000_001, 7.0), with(8, 1, 60_000_001, 6.0)],
+        );
+        fresh.as_of = Some(50);
+        let before = snapshot.left_out.clone();
+        snapshot.replace_type(&fresh, 1, false, &statics);
+        assert_eq!(
+            ids(snapshot.sells.get(&1)),
+            [8, 9, 3],
+            "sorted, and 1 is gone"
+        );
+        assert_eq!(ids(snapshot.sells.get(&2)), [2]);
+        assert_eq!(ids(snapshot.buys.get(&1)), [4]);
+        assert_eq!(snapshot.left_out, before);
+        assert_eq!(snapshot.taken(1, Side::Sell, 1), Some(50));
+        assert_eq!(snapshot.taken(1, Side::Sell, 2), Some(5));
+        assert_eq!(snapshot.taken(2, Side::Sell, 1), Some(5));
+        assert_eq!(snapshot.taken(1, Side::Buy, 1), Some(5));
+        assert_eq!(snapshot.taken(7, Side::Buy, 1), None);
+    }
+
+    #[test]
+    fn a_type_with_no_orders_left_is_gone() {
+        let (mut snapshot, statics) = two_regions();
+        let mut fresh = book(Side::Buy, Vec::new());
+        fresh.as_of = Some(50);
+        snapshot.replace_type(&fresh, 1, false, &statics);
+        assert!(!snapshot.buys.contains_key(&1));
+        assert_eq!(snapshot.taken(1, Side::Buy, 1), Some(50), "that is known");
+    }
+
+    #[test]
+    fn what_cannot_take_part_is_not_put_in_by_a_replacement() {
+        let (mut snapshot, statics) = two_regions();
+        let mut empty = with(5, 1, 60_000_001, 1.0);
+        empty.volume_remain = 0;
+        let orders = vec![
+            empty,
+            with(6, 1, FIRST_STRUCTURE_ID, 1.0),
+            with(7, 2, 60_000_001, 1.0),
+            with(8, 1, 60_000_001, 1.0),
+            with(8, 1, 60_000_001, 1.0),
+        ];
+        snapshot.replace_type(&book(Side::Sell, orders.clone()), 1, false, &statics);
+        assert_eq!(ids(snapshot.sells.get(&1)), [8, 3]);
+        assert_eq!(ids(snapshot.sells.get(&2)), [2]);
+        assert_eq!(snapshot.left_out, LeftOut::default());
+        snapshot.replace_type(&book(Side::Sell, orders), 1, true, &statics);
+        assert_eq!(ids(snapshot.sells.get(&1)), [8, 3, 6]);
+    }
+
+    #[test]
+    fn an_order_that_moved_to_the_replaced_region_is_not_there_twice() {
+        let (mut snapshot, statics) = two_regions();
+        // An order of a system the static data does not know is in no region.
+        let lost = MarketOrder {
+            system_id: 99,
+            ..with(6, 1, 60_000_001, 5.0)
+        };
+        snapshot.sells.get_mut(&1).unwrap().push(lost);
+        snapshot.replace_type(&book(Side::Sell, vec![lost]), 1, false, &statics);
+        assert_eq!(ids(snapshot.sells.get(&1)), [6, 3]);
+    }
+
+    #[test]
+    fn added_books_are_sorted_in_with_the_others() {
+        let (mut snapshot, statics) = two_regions();
+        let high = MarketOrder {
+            system_id: 2,
+            ..with(7, 1, 60_000_002, 9.0)
+        };
+        let mut added = book(Side::Buy, vec![high]);
+        (added.region, added.as_of) = (2, Some(60));
+        snapshot.add(&[added], false, &statics);
+        assert_eq!(ids(snapshot.buys.get(&1)), [7, 4], "highest first");
+        assert_eq!(snapshot.taken(2, Side::Buy, 1), Some(60));
+        assert_eq!(snapshot.taken(1, Side::Buy, 1), Some(5));
     }
 
     #[test]

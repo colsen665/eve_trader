@@ -1,13 +1,16 @@
 //! Finding profitable hauls in a snapshot of the market.
 
+pub mod change;
 pub mod fill;
 pub mod flags;
 pub mod search;
 pub mod steady;
+pub mod tax;
 
 use fill::Sold;
 use flags::Flags;
 use steady::BidFilter;
+use tax::OwnTax;
 
 /// The base sales tax, and how much of it each level of Accounting removes. From sources dated
 /// 2025, not checked in the current game (ADR 0004).
@@ -67,7 +70,7 @@ pub struct Limits {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Params {
     pub limits: Limits,
-    /// The share of the sale that goes to sales tax.
+    /// The share of the sale that goes to sales tax, where a station has none of its own.
     pub tax: f64,
     pub min_profit: f64,
     /// As a share, 0.05 for 5%.
@@ -122,8 +125,21 @@ pub struct Deal {
     /// When ESI took the oldest of the books used, in unix seconds.
     pub as_of: Option<i64>,
     pub flags: Flags,
-    /// Other places where the same buy orders are filled, with the jumps and the profit there.
-    pub others: Vec<(Spot, u16, f64)>,
+    /// The sales tax where it is delivered, when it is not the usual one.
+    pub own_tax: Option<OwnTax>,
+    /// Other places where the same buy orders are filled.
+    pub others: Vec<Other>,
+}
+
+/// Another place to deliver a deal to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Other {
+    pub to: Spot,
+    pub jumps: u16,
+    /// Of the cargo for this place, at the tax there.
+    pub profit: f64,
+    /// As in [`Deal`].
+    pub own_tax: Option<OwnTax>,
 }
 
 impl Deal {
@@ -133,6 +149,10 @@ impl Deal {
 
     pub fn roi(&self) -> f64 {
         self.profit / self.cost
+    }
+
+    pub fn meets_minimums(&self, params: &Params) -> bool {
+        self.profit >= params.min_profit && self.roi() >= params.min_roi
     }
 
     /// Infinite for a cargo of items that take no room.

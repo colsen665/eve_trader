@@ -154,6 +154,18 @@ impl Limits {
         );
     }
 
+    /// What the group of a route has left, when ESI has said.
+    pub(super) fn of_route(&self, route: &str) -> Option<Budget> {
+        let groups = self.groups.lock().unwrap();
+        let name = groups.of_route.get(route)?;
+        groups.budgets.get(name).map(|budget| Budget {
+            group: name.clone(),
+            remaining: budget.remaining,
+            limit: budget.limit,
+            window: budget.window_text.clone(),
+        })
+    }
+
     /// The group with the smallest share of its budget left.
     pub(super) fn tightest(&self) -> Option<Budget> {
         let groups = self.groups.lock().unwrap();

@@ -22,8 +22,8 @@ on the book is known at scan time.
 - The sell window has a third line, "Safety tax", which was 0 at a high-security NPC station. By
   CCP's notes it concerns Exordium and orders that are not instant. That it is 0 for an immediate
   sale there is **unverified**, and it is not modelled.
-- The tax is the same at every station here. CCP's notes of 2026-11-06 reduce it at Amarr VIII (Oris) -
-  Emperor Family Academy, which is not modelled. TODO has the details.
+- The tax is the same at every station, except at those that ADR 0022 lists with one of their own. CCP's
+  notes of 2026-11-06 reduce it at Amarr VIII (Oris) - Emperor Family Academy, which is **unverified**.
 
 ## Alternatives
 - Sell orders at the destination, buy orders at the source, or both: higher margins, uncertain, and

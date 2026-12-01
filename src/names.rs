@@ -6,9 +6,31 @@ use crate::static_data::StaticData;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const FILE: &str = "station_names.json";
 const NAMES_PATH: &str = "universe/names/";
+
+/// Fetches the names of the stations not known yet. The names are locked only to be read and added
+/// to, so they can be used while ESI is asked.
+pub async fn fetch(
+    names: &Mutex<StationNames>,
+    client: &EsiClient,
+    statics: &StaticData,
+    stations: impl IntoIterator<Item = i64>,
+) -> Result<(), EsiError> {
+    let missing = names.lock().unwrap().missing(statics, stations);
+    let missing: Vec<i64> = missing.into_iter().collect();
+    for batch in missing.chunks(BATCH) {
+        let named: Vec<Named> = client.post(NAMES_PATH, &batch).await?;
+        let mut names = names.lock().unwrap();
+        names
+            .names
+            .extend(named.into_iter().map(|named| (named.id, named.name)));
+        names.save();
+    }
+    Ok(())
+}
 
 /// The most IDs ESI takes in one request.
 const BATCH: usize = 1000;
@@ -39,28 +61,17 @@ impl StationNames {
         }
     }
 
-    /// Fetches the names of the stations not known yet. Places that are not NPC stations are
-    /// skipped: ESI refuses the whole batch when it does not know one of its IDs.
-    pub async fn fetch(
-        &mut self,
-        client: &EsiClient,
+    /// The stations whose names are not known. Places that are not NPC stations are skipped: ESI
+    /// refuses the whole batch when it does not know one of its IDs.
+    pub fn missing(
+        &self,
         statics: &StaticData,
         stations: impl IntoIterator<Item = i64>,
-    ) -> Result<(), EsiError> {
-        let missing: BTreeSet<i64> = stations
+    ) -> BTreeSet<i64> {
+        stations
             .into_iter()
             .filter(|id| !self.names.contains_key(id) && statics.station_system(*id).is_some())
-            .collect();
-        let missing: Vec<i64> = missing.into_iter().collect();
-        for batch in missing.chunks(BATCH) {
-            let named: Vec<Named> = client.post(NAMES_PATH, &batch).await?;
-            self.names
-                .extend(named.into_iter().map(|named| (named.id, named.name)));
-        }
-        if !missing.is_empty() {
-            self.save();
-        }
-        Ok(())
+            .collect()
     }
 
     /// A failure is ignored: the names are in memory, and the next run fetches them again.
@@ -135,14 +146,14 @@ mod tests {
         .await;
         let client = client(&server.base);
         let asked = [60003760, 1_035_466_617_946, 60003760];
-        let mut names = StationNames::load(&dir);
-        names.fetch(&client, &statics, asked).await.unwrap();
+        let names = Mutex::new(StationNames::load(&dir));
+        fetch(&names, &client, &statics, asked).await.unwrap();
         // A later run.
-        let mut names = StationNames::load(&dir);
-        names.fetch(&client, &statics, asked).await.unwrap();
+        let names = Mutex::new(StationNames::load(&dir));
+        fetch(&names, &client, &statics, asked).await.unwrap();
         assert_eq!(server.requests().len(), 1);
         assert_eq!(
-            names.label(60003760, 30000142, &statics),
+            names.lock().unwrap().label(60003760, 30000142, &statics),
             "Jita IV - Moon 4"
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -153,13 +164,11 @@ mod tests {
         let dir = scratch_dir("names_failed");
         let statics = statics(&dir);
         let server = Server::start(|_| Reply::new(400, "no")).await;
-        let mut names = StationNames::load(&dir);
-        assert!(
-            names
-                .fetch(&client(&server.base), &statics, [60003760])
-                .await
-                .is_err()
-        );
+        let names = Mutex::new(StationNames::load(&dir));
+        let client = client(&server.base);
+        let fetched = fetch(&names, &client, &statics, [60003760]).await;
+        assert!(fetched.is_err());
+        let names = names.lock().unwrap();
         assert_eq!(
             names.label(60003760, 30000142, &statics),
             "Jita (station 60003760)"

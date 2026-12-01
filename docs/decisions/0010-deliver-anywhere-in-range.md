@@ -18,6 +18,7 @@ haul can therefore end well before the order's own station.
 
 ## Consequences
 - More pairs to compare than with the orders' own stations. ADR 0012 covers that.
+- Stations with the same buy orders are not each filled. ADR 0024 says which one stands for them.
 - That a bid is filled from an NPC station in another system within its range was checked in game by
   the user on 2026-12-01, from 1 jump away, for ranges of 2 jumps, 40 jumps, and the region.
 - Whether the game counts jumps through another region towards a range is **unverified**. TODO has

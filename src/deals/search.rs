@@ -5,7 +5,8 @@
 use super::fill::{Ask, Bid, Candidate, Fill, Share, Sold, fill};
 use super::flags::{Flags, NEW_SECONDS, is_far_above};
 use super::steady::{Asks, LOWEST_NEAR, steady};
-use super::{Deal, Line, Params, SortKey, Spot, per_jump};
+use super::tax::{StationTax, Taxes};
+use super::{Deal, Line, Other, Params, SortKey, Spot, per_jump};
 use crate::esi::markets::{FIRST_STRUCTURE_ID, MarketOrder, Side};
 use crate::graph::{Graph, UNREACHABLE};
 use crate::market::query::{Ends, Query};
@@ -37,6 +38,8 @@ pub struct Market<'a> {
     pub snapshot: &'a Snapshot,
     /// CCP's average price by type.
     pub averages: &'a HashMap<i32, f64>,
+    /// The stations with a sales tax of their own.
+    pub taxes: &'a [StationTax],
     /// In unix seconds.
     pub now: i64,
 }
@@ -74,17 +77,30 @@ struct Kind<'a> {
     volume: f64,
     sells: &'a [MarketOrder],
     buys: &'a [MarketOrder],
-    /// The delivery systems with a buyer, by the highest price there: the system, that price, and
-    /// the units wanted.
-    wanted: Vec<(usize, f64, f64)>,
+    /// The delivery systems with a buyer, by the most that is left of a sale there.
+    wanted: Vec<Wanted>,
     /// The regions with exactly one buy order.
     lone_buy: BTreeSet<i32>,
     /// What is for sale in each region, when a bid filter compares with it.
     asks: HashMap<i32, Asks>,
 }
 
+/// What a delivery system wants of a type.
+#[derive(Clone, Copy)]
+struct Wanted {
+    system: usize,
+    /// The highest price.
+    bid: f64,
+    /// What is left of it after the lowest tax there.
+    net: f64,
+    units: f64,
+}
+
 /// A type, and its offers with the station and the system each is in.
 type Built<'a> = (Kind<'a>, Vec<(i64, usize, Offer)>);
+
+/// An offer, and the buy orders that reach the delivery system.
+type Item<'a> = (&'a Offer, Vec<&'a MarketOrder>);
 
 /// A source station and a delivery system, with the most its deals can score.
 #[derive(Clone, Copy)]
@@ -147,16 +163,60 @@ fn search_in_chunks(
     }
 }
 
+/// The deal between two places that `search` would find there, whether or not it would list it.
+/// `None` when nothing is profitable or the minimums are not met.
+pub fn between(
+    market: &Market,
+    query: &Query,
+    params: &Params,
+    from: Spot,
+    to: Spot,
+) -> Option<Deal> {
+    let source = market.graph.number(from.system)?;
+    let system = market.graph.number(to.system)?;
+    let ends = Ends {
+        sources: vec![source],
+        destinations: vec![system],
+    };
+    let limit = query.max_jumps.unwrap_or(UNREACHABLE - 1);
+    let distances = market
+        .graph
+        .distances(&[source], query.route_security, limit);
+    if distances[system] == UNREACHABLE {
+        return None;
+    }
+    let index = Index::new(market, &ends, params);
+    let at = |source: &Source| source.station == from.location;
+    let pair = Pair {
+        bound: f64::INFINITY,
+        source: index.sources.iter().position(at)? as u32,
+        system: system as u32,
+        jumps: distances[system],
+    };
+    let items = index.items(market, params, &pair);
+    index.deal(market, params, &pair, &items, to.location)
+}
+
 struct Index<'a> {
     kinds: Vec<Kind<'a>>,
     sources: Vec<Source>,
     /// For each delivery system, the kinds wanted there.
     wanted_at: Vec<Vec<u32>>,
+    taxes: Taxes,
+    /// For each system, the most of a sale that is left there after tax. Bounds use it, since a
+    /// place with a lower tax than the others has to be found too.
+    keeps: Vec<f64>,
 }
 
 impl<'a> Index<'a> {
     fn new(market: &Market<'a>, ends: &Ends, params: &Params) -> Self {
-        let keep = 1.0 - params.tax;
+        let taxes = Taxes::new(market.taxes, market.statics, params.tax, market.now);
+        let keeps: Vec<f64> = (0..market.graph.len())
+            .map(|number| 1.0 - taxes.lowest_in(market.graph.id(number)))
+            .collect();
+        // Of every system something can be delivered to.
+        let most = ends.destinations.iter().map(|&number| keeps[number]);
+        let most = most.fold(1.0 - params.tax, f64::max);
         let members = |numbers: &[usize]| {
             let mut set = vec![false; market.graph.len()];
             numbers.iter().for_each(|&number| set[number] = true);
@@ -172,7 +232,7 @@ impl<'a> Index<'a> {
                 if volume > params.limits.cargo {
                     return None;
                 }
-                let highest = buys.first()?.price * keep;
+                let highest = buys.first()?.price * most;
                 let mut offers = Vec::new();
                 let mut start = 0;
                 for group in sells.chunk_by(|a, b| a.location_id == b.location_id) {
@@ -195,9 +255,9 @@ impl<'a> Index<'a> {
                 }
                 let lowest = offers.iter().map(|o| o.2.ask).min_by(f64::total_cmp)?;
                 let mut wanted: HashMap<usize, (f64, f64)> = HashMap::new();
-                for order in buys.iter().take_while(|order| order.price * keep > lowest) {
+                for order in buys.iter().take_while(|order| order.price * most > lowest) {
                     market.reach.for_each_system(order, |number| {
-                        if is_destination[number] {
+                        if is_destination[number] && order.price * keeps[number] > lowest {
                             let entry = wanted.entry(number).or_insert((order.price, 0.0));
                             entry.1 += f64::from(order.volume_remain);
                         }
@@ -206,11 +266,17 @@ impl<'a> Index<'a> {
                 if wanted.is_empty() {
                     return None;
                 }
-                let mut wanted: Vec<(usize, f64, f64)> = wanted
+                let mut wanted: Vec<Wanted> = wanted
                     .into_iter()
-                    .map(|(number, (price, units))| (number, price, units))
+                    .map(|(system, (bid, units))| Wanted {
+                        system,
+                        bid,
+                        net: bid * keeps[system],
+                        units,
+                    })
                     .collect();
-                wanted.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                wanted
+                    .sort_unstable_by(|a, b| b.net.total_cmp(&a.net).then(a.system.cmp(&b.system)));
                 let kind = Kind {
                     type_id,
                     volume,
@@ -232,8 +298,8 @@ impl<'a> Index<'a> {
         let mut source_at: HashMap<i64, usize> = HashMap::new();
         let mut wanted_at = vec![Vec::new(); market.graph.len()];
         for (number, (kind, offers)) in built.into_iter().enumerate() {
-            for &(system, _, _) in &kind.wanted {
-                wanted_at[system].push(number as u32);
+            for wanted in &kind.wanted {
+                wanted_at[wanted.system].push(number as u32);
             }
             for (station, system, offer) in offers {
                 let source = *source_at.entry(station).or_insert_with(|| {
@@ -255,13 +321,14 @@ impl<'a> Index<'a> {
             kinds,
             sources,
             wanted_at,
+            taxes,
+            keeps,
         }
     }
 
     /// Every pair that can be profitable and meet the minimums, with its bound.
     fn pairs(&self, market: &Market, query: &Query, params: &Params) -> Vec<Pair> {
         let limit = query.max_jumps.unwrap_or(UNREACHABLE - 1);
-        let keep = 1.0 - params.tax;
         let limits = &params.limits;
         (0..self.sources.len())
             .into_par_iter()
@@ -274,8 +341,14 @@ impl<'a> Index<'a> {
                 let mut sums: HashMap<usize, Sum> = HashMap::new();
                 for offer in &source.offers {
                     let kind = &self.kinds[offer.kind];
-                    for &(system, bid, units) in &kind.wanted {
-                        let margin = bid * keep - offer.ask;
+                    for &Wanted {
+                        system,
+                        bid,
+                        net,
+                        units,
+                    } in &kind.wanted
+                    {
+                        let margin = net - offer.ask;
                         if margin <= 0.0 {
                             break;
                         }
@@ -318,18 +391,18 @@ impl<'a> Index<'a> {
             .collect()
     }
 
-    /// The deals of one pair: one for each place of the delivery system whose buy orders differ.
-    fn deals(&self, market: &Market, params: &Params, pair: &Pair) -> Vec<Deal> {
+    /// The offers of a pair's source that have buy orders reaching its delivery system, with them.
+    fn items(&self, market: &Market, params: &Params, pair: &Pair) -> Vec<Item<'_>> {
         let source = &self.sources[pair.source as usize];
         let system = pair.system as usize;
-        let keep = 1.0 - params.tax;
+        let keep = self.keeps[system];
 
         // The offers of kinds wanted in the delivery system. Both lists are in order of kind.
         let mut wanted = self.wanted_at[system]
             .iter()
             .map(|&kind| kind as usize)
             .peekable();
-        let mut items: Vec<(&Offer, Vec<&MarketOrder>)> = Vec::new();
+        let mut items: Vec<Item> = Vec::new();
         for offer in &source.offers {
             while wanted.next_if(|&kind| kind < offer.kind).is_some() {}
             if wanted.peek() != Some(&offer.kind) {
@@ -346,28 +419,119 @@ impl<'a> Index<'a> {
                 items.push((offer, buys));
             }
         }
+        items
+    }
 
-        // NPC stations without orders of their own all have the same ones, so one stands for them.
-        let here = market.graph.id(system);
+    /// The deals of one pair: one for each place of the delivery system whose buy orders or tax
+    /// differ.
+    fn deals(&self, market: &Market, params: &Params, pair: &Pair) -> Vec<Deal> {
+        let items = self.items(market, params, pair);
+        self.places(market, params, pair, &items)
+            .into_iter()
+            .filter_map(|place| self.deal(market, params, pair, &items, place))
+            .collect()
+    }
+
+    /// The places of a pair's delivery system to fill: those with buy orders, those with a tax of
+    /// their own, and an NPC station that stands for the rest of them (ADR 0024).
+    fn places(
+        &self,
+        market: &Market,
+        params: &Params,
+        pair: &Pair,
+        items: &[Item],
+    ) -> BTreeSet<i64> {
+        let source = self.sources[pair.source as usize].station;
+        let here = market.graph.id(pair.system as usize);
         let stations = market
             .statics
             .system(here)
             .map_or(&[][..], |system| &system.stations);
-        let mut places: BTreeSet<i64> = stations
+        // One with a tax of its own has another profit, so it stands for itself alone.
+        let (own_tax, usual): (Vec<i64>, Vec<i64>) = stations
             .iter()
-            .copied()
-            .filter(|&id| id != source.station)
-            .take(1)
-            .collect();
+            .filter(|&&id| id != source)
+            .partition(|&&id| self.taxes.own(id).is_some());
+        let mut places: BTreeSet<i64> = own_tax.into_iter().collect();
         let own = items
             .iter()
             .flat_map(|(_, buys)| buys)
-            .filter(|order| order.system_id == here && order.location_id != source.station);
+            .filter(|order| order.system_id == here && order.location_id != source);
         places.extend(own.map(|order| order.location_id));
+
+        // NPC stations without orders that only they can fill all have the same ones, so one stands
+        // for them. It is the first, unless that has such orders itself.
+        let Some(&first) = usual.first() else {
+            return places;
+        };
+        if places.insert(first) {
+            return places;
+        }
+        let (alone, shared) = self.only_there(market, params, pair, items);
+        let stands = |id: i64| {
+            id < FIRST_STRUCTURE_ID && self.taxes.own(id).is_none() && !alone.contains(&id)
+        };
+        if shared && !places.iter().any(|&id| stands(id)) {
+            places.extend(usual.into_iter().find(|&id| stands(id)));
+        }
         places
-            .into_iter()
-            .filter_map(|place| self.deal(market, params, pair, &items, place))
-            .collect()
+    }
+
+    /// The places with orders that can be filled nowhere else, and whether there are any that earn
+    /// something at every NPC station with the usual tax.
+    ///
+    /// Orders that have no part in a fill there are passed over: those the flag toggle leaves out,
+    /// and those too low. What a bid filter leaves out is not, since it decides what else is. With
+    /// one, an order just below the profitable ones has a part if there is one for it to stand
+    /// behind.
+    fn only_there(
+        &self,
+        market: &Market,
+        params: &Params,
+        pair: &Pair,
+        items: &[Item],
+    ) -> (HashSet<i64>, bool) {
+        let keep = 1.0 - params.tax;
+        let mut alone = HashSet::new();
+        let mut any = false;
+        for item @ (offer, _) in items {
+            let least = lowest_bid(offer.ask, params);
+            // The orders come highest first, so this is settled before one that earns nothing.
+            let mut shared = false;
+            for order in self.shown(market, params, pair, item) {
+                let left = order.price * keep;
+                let earns = left > offer.ask;
+                if !Reach::is_filled_only_there(order) {
+                    shared |= earns;
+                } else if earns || (shared && left > least) {
+                    alone.insert(order.location_id);
+                }
+            }
+            any |= shared;
+        }
+        (alone, any)
+    }
+
+    /// The buy orders of an item that the flag toggle leaves.
+    fn shown<'i>(
+        &self,
+        market: &Market,
+        params: &Params,
+        pair: &Pair,
+        (offer, buys): &'i Item,
+    ) -> impl Iterator<Item = &'i MarketOrder> {
+        let kind = &self.kinds[offer.kind];
+        let from = self.sources[pair.source as usize].station;
+        let to_region = market.graph.region(pair.system as usize);
+        let hide = params.hide_flagged;
+        let hidden = hide && (kind.lone_buy.contains(&to_region) || from >= FIRST_STRUCTURE_ID);
+        let average = market.averages.get(&kind.type_id).copied();
+        let now = market.now;
+        let shown = if hidden { &[][..] } else { &buys[..] };
+        shown
+            .iter()
+            .copied()
+            .filter(move |order| !hide || !order_flags(order, average, now).any())
     }
 
     fn deal(
@@ -375,37 +539,30 @@ impl<'a> Index<'a> {
         market: &Market,
         params: &Params,
         pair: &Pair,
-        items: &[(&Offer, Vec<&MarketOrder>)],
+        items: &[Item],
         place: i64,
     ) -> Option<Deal> {
         let source = &self.sources[pair.source as usize];
         let system = pair.system as usize;
         let from_region = market.graph.region(source.number);
         let to_region = market.graph.region(system);
-        let hide = params.hide_flagged;
+        let tax = self.taxes.at(place);
         let mut books: Vec<Book> = Vec::new();
-        for (offer, buys) in items {
+        for item @ (offer, _) in items {
             let kind = &self.kinds[offer.kind];
-            let average = market.averages.get(&kind.type_id).copied();
-            let lone = kind.lone_buy.contains(&to_region);
-            if hide && (lone || source.station >= FIRST_STRUCTURE_ID) {
-                continue;
-            }
-            let bids = buys
-                .iter()
-                .copied()
+            let bids = self
+                .shown(market, params, pair, item)
                 .filter(|order| Reach::fills_at(order, place))
-                .filter(|order| !hide || !order_flags(order, average, market.now).any())
                 .collect();
             books.push(Book {
                 kind,
                 sells: &kind.sells[offer.start..offer.end],
                 bids,
                 asks: kind.asks.get(&to_region).copied(),
-                floor: offer.ask / (1.0 - params.tax),
+                floor: offer.ask / (1.0 - tax),
             });
         }
-        let (kept, candidates, filled) = fill_books(books, params)?;
+        let (kept, candidates, filled) = fill_books(books, params, tax)?;
         let mut lines = Vec::new();
         for ((share, candidate), (kind, bids)) in
             filled.shares.into_iter().zip(&candidates).zip(&kept)
@@ -430,7 +587,7 @@ impl<'a> Index<'a> {
                 units: share.units,
                 cost: share.cost,
                 sale: share.sale,
-                profit: share.sale * (1.0 - params.tax) - share.cost,
+                profit: share.sale * (1.0 - tax) - share.cost,
                 volume: share.units as f64 * candidate.volume,
                 highest_ask: share.highest_ask,
                 lowest_bid: share.lowest_bid,
@@ -444,12 +601,16 @@ impl<'a> Index<'a> {
                 .then(a.type_id.cmp(&b.type_id))
         });
         let total = |of: fn(&Line) -> f64| lines.iter().map(of).sum::<f64>();
-        let as_of = |region, side| market.snapshot.as_of.get(&(region, side)).copied();
-        let compared = params
-            .bids
-            .needs_asks()
-            .then(|| as_of(to_region, Side::Sell))
-            .flatten();
+        let mut used = vec![(from_region, Side::Sell), (to_region, Side::Buy)];
+        if params.bids.needs_asks() {
+            used.push((to_region, Side::Sell));
+        }
+        let taken = |line: &Line| {
+            let type_id = line.type_id;
+            used.iter()
+                .filter_map(move |&(region, side)| market.snapshot.taken(region, side, type_id))
+                .min()
+        };
         let deal = Deal {
             from: Spot {
                 system: market.graph.id(source.number),
@@ -464,18 +625,15 @@ impl<'a> Index<'a> {
             sale: total(|line| line.sale),
             profit: total(|line| line.profit),
             volume: total(|line| line.volume),
-            as_of: as_of(from_region, Side::Sell)
-                .into_iter()
-                .chain(as_of(to_region, Side::Buy))
-                .chain(compared)
-                .min(),
+            as_of: lines.iter().filter_map(taken).min(),
             flags: lines
                 .iter()
                 .fold(Flags::default(), |all, line| all.merge(line.flags)),
             lines,
+            own_tax: self.taxes.own(place),
             others: Vec::new(),
         };
-        (deal.profit >= params.min_profit && deal.roi() >= params.min_roi).then_some(deal)
+        deal.meets_minimums(params).then_some(deal)
     }
 }
 
@@ -487,7 +645,7 @@ struct Book<'a> {
     bids: Vec<&'a MarketOrder>,
     /// What is for sale in the delivery region.
     asks: Option<Asks>,
-    /// The highest bid that earns nothing.
+    /// The highest bid that earns nothing, at the tax of the delivery place.
     floor: f64,
 }
 
@@ -530,7 +688,7 @@ type Filled<'a> = (
 /// neither stand behind the others nor be the one that is skipped, since the best bid that can be
 /// used would then be counted on. How much is carried is known only after the fill, so such bids
 /// are taken out and the hold is filled again, until there are none.
-fn fill_books<'a>(mut books: Vec<Book<'a>>, params: &Params) -> Option<Filled<'a>> {
+fn fill_books<'a>(mut books: Vec<Book<'a>>, params: &Params, tax: f64) -> Option<Filled<'a>> {
     loop {
         let mut items = Vec::new();
         let mut candidates = Vec::new();
@@ -541,7 +699,7 @@ fn fill_books<'a>(mut books: Vec<Book<'a>>, params: &Params) -> Option<Filled<'a
                 items.push((index, bids));
             }
         }
-        let filled = fill(&candidates, &params.limits, params.tax)?;
+        let filled = fill(&candidates, &params.limits, tax)?;
         let mut changed = false;
         if params.bids.is_active() {
             for (share, (index, offered)) in filled.shares.iter().zip(&items) {
@@ -738,7 +896,12 @@ impl Best {
     fn place(&mut self, deal: Deal) {
         let full = self.rows.len() >= self.depth;
         match self.rows.iter_mut().find(|row| row.is_same_haul(&deal)) {
-            Some(row) => row.deal.others.push((deal.to, deal.jumps, deal.profit)),
+            Some(row) => row.deal.others.push(Other {
+                to: deal.to,
+                jumps: deal.jumps,
+                profit: deal.profit,
+                own_tax: deal.own_tax,
+            }),
             None if !full => self.rows.push(Row::new(deal)),
             None => {}
         }
@@ -751,9 +914,9 @@ impl Best {
             .into_iter()
             .map(|row| {
                 let mut deal = row.deal;
-                let score = |other: &(Spot, u16, f64)| per_jump(other.2, other.1);
+                let score = |other: &Other| per_jump(other.profit, other.jumps);
                 deal.others
-                    .sort_by(|a, b| score(b).total_cmp(&score(a)).then(a.0.cmp(&b.0)));
+                    .sort_by(|a, b| score(b).total_cmp(&score(a)).then(a.to.cmp(&b.to)));
                 deal.others.truncate(MOST_OTHERS);
                 deal
             })

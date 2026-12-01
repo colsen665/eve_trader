@@ -1,0 +1,166 @@
+//! A market on the local test server, for tests that fetch, change it, and fetch again.
+
+use super::markets::{MarketOrder, OrderRange, Side};
+use super::test_server::{Reply, Request, Server};
+use crate::graph::tests::world;
+use crate::static_data::StaticData;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// When the orders are from, in unix seconds. The real clock does not go this far back, so ages in
+/// tests are large and do not depend on it.
+pub(crate) const TAKEN: i64 = 1_700_000_000;
+
+pub(crate) struct State {
+    /// Orders with their region.
+    pub orders: Vec<(i32, MarketOrder)>,
+    /// `Last-Modified` of every listing. `None` leaves it out.
+    pub modified: Option<i64>,
+    /// Parts of the targets that are refused.
+    pub refused: Vec<&'static str>,
+    /// How many tokens are left of 12,000.
+    pub budget: u32,
+    pub delay: Duration,
+    /// How long a request for names takes more than another.
+    pub names_delay: Duration,
+    /// Parts of the targets whose second page is from a time before the first.
+    pub mixed: Vec<&'static str>,
+}
+
+pub(crate) struct TestMarket {
+    pub server: Server,
+    pub state: Arc<Mutex<State>>,
+}
+
+/// 1 - 2 - 3 in region 1 and 3 - 4 to region 2, all high security, each with one station.
+pub(crate) fn statics() -> StaticData {
+    world(
+        &[(1, 0.9, 1), (2, 0.9, 1), (3, 0.7, 1), (4, 0.6, 2)],
+        &[(1, 2), (2, 3), (3, 4)],
+    )
+}
+
+pub(crate) fn order(
+    id: i64,
+    side: Side,
+    type_id: i32,
+    system: i32,
+    price: f64,
+    units: i32,
+) -> MarketOrder {
+    MarketOrder {
+        order_id: id,
+        location_id: 60_000_000 + i64::from(system),
+        price,
+        issued: 0,
+        type_id,
+        system_id: system,
+        volume_remain: units,
+        min_volume: 1,
+        duration: 90,
+        range: OrderRange::Station,
+        is_buy_order: side == Side::Buy,
+    }
+}
+
+impl TestMarket {
+    /// Items 1 and 2 are bought in system 1 at 10, and wanted in system 4 at 20 and 15. Item 3 is
+    /// bought in system 1 at 10 and wanted in system 2 at 14.
+    pub async fn start() -> Self {
+        let state = Arc::new(Mutex::new(State {
+            orders: vec![
+                (1, order(11, Side::Sell, 1, 1, 10.0, 100)),
+                (1, order(12, Side::Sell, 2, 1, 10.0, 50)),
+                (1, order(13, Side::Sell, 3, 1, 10.0, 20)),
+                (2, order(21, Side::Buy, 1, 4, 20.0, 80)),
+                (2, order(22, Side::Buy, 2, 4, 15.0, 40)),
+                (1, order(23, Side::Buy, 3, 2, 14.0, 20)),
+            ],
+            modified: Some(TAKEN),
+            refused: Vec::new(),
+            budget: 11_000,
+            delay: Duration::ZERO,
+            names_delay: Duration::ZERO,
+            mixed: Vec::new(),
+        }));
+        let shared = state.clone();
+        let server = Server::start(move |request| answer(&shared.lock().unwrap(), request)).await;
+        Self { server, state }
+    }
+
+    pub fn change(&self, change: impl FnOnce(&mut State)) {
+        change(&mut self.state.lock().unwrap());
+    }
+
+    /// The targets asked for since `from` requests ago, without the server's own part.
+    pub fn targets(&self, from: usize) -> Vec<String> {
+        let requests = self.server.requests();
+        requests[from..]
+            .iter()
+            .map(|request| request.target.clone())
+            .collect()
+    }
+}
+
+fn answer(state: &State, request: &Request) -> Reply {
+    let target = request.target.as_str();
+    let delay = match target.starts_with("/universe/names") {
+        true => state.delay + state.names_delay,
+        false => state.delay,
+    };
+    if state.refused.iter().any(|part| target.contains(part)) {
+        return Reply::new(400, "refused").delay(delay);
+    }
+    let reply = if target.starts_with("/universe/names") {
+        let ids: Vec<i64> = serde_json::from_str(&request.body).unwrap();
+        let names: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "name": format!("Station {id}")}))
+            .collect();
+        Reply::new(200, serde_json::json!(names).to_string())
+    } else if target.starts_with("/markets/prices") {
+        Reply::new(200, r#"[{"type_id": 1, "average_price": 20.0}]"#)
+    } else {
+        let region = target.split('/').nth(2).unwrap().parse::<i32>().unwrap();
+        let side = request.query("order_type").unwrap();
+        let type_id = request.query("type_id");
+        let orders = state.orders.iter().filter(|(of, order)| {
+            *of == region
+                && order.is_buy_order == (side == "buy")
+                && type_id
+                    .as_ref()
+                    .is_none_or(|id| *id == order.type_id.to_string())
+        });
+        let mixed = state.mixed.iter().any(|part| target.contains(part));
+        let later = request.page() > 1;
+        let orders: Vec<_> = orders.filter(|_| !later).map(|(_, it)| json(it)).collect();
+        let reply = Reply::new(200, serde_json::json!(orders).to_string())
+            .header("x-pages", if mixed { 2 } else { 1 });
+        match state.modified {
+            Some(at) => {
+                let at = if mixed && later { at - 60 } else { at };
+                let time = chrono::DateTime::from_timestamp(at, 0).unwrap();
+                reply.header("last-modified", time.to_rfc2822().replace("+0000", "GMT"))
+            }
+            None => reply,
+        }
+    };
+    reply.budget("12000/15m", state.budget).delay(delay)
+}
+
+fn json(order: &MarketOrder) -> serde_json::Value {
+    let issued = chrono::DateTime::from_timestamp(order.issued, 0).unwrap();
+    let range = match order.range {
+        OrderRange::Station => "station".to_string(),
+        OrderRange::SolarSystem => "solarsystem".to_string(),
+        OrderRange::Jumps(jumps) => jumps.to_string(),
+        OrderRange::Region => "region".to_string(),
+    };
+    serde_json::json!({
+        "order_id": order.order_id, "location_id": order.location_id, "price": order.price,
+        "issued": issued.to_rfc3339(), "type_id": order.type_id, "system_id": order.system_id,
+        "volume_remain": order.volume_remain, "volume_total": order.volume_remain,
+        "min_volume": order.min_volume, "duration": order.duration, "range": range,
+        "is_buy_order": order.is_buy_order,
+    })
+}

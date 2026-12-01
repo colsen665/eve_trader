@@ -1,8 +1,9 @@
 use super::*;
 use crate::deals::Limits;
 use crate::deals::steady::BidFilter;
+use crate::deals::tax::OwnTax;
 use crate::esi::markets::OrderRange;
-use crate::graph::tests::{ANY, world};
+use crate::graph::tests::{ANY, crowded_world, world};
 use crate::market::query::{Place, parse_floor};
 use crate::market::snapshot::RegionBook;
 use crate::static_data::SecurityFilter;
@@ -19,6 +20,7 @@ struct Setup {
     reach: Reach,
     snapshot: Snapshot,
     averages: HashMap<i32, f64>,
+    taxes: Vec<StationTax>,
 }
 
 impl Setup {
@@ -49,6 +51,7 @@ impl Setup {
             snapshot: Snapshot::new(&books, true, &statics),
             reach: Reach::new(graph.clone()),
             averages: HashMap::new(),
+            taxes: Vec::new(),
             graph,
             statics,
         }
@@ -61,8 +64,18 @@ impl Setup {
             reach: &self.reach,
             snapshot: &self.snapshot,
             averages: &self.averages,
+            taxes: &self.taxes,
             now: NOW,
         }
+    }
+
+    /// The tax of a place, where the usual one is `usual`.
+    fn tax(&self, usual: f64, place: i64) -> f64 {
+        let own = self
+            .taxes
+            .iter()
+            .find(|it| it.station == place && NOW < it.end);
+        own.map_or(usual, |own| usual * own.share)
     }
 
     fn search(&self, query: &Query, params: &Params) -> Found {
@@ -163,7 +176,7 @@ fn a_ranged_order_is_delivered_to_the_nearest_place_and_shown_once() {
     assert_eq!(found.deals.len(), 1, "one haul, not one for each system");
     let deal = &found.deals[0];
     assert_eq!((deal.to.system, deal.jumps), (2, 1));
-    let others: Vec<(i32, u16)> = deal.others.iter().map(|o| (o.0.system, o.1)).collect();
+    let others: Vec<(i32, u16)> = deal.others.iter().map(|o| (o.to.system, o.jumps)).collect();
     assert_eq!(
         others,
         [(3, 2)],
@@ -322,7 +335,7 @@ fn a_cargo_that_differs_in_a_trifle_is_the_same_haul() {
     let found = near_duplicates(20.0).search(&Query::default(), &params());
     assert_eq!(found.deals.len(), 1, "100 of 120 is shared");
     assert_eq!(found.deals[0].others.len(), 1);
-    assert_eq!(found.deals[0].others[0].0.system, 3);
+    assert_eq!(found.deals[0].others[0].to.system, 3);
 }
 
 #[test]
@@ -354,6 +367,10 @@ fn the_same_orders_from_another_source_are_another_haul() {
 }
 
 fn random_world(rng: &mut StdRng) -> (StaticData, Vec<i32>) {
+    random_world_of(rng, 1)
+}
+
+fn random_world_of(rng: &mut StdRng, stations: i64) -> (StaticData, Vec<i32>) {
     let count = rng.gen_range(3..=9);
     let systems: Vec<(i32, f64, i32)> = (1..=count)
         .map(|id| (id, [0.9, 0.7, 0.5, 0.3][rng.gen_range(0..4)], 1 + id % 2))
@@ -363,7 +380,8 @@ fn random_world(rng: &mut StdRng) -> (StaticData, Vec<i32>) {
         gates.push((rng.gen_range(1..=count), rng.gen_range(1..=count)));
     }
     gates.retain(|(a, b)| a != b);
-    (world(&systems, &gates), (1..=count).collect())
+    let statics = crowded_world(&systems, &gates, stations);
+    (statics, (1..=count).collect())
 }
 
 fn random_orders(
@@ -401,6 +419,15 @@ fn random_orders(
         .collect()
 }
 
+/// Puts each order that is at a station at one of so many in its system.
+fn spread(rng: &mut StdRng, orders: &mut [MarketOrder], stations: i64) {
+    for order in orders {
+        if order.location_id < FIRST_STRUCTURE_ID {
+            order.location_id += 1000 * rng.gen_range(0..stations);
+        }
+    }
+}
+
 /// Every deal there is, found the slow way: every place against every other, with nothing shared
 /// with the search but the fill. Merged the slow way too, over the whole list at once.
 fn every_deal(setup: &Setup, query: &Query, params: &Params) -> Vec<Deal> {
@@ -416,7 +443,10 @@ fn every_deal(setup: &Setup, query: &Query, params: &Params) -> Vec<Deal> {
         .chain(&buys)
         .map(|order| (order.system_id, order.location_id))
         .collect();
-    places.extend(setup.statics.systems().map(|s| (s.id, s.stations[0])));
+    // Every station, whether or not it has orders. None stands for another, as they do in a search.
+    for system in setup.statics.systems() {
+        places.extend(system.stations.iter().map(|&station| (system.id, station)));
+    }
     for &(from_system, from) in &places {
         let a = graph.number(from_system).unwrap();
         let limit = query.max_jumps.unwrap_or(UNREACHABLE - 1);
@@ -468,17 +498,11 @@ fn every_deal(setup: &Setup, query: &Query, params: &Params) -> Vec<Deal> {
                     }
                 })
                 .collect();
-            let Some(filled) = fill(&candidates, &params.limits, params.tax) else {
+            let tax = setup.tax(params.tax, to);
+            let Some(filled) = fill(&candidates, &params.limits, tax) else {
                 continue;
             };
-            let total =
-                |of: fn(&crate::deals::fill::Share) -> f64| filled.shares.iter().map(of).sum();
-            let (cost, sale): (f64, f64) = (total(|s| s.cost), total(|s| s.sale));
-            let profit = sale * (1.0 - params.tax) - cost;
-            if profit < params.min_profit || profit / cost < params.min_roi {
-                continue;
-            }
-            let lines = filled
+            let mut lines: Vec<Line> = filled
                 .shares
                 .iter()
                 .zip(1..)
@@ -488,7 +512,7 @@ fn every_deal(setup: &Setup, query: &Query, params: &Params) -> Vec<Deal> {
                     units: share.units,
                     cost: share.cost,
                     sale: share.sale,
-                    profit: share.sale * (1.0 - params.tax) - share.cost,
+                    profit: share.sale * (1.0 - tax) - share.cost,
                     volume: 0.0,
                     highest_ask: 0.0,
                     lowest_bid: 0.0,
@@ -496,6 +520,15 @@ fn every_deal(setup: &Setup, query: &Query, params: &Params) -> Vec<Deal> {
                     flags: Flags::default(),
                 })
                 .collect();
+            // Added up in the order of the search, so that hauls that score the same are in the same
+            // order.
+            lines.sort_by(|a, b| b.profit.total_cmp(&a.profit));
+            let total = |of: fn(&Line) -> f64| lines.iter().map(of).sum::<f64>();
+            let (cost, sale) = (total(|line| line.cost), total(|line| line.sale));
+            let profit = total(|line| line.profit);
+            if profit < params.min_profit || profit / cost < params.min_roi {
+                continue;
+            }
             let deal = Deal {
                 from: Spot {
                     system: from_system,
@@ -512,12 +545,22 @@ fn every_deal(setup: &Setup, query: &Query, params: &Params) -> Vec<Deal> {
                 volume: filled.shares.iter().map(|share| share.units as f64).sum(),
                 lines,
                 as_of: None,
+                own_tax: (tax != params.tax).then_some(OwnTax {
+                    rate: tax,
+                    usual: params.tax,
+                    end: 0,
+                }),
                 flags: Flags::default(),
                 others: Vec::new(),
             };
             deals.push(deal);
         }
     }
+    merged(deals, params)
+}
+
+/// The rows of a list of deals, with every other place of each.
+fn merged(mut deals: Vec<Deal>, params: &Params) -> Vec<Deal> {
     deals.sort_by(|a, b| {
         let score = |deal: &Deal| deal.key(params.sort);
         score(b)
@@ -526,23 +569,29 @@ fn every_deal(setup: &Setup, query: &Query, params: &Params) -> Vec<Deal> {
     });
     let mut rows: Vec<Deal> = Vec::new();
     for deal in deals {
-        let same = rows.iter().any(|row| {
+        let same = rows.iter_mut().find(|row| {
             let mut common = 0.0;
             for line in &deal.lines {
-                for sold in &line.bids {
-                    let same = row.lines.iter().any(|other| {
+                let same = |sold: &&Sold| {
+                    row.lines.iter().any(|other| {
                         other.type_id == line.type_id
                             && other.bids.iter().any(|bid| bid.price == sold.price)
-                    });
-                    if same {
-                        common += line.profit / line.units as f64 * sold.units as f64;
-                    }
-                }
+                    })
+                };
+                // Divided last, so that 20 of 25 units are exactly 80%.
+                let units: u64 = line.bids.iter().filter(same).map(|sold| sold.units).sum();
+                common += line.profit * units as f64 / line.units as f64;
             }
             row.from == deal.from && common / deal.profit >= 0.8
         });
-        if !same {
-            rows.push(deal);
+        match same {
+            Some(row) => row.others.push(Other {
+                to: deal.to,
+                jumps: deal.jumps,
+                profit: deal.profit,
+                own_tax: deal.own_tax,
+            }),
+            None => rows.push(deal),
         }
     }
     rows
@@ -865,11 +914,15 @@ fn what_a_cargo_counts_on_does_not_depend_on_its_best_bids() {
 #[test]
 fn the_pruned_search_finds_what_evaluating_every_pair_finds() {
     let mut rng = StdRng::seed_from_u64(7);
-    let (mut found_any, mut pruned) = (0, 0);
+    let mut found_any = 0;
+    let mut tested = Tested::default();
     for round in 0..600 {
-        let (statics, systems) = random_world(&mut rng);
-        let sells = random_orders(&mut rng, &systems, 1, (10, 60));
-        let buys = random_orders(&mut rng, &systems, 1000, (5, 50));
+        let stations = rng.gen_range(1..=4);
+        let (statics, systems) = random_world_of(&mut rng, stations);
+        let mut sells = random_orders(&mut rng, &systems, 1, (10, 60));
+        let mut buys = random_orders(&mut rng, &systems, 1000, (5, 50));
+        spread(&mut rng, &mut sells, stations);
+        spread(&mut rng, &mut buys, stations);
         let setup = Setup::new(statics, sells, buys);
         let security =
             |rng: &mut StdRng| SecurityFilter::at_least([-10, 4, 5, 8][rng.gen_range(0..4)]);
@@ -903,25 +956,1414 @@ fn the_pruned_search_finds_what_evaluating_every_pair_finds() {
             hide_flagged: false,
             bids: BidFilter::default(),
         };
-        let ends = Ends::find(&query, &setup.graph, &setup.statics);
-        // One pair at a time, since a chunk as large as the case would leave nothing to prune.
-        let found = search_in_chunks(&setup.market(), &query, &ends, &params, 1);
         let expected = every_deal(&setup, &query, &params);
-        let score = |deal: &Deal| deal.key(params.sort);
-        let expected: Vec<f64> = expected.iter().take(params.depth).map(score).collect();
-        let scores: Vec<f64> = found.deals.iter().map(score).collect();
-        assert_eq!(scores.len(), expected.len(), "round {round}");
-        for (score, expected) in scores.iter().zip(&expected) {
-            let tolerance = 1e-9 * expected.abs().max(1.0);
-            assert!(
-                (score - expected).abs() <= tolerance,
-                "round {round}: {scores:?} {expected:?}"
-            );
-        }
-        found_any += usize::from(!scores.is_empty());
-        pruned += usize::from(found.filled < found.pairs);
+        found_any += usize::from(!expected.is_empty());
+        compare(&setup, &query, &params, &expected, &mut tested, round);
     }
-    println!("{found_any} of 600 rounds found deals, {pruned} pruned pairs");
+    println!("{found_any} of 600 rounds found deals, {tested:?}");
     assert!(found_any > 300, "the cases are too easy: {found_any}");
-    assert!(pruned > 100, "pruning is hardly tested: {pruned}");
+    assert!(tested.stood > 100 && tested.distinct > 100, "{tested:?}");
+    assert!(tested.pruned[..3].iter().all(|&rounds| rounds > 100));
+}
+
+#[test]
+fn a_pair_filled_by_itself_is_the_deal_the_search_found() {
+    let mut rng = StdRng::seed_from_u64(23);
+    let (mut deals, mut filtered) = (0, 0);
+    for round in 0..300 {
+        let (statics, systems) = random_world(&mut rng);
+        let sells = random_orders(&mut rng, &systems, 1, (10, 40));
+        let buys = random_orders(&mut rng, &systems, 1000, (20, 60));
+        let setup = Setup::new(statics, sells, buys);
+        let mut params = params();
+        if round % 2 == 0 {
+            params.bids = random_filter(&mut rng);
+        }
+        params.limits.cargo = rng.gen_range(5.0..80.0);
+        params.tax = 0.05;
+        let query = Query {
+            from_security: ANY,
+            to_security: ANY,
+            route_security: ANY,
+            structures: true,
+            ..Query::default()
+        };
+        for deal in setup.search(&query, &params).deals {
+            let alone = between(&setup.market(), &query, &params, deal.from, deal.to);
+            let expected = Deal {
+                others: Vec::new(),
+                ..deal
+            };
+            assert_eq!(alone.as_ref(), Some(&expected), "round {round}");
+            deals += 1;
+            filtered += usize::from(params.bids.is_active());
+        }
+    }
+    assert!(
+        deals > 500 && filtered > 100,
+        "too easy: {deals} {filtered}"
+    );
+}
+
+#[test]
+fn a_pair_beyond_the_limits_or_without_a_market_has_no_deal() {
+    let sells = vec![order(1, 1, 1, 10.0, 5)];
+    let setup = Setup::new(line(), sells, vec![order(2, 1, 4, 20.0, 3)]);
+    let spot = |system: i32| Spot {
+        system,
+        location: 60_000_000 + i64::from(system),
+    };
+    let find = |max_jumps, min_profit, from, to| {
+        let query = Query {
+            max_jumps,
+            ..Query::default()
+        };
+        let params = Params {
+            min_profit,
+            ..params()
+        };
+        between(&setup.market(), &query, &params, spot(from), spot(to)).is_some()
+    };
+    assert!(find(Some(3), 30.0, 1, 4));
+    assert!(!find(Some(2), 30.0, 1, 4), "too far");
+    assert!(!find(None, 30.1, 1, 4), "too little");
+    assert!(!find(None, 0.0, 2, 4), "nothing is sold there");
+    assert!(!find(None, 0.0, 1, 3), "nothing is wanted there");
+    assert!(!find(None, 0.0, 99, 4) && !find(None, 0.0, 1, 99));
+}
+
+#[test]
+fn a_deal_is_as_old_as_the_oldest_orders_it_uses() {
+    let sells = vec![order(1, 1, 1, 10.0, 5), order(2, 2, 1, 10.0, 5)];
+    let buys = vec![order(3, 1, 4, 20.0, 5), order(4, 2, 4, 20.0, 5)];
+    let mut setup = Setup::new(line(), sells, buys);
+    let age = |setup: &Setup| setup.search(&Query::default(), &params()).deals[0].as_of;
+    // Region 1 is from NOW - 1 and region 2 from NOW - 2.
+    assert_eq!(age(&setup), Some(NOW - 2));
+    let mut recheck = |region, side, type_id, at| {
+        let key = (region, side, type_id);
+        setup.snapshot.rechecked.insert(key, at);
+        age(&setup)
+    };
+    assert_eq!(
+        recheck(2, Side::Buy, 1, NOW),
+        Some(NOW - 2),
+        "item 2 is not"
+    );
+    assert_eq!(
+        recheck(2, Side::Buy, 2, NOW),
+        Some(NOW - 1),
+        "nor is buying"
+    );
+    assert_eq!(recheck(1, Side::Sell, 1, NOW), Some(NOW - 1));
+    assert_eq!(recheck(1, Side::Sell, 2, NOW), Some(NOW));
+    assert_eq!(recheck(2, Side::Sell, 2, NOW - 9), Some(NOW), "not used");
+    assert_eq!(recheck(2, Side::Buy, 9, NOW - 9), Some(NOW), "not carried");
+}
+
+#[test]
+fn a_deal_is_as_old_as_the_sell_orders_a_filter_compares_with() {
+    let sells = vec![order(1, 1, 1, 10.0, 5), order(3, 1, 4, 21.0, 5)];
+    let mut setup = Setup::new(line(), sells, vec![order(2, 1, 4, 20.0, 5)]);
+    let filter = BidFilter {
+        max_spread: Some(10.0),
+        ..BidFilter::default()
+    };
+    setup.snapshot.as_of.insert((2, Side::Sell), NOW - 50);
+    let age = |params| setup.search(&Query::default(), &params).deals[0].as_of;
+    assert_eq!(age(with_bids(filter)), Some(NOW - 50));
+    assert_eq!(age(params()), Some(NOW - 2));
+}
+
+fn own_tax(station: i64, share: f64) -> StationTax {
+    StationTax {
+        station,
+        share,
+        end: NOW + 1,
+    }
+}
+
+/// Two stations in each system of `line`, at 60,000,000 and at 60,001,000 plus its ID.
+fn two_stations(sells: Vec<MarketOrder>, buys: Vec<MarketOrder>, taxes: &[StationTax]) -> Setup {
+    let statics = crowded_world(
+        &[(1, 0.9, 1), (2, 0.9, 1), (3, 0.9, 1), (4, 0.9, 2)],
+        &[(1, 2), (2, 3), (3, 4)],
+        2,
+    );
+    Setup {
+        taxes: taxes.to_vec(),
+        ..Setup::new(statics, sells, buys)
+    }
+}
+
+const FIRST: i64 = 60_000_002;
+const SECOND: i64 = 60_001_002;
+
+/// Item 1 from system 1, wanted in systems 2 and 3 by an order that is placed in system 3.
+fn ranged(price: f64) -> (Vec<MarketOrder>, Vec<MarketOrder>) {
+    let buy = MarketOrder {
+        range: OrderRange::Jumps(1),
+        ..order(2, 1, 3, price, 5)
+    };
+    (vec![order(1, 1, 1, 10.0, 5)], vec![buy])
+}
+
+fn taxed(tax: f64) -> Params {
+    Params { tax, ..params() }
+}
+
+#[test]
+fn a_margin_that_only_a_lower_tax_leaves_is_found() {
+    for sort in SortKey::ALL {
+        for place in [FIRST, SECOND] {
+            let (sells, buys) = ranged(12.0);
+            let setup = two_stations(sells, buys, &[own_tax(place, 0.5)]);
+            let params = Params {
+                sort,
+                ..taxed(0.25)
+            };
+            let found = setup.search(&Query::default(), &params);
+            assert_eq!(found.deals.len(), 1, "12 leaves 9 at 25% and 10.5 at 12.5%");
+            let deal = &found.deals[0];
+            assert_eq!((deal.to.location, deal.profit), (place, 2.5));
+            assert_eq!((deal.others.len(), deal.lines[0].profit), (0, 2.5));
+            let expected = OwnTax {
+                rate: 0.125,
+                usual: 0.25,
+                end: NOW + 1,
+            };
+            assert_eq!(deal.own_tax, Some(expected));
+        }
+    }
+}
+
+#[test]
+fn a_tax_of_its_own_ends_at_the_time_of_the_search() {
+    let (sells, buys) = ranged(12.0);
+    let mut setup = two_stations(sells, buys, &[]);
+    let mut count = |end| {
+        setup.taxes = vec![StationTax {
+            end,
+            ..own_tax(SECOND, 0.5)
+        }];
+        setup.search(&Query::default(), &taxed(0.25)).deals.len()
+    };
+    assert_eq!((count(NOW + 1), count(NOW), count(NOW - 1)), (1, 0, 0));
+}
+
+#[test]
+fn a_station_with_its_own_tax_neither_stands_for_another_nor_is_stood_for() {
+    for (own, other) in [(FIRST, SECOND), (SECOND, FIRST)] {
+        let (sells, buys) = ranged(20.0);
+        let setup = two_stations(sells, buys, &[own_tax(own, 0.5)]);
+        let params = Params {
+            sort: SortKey::Profit,
+            ..taxed(0.25)
+        };
+        let found = setup.search(&Query::default(), &params);
+        let deal = &found.deals[0];
+        assert_eq!((deal.to.location, deal.profit), (own, 37.5));
+        let same = deal.others.iter().find(|it| it.to.location == other);
+        let same = same.expect("the other station of its system");
+        assert_eq!((same.profit, same.own_tax), (25.0, None));
+        let in_system = deal.others.iter().filter(|it| it.to.system == 2).count();
+        assert_eq!(in_system, 1);
+    }
+}
+
+#[test]
+fn a_place_with_another_tax_is_merged_with_its_own_profit() {
+    let (sells, buys) = ranged(20.0);
+    let setup = two_stations(sells, buys, &[own_tax(60_001_003, 0.5)]);
+    let first = |sort| {
+        let params = Params {
+            sort,
+            ..taxed(0.25)
+        };
+        let mut found = setup.search(&Query::default(), &params);
+        assert_eq!(found.deals.len(), 1, "one haul");
+        found.deals.remove(0)
+    };
+    // 25 over 1 jump, against 37.5 over 2.
+    let near = first(SortKey::ProfitPerJump);
+    assert_eq!((near.to.system, near.profit, near.own_tax), (2, 25.0, None));
+    let other = near.others.iter().find(|it| it.to.location == 60_001_003);
+    let rate = |tax: Option<OwnTax>| tax.map(|tax| tax.rate);
+    let other = other.unwrap();
+    assert_eq!((other.profit, rate(other.own_tax)), (37.5, Some(0.125)));
+    let far = first(SortKey::Profit);
+    assert_eq!((far.to.location, far.profit), (60_001_003, 37.5));
+    assert_eq!(rate(far.own_tax), Some(0.125));
+    assert!(far.others.iter().all(|it| it.own_tax.is_none()));
+}
+
+#[test]
+fn the_tax_is_that_of_the_place_delivered_to() {
+    // The order is placed at a station with a tax of its own, and reaches the others.
+    let (sells, buys) = ranged(20.0);
+    let setup = two_stations(sells, buys, &[own_tax(60_000_003, 0.5)]);
+    let found = setup.search(&Query::default(), &taxed(0.25));
+    let deal = &found.deals[0];
+    assert_eq!((deal.to.system, deal.profit, deal.own_tax), (2, 25.0, None));
+    let at = |place| deal.others.iter().find(|it| it.to.location == place);
+    assert_eq!(at(60_000_003).unwrap().profit, 37.5);
+    assert_eq!(at(60_001_003).unwrap().profit, 25.0);
+}
+
+#[test]
+fn the_tax_where_the_goods_are_bought_does_not_matter() {
+    let (sells, buys) = ranged(20.0);
+    let setup = two_stations(sells, buys, &[own_tax(60_000_001, 0.0)]);
+    let found = setup.search(&Query::default(), &taxed(0.25));
+    assert_eq!(
+        (found.deals[0].profit, found.deals[0].own_tax),
+        (25.0, None)
+    );
+}
+
+#[test]
+fn a_higher_tax_of_its_own_hides_no_other_place() {
+    let (sells, buys) = ranged(12.0);
+    let setup = two_stations(sells, buys, &[own_tax(FIRST, 9.0)]);
+    let found = setup.search(&Query::default(), &taxed(0.1));
+    assert_eq!(found.deals[0].to.location, SECOND);
+    assert!((found.deals[0].profit - 4.0).abs() < 1e-9);
+}
+
+#[test]
+fn the_minimums_are_met_with_the_tax_of_the_place() {
+    let (sells, buys) = ranged(20.0);
+    let setup = two_stations(sells, buys, &[own_tax(SECOND, 0.5)]);
+    let deals = |min_profit, min_roi| {
+        let params = Params {
+            min_profit,
+            min_roi,
+            ..taxed(0.25)
+        };
+        let found = setup.search(&Query::default(), &params);
+        let places: Vec<i64> = found.deals.iter().map(|it| it.to.location).collect();
+        (places, found.deals.iter().all(|it| it.others.is_empty()))
+    };
+    // 37.5 of 50 there, and 25 of 50 at the others.
+    assert_eq!(deals(37.5, 0.0), (vec![SECOND], true));
+    assert_eq!(deals(37.6, 0.0), (vec![], true));
+    assert_eq!(deals(0.0, 0.75), (vec![SECOND], true));
+    assert_eq!(deals(0.0, 0.76), (vec![], true));
+}
+
+#[test]
+fn a_bid_that_only_a_lower_tax_makes_profitable_is_filtered_by_it() {
+    // At 25% a bid has to be above 13.33, and at 12.5% above 11.43.
+    let sells = vec![order(1, 1, 1, 10.0, 50)];
+    let own = |id, price| MarketOrder {
+        location_id: SECOND,
+        ..order(id, 1, 2, price, 5)
+    };
+    let buys = vec![own(2, 13.2), own(3, 13.0), own(4, 12.9)];
+    let setup = two_stations(sells, buys, &[own_tax(SECOND, 0.5)]);
+    let of = |bids| {
+        let params = Params {
+            bids,
+            ..taxed(0.25)
+        };
+        orders_of(&setup.search(&Query::default(), &params))
+    };
+    let none = BidFilter::default();
+    assert_eq!(of(none), [2, 3, 4]);
+    assert_eq!(of(BidFilter { skip: 1, ..none }), [3, 4]);
+    let near = |min_bids| BidFilter { min_bids, ..none };
+    assert_eq!(of(near(3)), [2, 3, 4]);
+    assert_eq!(of(near(4)), [0; 0]);
+}
+
+#[test]
+fn a_bid_below_those_a_lower_tax_makes_profitable_stands_behind_them() {
+    // At 12.5% a bid has to be above 11.43, and 10.5 is within 10% of 11.5.
+    let sells = vec![order(1, 1, 1, 10.0, 50)];
+    let own = |id, price| MarketOrder {
+        location_id: SECOND,
+        ..order(id, 1, 2, price, 5)
+    };
+    let buys = vec![own(2, 11.5), own(3, 10.5)];
+    let setup = two_stations(sells, buys, &[own_tax(SECOND, 0.5)]);
+    let params = Params {
+        bids: BidFilter {
+            min_bids: 2,
+            ..BidFilter::default()
+        },
+        ..taxed(0.25)
+    };
+    let found = setup.search(&Query::default(), &params);
+    assert_eq!(orders_of(&found), [2]);
+}
+
+#[test]
+fn a_source_is_not_the_station_that_stands_for_its_system() {
+    // Goods move within one system, between stations that have no orders of their own.
+    let sells = vec![MarketOrder {
+        location_id: FIRST,
+        ..order(1, 1, 2, 10.0, 5)
+    }];
+    let (_, buys) = ranged(20.0);
+    let setup = two_stations(sells.clone(), buys.clone(), &[own_tax(FIRST, 0.5)]);
+    let deal = &setup.search(&Query::default(), &taxed(0.25)).deals[0];
+    assert_eq!(
+        (deal.to.location, deal.profit, deal.own_tax),
+        (SECOND, 25.0, None)
+    );
+    let setup = two_stations(sells, buys, &[own_tax(SECOND, 0.5)]);
+    let deal = &setup.search(&Query::default(), &taxed(0.25)).deals[0];
+    assert_eq!((deal.to.location, deal.profit), (SECOND, 37.5));
+    assert!(deal.others.iter().all(|it| it.to.system != 2));
+}
+
+#[test]
+fn one_station_with_the_usual_tax_stands_for_those_like_it() {
+    let (sells, buys) = ranged(20.0);
+    let other_system = own_tax(60_000_003, 0.9);
+    for taxes in [vec![], vec![other_system]] {
+        let setup = two_stations(sells.clone(), buys.clone(), &taxes);
+        let deal = &setup.search(&Query::default(), &taxed(0.25)).deals[0];
+        assert_eq!(deal.to.location, FIRST);
+        let others = deal.others.iter().map(|it| it.to.system);
+        assert_eq!(others.filter(|&system| system == 2).count(), 0);
+    }
+}
+
+#[test]
+fn the_other_places_are_in_order_of_profit_per_jump_at_their_own_taxes() {
+    let (sells, buys) = ranged(20.0);
+    let taxes = [own_tax(SECOND, 1.2), own_tax(60_001_003, 0.5)];
+    let setup = two_stations(sells, buys, &taxes);
+    let deal = &setup.search(&Query::default(), &taxed(0.25)).deals[0];
+    assert_eq!((deal.to.location, deal.profit), (FIRST, 25.0));
+    // 20 over 1 jump, 37.5 over 2, and 25 over 2.
+    let places: Vec<i64> = deal.others.iter().map(|it| it.to.location).collect();
+    assert_eq!(places, [SECOND, 60_001_003, 60_000_003]);
+}
+
+#[test]
+fn every_station_with_its_own_tax_stands_for_itself() {
+    let (sells, buys) = ranged(20.0);
+    let taxes = [own_tax(FIRST, 0.5), own_tax(SECOND, 0.25)];
+    let setup = two_stations(sells, buys, &taxes);
+    let deal = &setup.search(&Query::default(), &taxed(0.25)).deals[0];
+    assert_eq!((deal.to.location, deal.profit), (SECOND, 43.75));
+    let first = deal.others.iter().find(|it| it.to.location == FIRST);
+    assert_eq!(first.unwrap().profit, 37.5);
+}
+
+/// A random world with four stations in each system, some with taxes of their own. Orders are at any
+/// of them.
+fn random_taxes(rng: &mut StdRng) -> Setup {
+    let (statics, systems) = random_world_of(rng, 4);
+    let station = |system: i32, number: i64| 60_000_000 + i64::from(system) + 1000 * number;
+    let mut taxes: Vec<StationTax> = Vec::new();
+    for &system in &systems {
+        let mut usual: Vec<i64> = (0..4).map(|number| station(system, number)).collect();
+        for _ in 0..[0, 1, 1, 2][rng.gen_range(0..4)] {
+            let place = usual.remove(rng.gen_range(0..usual.len()));
+            let share = [0.0, 0.25, 0.5, 0.5, 0.9, 1.5][rng.gen_range(0..6)];
+            let mut own = own_tax(place, share);
+            if rng.gen_bool(0.1) {
+                own.end = NOW;
+            }
+            taxes.push(own);
+        }
+    }
+    let mut sells = random_orders(rng, &systems, 1, (10, 60));
+    let mut buys = random_orders(rng, &systems, 1000, (5, 60));
+    spread(rng, &mut sells, 4);
+    spread(rng, &mut buys, 4);
+    for order in sells.iter_mut().chain(&mut buys) {
+        if rng.gen_bool(0.1) {
+            order.duration = 365;
+        }
+        if rng.gen_bool(0.1) {
+            order.issued = NOW - 60;
+        }
+    }
+    let averages = (1..=5).map(|type_id| (type_id, f64::from(rng.gen_range(8..20))));
+    let averages = averages.collect();
+    Setup {
+        averages,
+        taxes: taxes
+            .into_iter()
+            .filter(|it| NOW < it.end || rng.gen_bool(0.5))
+            .collect(),
+        ..Setup::new(statics, sells, buys)
+    }
+}
+
+/// With taxes that make a difference to what is profitable.
+fn random_params(rng: &mut StdRng, round: usize) -> Params {
+    let maybe = |rng: &mut StdRng, high: f64| match rng.gen_bool(0.5) {
+        true => f64::INFINITY,
+        false => rng.gen_range(50.0..high),
+    };
+    Params {
+        limits: Limits {
+            cargo: rng.gen_range(1.0..80.0),
+            budget: maybe(rng, 1500.0),
+            collateral: maybe(rng, 2500.0),
+        },
+        tax: [0.05, 0.2, 0.4][rng.gen_range(0..3)],
+        min_profit: [0.0, 30.0][rng.gen_range(0..2)],
+        min_roi: [0.0, 0.3][rng.gen_range(0..2)],
+        sort: SortKey::ALL[round % SortKey::ALL.len()],
+        depth: rng.gen_range(1..8),
+        hide_flagged: false,
+        bids: BidFilter::default(),
+    }
+}
+
+fn random_query(rng: &mut StdRng) -> Query {
+    Query {
+        from_security: ANY,
+        to_security: ANY,
+        route_security: ANY,
+        max_jumps: [None, Some(1), Some(3)][rng.gen_range(0..3)],
+        structures: true,
+        ..Query::default()
+    }
+}
+
+/// What the rows of a search and those of the slow way are compared by.
+fn compared(deals: &[Deal], params: &Params) -> Vec<(i64, Option<u64>, f64)> {
+    let rate = |deal: &Deal| deal.own_tax.map(|tax| tax.rate.to_bits());
+    let rows = deals.iter().take(params.depth);
+    rows.map(|deal| (deal.from.location, rate(deal), deal.key(params.sort)))
+        .collect()
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * b.abs().max(1.0)
+}
+
+/// The places with taxes of their own among a row's other places, with the profit at each.
+fn own_others(deal: &Deal) -> Vec<(i64, f64)> {
+    let own = deal.others.iter().filter(|it| it.own_tax.is_some());
+    let mut found: Vec<(i64, f64)> = own.map(|it| (it.to.location, it.profit)).collect();
+    found.sort_by_key(|it| it.0);
+    found
+}
+
+const SIZES: [usize; 4] = [1, 2, 7, CHUNK];
+
+/// Whether a place has a buy order that can be filled nowhere else.
+fn has_order_alone(setup: &Setup, place: i64) -> bool {
+    let mut buys = setup.snapshot.buys.values().flatten();
+    buys.any(|order| order.location_id == place && order.range == OrderRange::Station)
+}
+
+/// Whether a station stands for its system since the first one has orders of its own: it has none
+/// that only it can fill, and the first with the usual tax, other than the source, has some.
+fn stands_for_the_first(setup: &Setup, from: i64, to: Spot) -> bool {
+    let taxed = |place: i64| setup.tax(1.0, place) != 1.0;
+    let stations = &setup.statics.system(to.system).unwrap().stations;
+    let mut usual = stations.iter().filter(|&&it| it != from && !taxed(it));
+    let first = usual.next().copied().unwrap_or(to.location);
+    let station = to.location < FIRST_STRUCTURE_ID && !taxed(to.location);
+    station && !has_order_alone(setup, to.location) && has_order_alone(setup, first)
+}
+
+/// What each place of a row is compared by: its system, its tax, and the profit. Places that are the
+/// same by it have the same orders, so one of them is enough.
+fn distinct(deal: &Deal) -> Vec<(i32, Option<u64>, f64)> {
+    let rate = |tax: Option<OwnTax>| tax.map(|tax| tax.rate.to_bits());
+    let row = (deal.to.system, rate(deal.own_tax), deal.profit);
+    let others = deal.others.iter();
+    let others = others.map(|it| (it.to.system, rate(it.own_tax), it.profit));
+    std::iter::once(row).chain(others).collect()
+}
+
+/// How much a test of random cases tested.
+#[derive(Debug, Default)]
+struct Tested {
+    rows: usize,
+    /// Rows and other places at a station that stands for its system since the first one has orders
+    /// of its own.
+    stood: usize,
+    /// Rows of which every place was compared.
+    distinct: usize,
+    own: usize,
+    /// Rows with a loss at the usual tax.
+    rescued: usize,
+    others: usize,
+    pruned: [usize; SIZES.len()],
+}
+
+/// Compares a search, in chunks of every size, with rows that were found in another way.
+fn compare(
+    setup: &Setup,
+    query: &Query,
+    params: &Params,
+    expected: &[Deal],
+    tested: &mut Tested,
+    round: usize,
+) {
+    let ends = Ends::find(query, &setup.graph, &setup.statics);
+    for (size, pruned) in SIZES.into_iter().zip(&mut tested.pruned) {
+        let found = search_in_chunks(&setup.market(), query, &ends, params, size);
+        let rows = compared(&found.deals, params);
+        let slow = compared(expected, params);
+        let context = || format!("round {round}, chunks of {size}: {rows:?}\n{slow:?}\n{params:?}");
+        assert_eq!(rows.len(), slow.len(), "{}", context());
+        for (row, slow) in rows.iter().zip(&slow) {
+            assert_eq!((row.0, row.1), (slow.0, slow.1), "{}", context());
+            assert!(close(row.2, slow.2), "{}", context());
+        }
+        *pruned += usize::from(found.filled < found.pairs);
+        // Only a search that fills every pair knows every other place.
+        for (row, slow) in found.deals.iter().zip(expected) {
+            if found.filled == found.pairs && row.others.len() < MOST_OTHERS {
+                let (places, all) = (distinct(row), distinct(slow));
+                let within = |some: &[(i32, Option<u64>, f64)], others: &[_]| {
+                    some.iter().all(|a: &(i32, Option<u64>, f64)| {
+                        let same = |b: &&(i32, Option<u64>, f64)| {
+                            (a.0, a.1) == (b.0, b.1) && close(a.2, b.2)
+                        };
+                        others.iter().find(same).is_some()
+                    })
+                };
+                assert!(within(&all, &places), "{places:?} {all:?} {}", context());
+                assert!(within(&places, &all), "{places:?} {all:?} {}", context());
+                tested.distinct += 1;
+                let (row, slow) = (own_others(row), own_others(slow));
+                assert_eq!(row.len(), slow.len(), "{row:?} {slow:?} {}", context());
+                for (a, b) in row.iter().zip(&slow) {
+                    assert!(a.0 == b.0 && close(a.1, b.1), "{a:?} {b:?} {}", context());
+                }
+                tested.others += row.len();
+            }
+        }
+        for deal in &found.deals {
+            let tax = setup.tax(params.tax, deal.to.location);
+            assert_eq!(deal.own_tax.is_some(), tax != params.tax);
+            assert!(close(deal.profit, deal.sale * (1.0 - tax) - deal.cost));
+            let best = deal.others.iter().all(|other| {
+                let score = match params.sort {
+                    SortKey::Profit => other.profit,
+                    SortKey::ProfitPerJump => per_jump(other.profit, other.jumps),
+                    SortKey::Roi | SortKey::ProfitPerM3 => return true,
+                };
+                score <= deal.key(params.sort)
+            });
+            assert!(best, "{deal:?}");
+            let spots = deal.others.iter().map(|it| it.to);
+            tested.stood += spots
+                .chain([deal.to])
+                .filter(|&to| stands_for_the_first(setup, deal.from.location, to))
+                .count();
+            tested.rows += 1;
+            tested.own += usize::from(deal.own_tax.is_some());
+            tested.rescued += usize::from(deal.sale * (1.0 - params.tax) < deal.cost);
+        }
+    }
+}
+
+#[test]
+fn with_taxes_by_station_the_pruned_search_finds_what_evaluating_every_pair_finds() {
+    let mut rng = StdRng::seed_from_u64(31);
+    let mut tested = Tested::default();
+    for round in 0..600 {
+        let setup = random_taxes(&mut rng);
+        let query = random_query(&mut rng);
+        let params = random_params(&mut rng, round);
+        let expected = every_deal(&setup, &query, &params);
+        compare(&setup, &query, &params, &expected, &mut tested, round);
+    }
+    println!("{tested:?}");
+    assert!(tested.own > 1000 && tested.rescued > 200 && tested.others > 500);
+    assert!(tested.stood > 300 && tested.distinct > 1000);
+    assert!(tested.pruned[..3].iter().all(|&rounds| rounds > 100));
+}
+
+/// The rows there are with bid filters and the flag toggle, found by filling every pair of places
+/// alone, in a world where every station has the tax that the delivery place has.
+fn every_filtered_deal(setup: &Setup, query: &Query, params: &Params) -> Vec<Deal> {
+    let market = Market {
+        taxes: &[],
+        ..setup.market()
+    };
+    let spots = |orders: &crate::market::snapshot::ByType| -> BTreeSet<Spot> {
+        let spot = |order: &MarketOrder| Spot {
+            system: order.system_id,
+            location: order.location_id,
+        };
+        orders.values().flatten().map(spot).collect()
+    };
+    let mut places = spots(&setup.snapshot.buys);
+    for system in setup.statics.systems() {
+        places.extend(system.stations.iter().map(|&location| Spot {
+            system: system.id,
+            location,
+        }));
+    }
+    let mut deals = Vec::new();
+    for from in spots(&setup.snapshot.sells) {
+        for &to in places.iter().filter(|&&to| to != from) {
+            let tax = setup.tax(params.tax, to.location);
+            let alone = Params { tax, ..*params };
+            deals.extend(between(&market, query, &alone, from, to).map(|deal| Deal {
+                own_tax: (tax != params.tax).then_some(OwnTax {
+                    rate: tax,
+                    usual: params.tax,
+                    end: 0,
+                }),
+                ..deal
+            }));
+        }
+    }
+    merged(deals, params)
+}
+
+#[test]
+fn with_taxes_by_station_filters_and_flags_act_as_if_the_tax_were_everywhere() {
+    let mut rng = StdRng::seed_from_u64(37);
+    let mut tested = Tested::default();
+    for round in 0..400 {
+        let setup = random_taxes(&mut rng);
+        let query = random_query(&mut rng);
+        let params = Params {
+            hide_flagged: rng.gen_bool(0.5),
+            bids: match rng.gen_bool(0.7) {
+                true => random_filter(&mut rng),
+                false => BidFilter::default(),
+            },
+            ..random_params(&mut rng, round)
+        };
+        let expected = every_filtered_deal(&setup, &query, &params);
+        compare(&setup, &query, &params, &expected, &mut tested, round);
+    }
+    println!("{tested:?}");
+    assert!(tested.own > 500 && tested.rescued > 50 && tested.others > 50);
+    assert!(tested.stood > 100 && tested.distinct > 500);
+    assert!(tested.pruned[..3].iter().all(|&rounds| rounds > 30));
+}
+
+#[test]
+fn with_taxes_by_station_a_pair_filled_by_itself_is_the_deal_the_search_found() {
+    let mut rng = StdRng::seed_from_u64(41);
+    let (mut own, mut usual, mut places, mut stood) = (0, 0, 0, 0);
+    for round in 0..200 {
+        let setup = random_taxes(&mut rng);
+        let query = random_query(&mut rng);
+        let params = Params {
+            hide_flagged: rng.gen_bool(0.3),
+            bids: match rng.gen_bool(0.5) {
+                true => random_filter(&mut rng),
+                false => BidFilter::default(),
+            },
+            ..random_params(&mut rng, round)
+        };
+        let alone = |from, to| between(&setup.market(), &query, &params, from, to);
+        for deal in setup.search(&query, &params).deals {
+            let expected = Deal {
+                others: Vec::new(),
+                ..deal.clone()
+            };
+            assert_eq!(alone(deal.from, deal.to), Some(expected), "round {round}");
+            let spots = deal.others.iter().map(|it| it.to);
+            stood += spots
+                .chain([deal.to])
+                .filter(|&to| stands_for_the_first(&setup, deal.from.location, to))
+                .count();
+            match deal.own_tax {
+                Some(_) => own += 1,
+                None => usual += 1,
+            }
+            for other in &deal.others {
+                let found = alone(deal.from, other.to).expect("the other place");
+                assert_eq!(found.profit, other.profit, "round {round}");
+                assert_eq!(found.own_tax, other.own_tax, "round {round}");
+                places += 1;
+            }
+        }
+    }
+    println!("{own} {usual} {places} {stood}");
+    assert!(own > 100 && usual > 50 && places > 200 && stood > 50);
+}
+
+#[test]
+fn a_tax_of_its_own_leaves_the_bounds_of_every_other_system_as_they_are() {
+    let mut rng = StdRng::seed_from_u64(43);
+    let (mut same, mut raised) = (0, 0);
+    for round in 0..200 {
+        let setup = random_taxes(&mut rng);
+        let query = random_query(&mut rng);
+        let params = random_params(&mut rng, round);
+        let ends = Ends::find(&query, &setup.graph, &setup.statics);
+        let bounds = |market: &Market| -> HashMap<(i64, u32), u64> {
+            let index = Index::new(market, &ends, &params);
+            let pairs = index.pairs(market, &query, &params).into_iter();
+            pairs
+                .map(|pair| {
+                    let station = index.sources[pair.source as usize].station;
+                    ((station, pair.system), pair.bound.to_bits())
+                })
+                .collect()
+        };
+        let market = setup.market();
+        let (with, without) = (
+            bounds(&market),
+            bounds(&Market {
+                taxes: &[],
+                ..market
+            }),
+        );
+        let keys: HashSet<_> = with.keys().chain(without.keys()).collect();
+        for key in keys {
+            let system = setup.graph.id(key.1 as usize);
+            let system = setup.statics.system(system).unwrap();
+            let lower = |&station: &i64| setup.tax(params.tax, station) < params.tax;
+            if system.stations.iter().any(lower) {
+                raised += usize::from(with.get(key) != without.get(key));
+            } else {
+                assert_eq!(with.get(key), without.get(key), "round {round}: {key:?}");
+                same += 1;
+            }
+        }
+    }
+    println!("{same} bounds are the same and {raised} are not");
+    assert!(same > 1000 && raised > 1000);
+}
+
+const THIRD: i64 = 60_002_002;
+const FOURTH: i64 = 60_003_002;
+const STRUCTURE: i64 = FIRST_STRUCTURE_ID + 2;
+
+/// So many stations in each system of `line`. System 1 sells 100 units of item 1 at 10, and an order
+/// placed in system 3 takes 100 at 12 in systems 2 and 3.
+fn crowd(stations: i64, buys: Vec<MarketOrder>) -> Setup {
+    let statics = crowded_world(
+        &[(1, 0.9, 1), (2, 0.9, 1), (3, 0.9, 1), (4, 0.9, 2)],
+        &[(1, 2), (2, 3), (3, 4)],
+        stations,
+    );
+    let reaching = MarketOrder {
+        range: OrderRange::Jumps(1),
+        ..order(100, 1, 3, 12.0, 100)
+    };
+    let sells = vec![order(1, 1, 1, 10.0, 100)];
+    Setup::new(statics, sells, [vec![reaching], buys].concat())
+}
+
+impl Setup {
+    /// Without the order that reaches systems 2 and 3.
+    fn without_reaching(mut self) -> Self {
+        let buys = self.snapshot.buys.get_mut(&1).unwrap();
+        buys.retain(|order| order.order_id != 100);
+        self
+    }
+
+    /// Item 1 is sold at one place in system 2 instead.
+    fn sold_at(mut self, place: i64) -> Self {
+        let sell = MarketOrder {
+            location_id: place,
+            ..order(1, 1, 2, 10.0, 100)
+        };
+        self.snapshot.sells.insert(1, vec![sell]);
+        self
+    }
+
+    /// Item 2 is sold too, in a system, with these buy orders, highest first.
+    fn with_item_2(mut self, system: i32, buys: &[MarketOrder]) -> Self {
+        let buys = buys.iter().map(|&order| MarketOrder {
+            type_id: 2,
+            ..order
+        });
+        let sells = vec![order(50, 2, system, 10.0, 100)];
+        self.snapshot.sells.insert(2, sells);
+        self.snapshot.buys.insert(2, buys.collect());
+        self
+    }
+}
+
+/// An order for item 1 at a place in system 2, which can be filled nowhere else.
+fn alone(id: i64, place: i64, price: f64, units: i32) -> MarketOrder {
+    MarketOrder {
+        location_id: place,
+        ..order(id, 1, 2, price, units)
+    }
+}
+
+/// An order that can be filled at every station of its system.
+fn in_system(order: MarketOrder) -> MarketOrder {
+    MarketOrder {
+        range: OrderRange::SolarSystem,
+        ..order
+    }
+}
+
+fn new(order: MarketOrder) -> MarketOrder {
+    MarketOrder {
+        issued: NOW - 60,
+        ..order
+    }
+}
+
+/// An order far too low to be filled, so that another is not the only one of its region.
+fn low() -> MarketOrder {
+    order(99, 1, 3, 1.0, 1)
+}
+
+fn hiding() -> Params {
+    Params {
+        hide_flagged: true,
+        ..params()
+    }
+}
+
+fn to_second() -> Query {
+    Query {
+        to: Place::System(2),
+        structures: true,
+        ..Query::default()
+    }
+}
+
+/// The places in system 2 that are filled for the haul from system 1.
+fn places(setup: &Setup, params: &Params) -> Vec<i64> {
+    let (market, query) = (setup.market(), to_second());
+    let ends = Ends::find(&query, &setup.graph, &setup.statics);
+    let index = Index::new(&market, &ends, params);
+    let mut pairs = index.pairs(&market, &query, params);
+    pairs.retain(|pair| index.sources[pair.source as usize].number == 0);
+    assert_eq!(pairs.len(), 1);
+    let items = index.items(&market, params, &pairs[0]);
+    let places = index.places(&market, params, &pairs[0], &items);
+    places.into_iter().collect()
+}
+
+/// The profit at every place in system 2 that a search lists, in order of place.
+fn profits(setup: &Setup, params: &Params) -> Vec<(i64, f64)> {
+    let mut all: Vec<(i64, f64)> = Vec::new();
+    for deal in setup.search(&to_second(), params).deals {
+        all.push((deal.to.location, deal.profit));
+        all.extend(deal.others.iter().map(|it| (it.to.location, it.profit)));
+    }
+    all.sort_by_key(|it| it.0);
+    all
+}
+
+#[test]
+fn the_station_without_orders_of_its_own_is_found_whichever_of_two_it_is() {
+    for sort in SortKey::ALL {
+        for (with, without) in [(FIRST, SECOND), (SECOND, FIRST)] {
+            let setup = crowd(2, vec![alone(2, with, 20.0, 90)]);
+            let params = Params { sort, ..params() };
+            let found = setup.search(&to_second(), &params);
+            assert_eq!(found.deals.len(), 1);
+            let deal = &found.deals[0];
+            assert_eq!((deal.to.location, deal.profit), (with, 920.0));
+            let others = deal.others.iter().map(|it| (it.to.location, it.profit));
+            assert_eq!(others.collect::<Vec<_>>(), [(without, 200.0)]);
+        }
+    }
+}
+
+#[test]
+fn a_haul_to_a_station_without_orders_of_its_own_can_be_a_row() {
+    // All 100 go into the order of one station, so the haul to the other shares nothing with it.
+    for (with, without) in [(FIRST, SECOND), (SECOND, FIRST)] {
+        let setup = crowd(2, vec![alone(2, with, 20.0, 100)]);
+        let found = setup.search(&to_second(), &params());
+        let rows = found.deals.iter();
+        let rows: Vec<_> = rows.map(|it| (it.to.location, it.profit)).collect();
+        assert_eq!(rows, [(with, 1000.0), (without, 200.0)]);
+    }
+}
+
+#[test]
+fn every_set_of_orders_among_many_stations_has_a_place() {
+    // The station without orders of its own is each of the four in turn.
+    let stations = [FIRST, SECOND, THIRD, FOURTH];
+    for without in stations {
+        let own = stations.into_iter().filter(|&place| place != without);
+        let own: Vec<(i64, f64)> = own.zip([20.0, 18.0, 16.0]).collect();
+        let buys = own.iter().zip(2..);
+        let buys = buys.map(|(&(place, price), id)| alone(id, place, price, 90));
+        let mut expected: Vec<(i64, f64)> = own
+            .iter()
+            .map(|&(place, price)| (place, 90.0 * (price - 10.0) + 20.0))
+            .chain([(without, 200.0)])
+            .collect();
+        expected.sort_by_key(|it| it.0);
+        assert_eq!(profits(&crowd(4, buys.collect()), &params()), expected);
+    }
+}
+
+#[test]
+fn the_first_of_the_stations_without_orders_of_their_own_stands_for_them() {
+    let of = |buys| profits(&crowd(4, buys), &params());
+    let (first, second) = (alone(2, FIRST, 20.0, 90), alone(3, SECOND, 18.0, 90));
+    assert_eq!(of(vec![]), [(FIRST, 200.0)]);
+    assert_eq!(of(vec![first]), [(FIRST, 920.0), (SECOND, 200.0)]);
+    let three = [(FIRST, 920.0), (SECOND, 740.0), (THIRD, 200.0)];
+    assert_eq!(of(vec![first, second]), three);
+    assert_eq!(of(vec![second]), [(FIRST, 200.0), (SECOND, 740.0)]);
+}
+
+#[test]
+fn no_station_stands_where_each_has_orders_of_its_own() {
+    let buys = vec![alone(2, FIRST, 20.0, 90), alone(3, SECOND, 18.0, 90)];
+    assert_eq!(places(&crowd(2, buys), &params()), [FIRST, SECOND]);
+    let one = crowd(1, vec![alone(2, FIRST, 20.0, 90)]);
+    assert_eq!(places(&one, &params()), [FIRST]);
+}
+
+#[test]
+fn no_station_stands_where_there_is_nothing_to_stand_for() {
+    let first = alone(2, FIRST, 20.0, 90);
+    let of = |buys| places(&crowd(2, buys).without_reaching(), &params());
+    assert_eq!(of(vec![first]), [FIRST]);
+    let too_low = in_system(alone(3, FIRST, 10.0, 5));
+    assert_eq!(of(vec![first, too_low]), [FIRST]);
+    let reaching = in_system(alone(3, FIRST, 11.0, 5));
+    assert_eq!(of(vec![first, reaching]), [FIRST, SECOND]);
+}
+
+#[test]
+fn the_source_neither_stands_nor_keeps_another_station_from_it() {
+    for (source, with, without) in [
+        (FIRST, SECOND, THIRD),
+        (SECOND, FIRST, THIRD),
+        (THIRD, FIRST, SECOND),
+    ] {
+        let own = alone(2, with, 20.0, 90);
+        let of = |setup: Setup| profits(&setup.sold_at(source), &params());
+        let expected = [(with, 920.0), (without, 200.0)];
+        assert_eq!(of(crowd(3, vec![own])), expected);
+        // An order at the source that reaches the others is one to stand for.
+        let here = alone(3, source, 11.0, 100);
+        let setup = crowd(3, vec![own, in_system(here)]).without_reaching();
+        assert_eq!(of(setup), [(with, 910.0), (without, 100.0)]);
+        // One that does not is of no use to any of them.
+        let setup = crowd(3, vec![own, here]).without_reaching();
+        assert_eq!(of(setup), [(with, 900.0)]);
+        assert_eq!(of(crowd(3, vec![own, here])), expected);
+    }
+    let two = crowd(2, vec![alone(2, SECOND, 20.0, 90)]).sold_at(FIRST);
+    assert_eq!(profits(&two, &params()), [(SECOND, 920.0)]);
+}
+
+#[test]
+fn a_station_with_its_own_tax_does_not_stand_for_one_with_the_usual_tax() {
+    // It has an order of its own, one that reaches the others, or none.
+    let first = alone(2, FIRST, 20.0, 90);
+    let second = alone(3, SECOND, 11.5, 1);
+    for buys in [
+        vec![first, second],
+        vec![first, in_system(second)],
+        vec![first],
+    ] {
+        let mut setup = crowd(3, buys);
+        setup.taxes = vec![own_tax(SECOND, 0.5)];
+        let found = profits(&setup, &taxed(0.125));
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[2], (THIRD, 1200.0 * 0.875 - 1000.0));
+    }
+    // It is the first of its system, or the last.
+    for (own, with, without) in [(FIRST, SECOND, THIRD), (THIRD, FIRST, SECOND)] {
+        let mut setup = crowd(3, vec![alone(2, with, 20.0, 90)]);
+        setup.taxes = vec![own_tax(own, 0.5)];
+        let found = profits(&setup, &taxed(0.125));
+        assert_eq!(found.len(), 3);
+        assert!(found.contains(&(without, 1200.0 * 0.875 - 1000.0)));
+        assert!(found.contains(&(own, 1200.0 * 0.9375 - 1000.0)));
+    }
+    let mut setup = crowd(2, vec![first]);
+    setup.taxes = vec![own_tax(SECOND, 0.5)];
+    assert_eq!(places(&setup, &taxed(0.125)), [FIRST, SECOND]);
+}
+
+#[test]
+fn what_only_a_lower_tax_makes_use_of_is_no_order_of_a_station_with_the_usual_tax() {
+    // At 12.5% a bid has to be above 11.43, and at 6.25% above 10.67.
+    let at = |tax, price, reaching, bids| {
+        let mut setup = crowd(3, vec![alone(2, FIRST, price, 90)]);
+        setup.taxes = vec![own_tax(THIRD, 0.5)];
+        let buys = setup.snapshot.buys.get_mut(&1).unwrap();
+        let order = buys.iter_mut().find(|it| it.order_id == 100);
+        order.unwrap().price = reaching;
+        buys.sort_by(|a, b| b.price.total_cmp(&a.price));
+        let params = Params { bids, ..taxed(tax) };
+        places(&setup, &params)
+    };
+    let of = |price, reaching, bids| at(0.125, price, reaching, bids);
+    let none = BidFilter::default();
+    assert_eq!(of(11.0, 12.0, none), [FIRST, THIRD], "the first stands");
+    assert_eq!(of(11.6, 12.0, none), [FIRST, SECOND, THIRD]);
+    // Within 10% of the lowest price that is of use, one can stand behind another bid.
+    let filter = BidFilter {
+        min_bids: 1,
+        ..none
+    };
+    assert_eq!(of(11.0, 12.0, filter), [FIRST, SECOND, THIRD]);
+    assert_eq!(of(10.2, 12.0, filter), [FIRST, THIRD], "below 10.29");
+    // Nor is it an order to stand for.
+    assert_eq!(of(20.0, 11.0, none), [FIRST, THIRD]);
+    // At 50% one of 20 leaves what the goods cost, and no more.
+    assert_eq!(at(0.5, 20.0, 24.0, none), [FIRST, THIRD]);
+    assert_eq!(at(0.5, 20.1, 24.0, none), [FIRST, SECOND, THIRD]);
+    assert_eq!(at(0.5, 24.0, 20.0, none), [FIRST, THIRD]);
+}
+
+#[test]
+fn a_hidden_order_is_not_a_stations_own() {
+    // The first station has no other, so it stands for the rest, and no place is added.
+    let own = alone(2, FIRST, 20.0, 90);
+    let both = [(FIRST, 920.0), (SECOND, 200.0)];
+    let setup = crowd(2, vec![new(own), low()]);
+    assert_eq!(profits(&setup, &params()), both);
+    assert_eq!(profits(&setup, &hiding()), [(FIRST, 200.0)]);
+    // The same for a price far above the average.
+    let mut setup = crowd(2, vec![own, low()]);
+    setup.averages = HashMap::from([(1, 5.0)]);
+    assert_eq!(profits(&setup, &params()), both);
+    assert_eq!(profits(&setup, &hiding()), [(FIRST, 200.0)]);
+    setup.averages = HashMap::from([(1, 7.0)]);
+    assert_eq!(profits(&setup, &hiding()), both, "20 is not above 3 x 7");
+    // One that is left is its own.
+    let setup = crowd(2, vec![new(own), alone(3, FIRST, 15.0, 90), low()]);
+    let left = [(FIRST, 470.0), (SECOND, 200.0)];
+    assert_eq!(profits(&setup, &hiding()), left);
+}
+
+#[test]
+fn an_item_that_is_hidden_whole_gives_no_station_orders_of_its_own() {
+    // Item 2 has a single buy order in the region, at the first station.
+    let single = alone(2, FIRST, 20.0, 50);
+    let setup = crowd(2, vec![low()]).with_item_2(1, &[single]);
+    assert_eq!(
+        profits(&setup, &params()),
+        [(FIRST, 700.0), (SECOND, 200.0)]
+    );
+    assert_eq!(profits(&setup, &hiding()), [(FIRST, 200.0)]);
+}
+
+#[test]
+fn a_hidden_order_is_not_one_to_stand_for() {
+    let mut setup = crowd(2, vec![alone(2, FIRST, 20.0, 90), low()]);
+    let buys = setup.snapshot.buys.get_mut(&1).unwrap();
+    buys.iter_mut()
+        .filter(|order| order.order_id == 100)
+        .for_each(|order| order.issued = NOW - 60);
+    assert_eq!(places(&setup, &params()), [FIRST, SECOND]);
+    assert_eq!(places(&setup, &hiding()), [FIRST]);
+}
+
+#[test]
+fn a_place_whose_own_orders_are_hidden_stands_if_the_first_does_not() {
+    let hidden = new(alone(3, THIRD, 18.0, 90));
+    let setup = crowd(3, vec![alone(2, FIRST, 20.0, 90), hidden]);
+    let all = [(FIRST, 920.0), (SECOND, 200.0), (THIRD, 740.0)];
+    assert_eq!(profits(&setup, &params()), all);
+    let two = [(FIRST, 920.0), (THIRD, 200.0)];
+    assert_eq!(profits(&setup, &hiding()), two);
+}
+
+#[test]
+fn a_skipped_order_is_a_stations_own() {
+    // Without the best bid, the first station has 12 and 11, and the others have 11.
+    let params = with_bids(BidFilter {
+        skip: 1,
+        ..BidFilter::default()
+    });
+    let setup = |place| {
+        let reaching = in_system(alone(2, place, 11.0, 100));
+        crowd(3, vec![alone(3, FIRST, 20.0, 1), reaching])
+    };
+    let (first, second, third) = ((FIRST, 200.0), (SECOND, 100.0), (THIRD, 100.0));
+    assert_eq!(profits(&setup(FIRST), &params), [first, second]);
+    assert_eq!(profits(&setup(THIRD), &params), [first, third]);
+}
+
+#[test]
+fn an_order_the_filter_leaves_out_is_a_stations_own_and_can_make_it_worse() {
+    // Nothing is near the bid of 20 at the first station, so the prices are without it there. It
+    // would still be sold into first, which leaves too few units for the bid of 12, which takes no
+    // fewer than 10. The second station has no such bid, and sells all 10 at 12.
+    let whole = MarketOrder {
+        min_volume: 10,
+        ..in_system(alone(3, FIRST, 12.0, 10))
+    };
+    let buys = vec![
+        alone(2, FIRST, 20.0, 1),
+        whole,
+        in_system(alone(4, FIRST, 11.5, 10)),
+        in_system(alone(5, FIRST, 11.0, 10)),
+    ];
+    let setup = crowd(2, buys).without_reaching();
+    let mut params = with_bids(BidFilter {
+        min_bids: 2,
+        ..BidFilter::default()
+    });
+    params.limits.cargo = 10.0;
+    assert_eq!(profits(&setup, &params), [(FIRST, 15.0), (SECOND, 20.0)]);
+    let row = &setup.search(&to_second(), &params).deals[0];
+    assert_eq!(row.to.location, SECOND, "the better of the two");
+}
+
+#[test]
+fn an_order_below_the_profitable_ones_is_a_stations_own_if_there_is_a_filter() {
+    // The bid of 11 for item 1 has only the first station's own 10 near it.
+    let buys = vec![
+        in_system(alone(2, FIRST, 11.0, 100)),
+        alone(3, FIRST, 10.0, 90),
+    ];
+    let pair = [(12.0, 4), (11.9, 5)];
+    let pair = pair.map(|(price, id)| in_system(alone(id, FIRST, price, 50)));
+    let setup = crowd(2, buys).without_reaching().with_item_2(1, &pair);
+    let filter = with_bids(BidFilter {
+        min_bids: 2,
+        ..BidFilter::default()
+    });
+    let item_2 = 50.0 * 2.0 + 50.0 * (11.9 - 10.0);
+    let found = profits(&setup, &filter);
+    assert_eq!(found.len(), 2);
+    assert!(found[0].0 == FIRST && close(found[0].1, 100.0 + item_2));
+    assert!(found[1].0 == SECOND && close(found[1].1, item_2));
+    assert_eq!(places(&setup, &params()), [FIRST], "and not without one");
+    // Item 1 alone has nothing that earns at the first station, so the order has no part in a fill.
+    let low = vec![
+        in_system(alone(2, FIRST, 10.0, 100)),
+        alone(3, FIRST, 9.9, 90),
+    ];
+    let setup = crowd(2, low).without_reaching().with_item_2(1, &pair);
+    assert_eq!(places(&setup, &filter), [FIRST]);
+    // At 10 an order earns nothing, so it is not one to stand for.
+    let low = vec![
+        in_system(alone(2, FIRST, 10.0, 100)),
+        alone(3, FIRST, 20.0, 90),
+    ];
+    let setup = crowd(2, low).without_reaching();
+    assert_eq!(places(&setup, &filter), [FIRST]);
+}
+
+#[test]
+fn an_order_for_any_item_of_the_pair_is_a_stations_own() {
+    // The first station has one for item 1, the second for item 2, and the third for neither.
+    let first = alone(2, FIRST, 20.0, 90);
+    let item_2 = [
+        alone(3, SECOND, 20.0, 90),
+        in_system(alone(4, SECOND, 11.0, 100)),
+    ];
+    let setup = crowd(3, vec![first]).with_item_2(1, &item_2);
+    let expected = [(FIRST, 1020.0), (SECOND, 1110.0), (THIRD, 300.0)];
+    assert_eq!(profits(&setup, &params()), expected);
+    // Two stations with one each leave none to stand. With both at one, the other does.
+    for (a, b) in [(FIRST, SECOND), (SECOND, FIRST), (FIRST, FIRST)] {
+        let item_2 = [alone(3, b, 20.0, 90)];
+        let setup = crowd(2, vec![alone(2, a, 20.0, 90)]).with_item_2(1, &item_2);
+        assert_eq!(places(&setup, &params()), [FIRST, SECOND]);
+    }
+}
+
+#[test]
+fn an_order_for_what_is_not_carried_is_not_a_stations_own() {
+    // Item 2 is sold in system 4, so the order for it has no part in the hauls from system 1.
+    let other = [alone(2, FIRST, 20.0, 50)];
+    let setup = crowd(3, vec![]).with_item_2(4, &other);
+    assert_eq!(places(&setup, &params()), [FIRST]);
+    let setup = crowd(3, vec![]).with_item_2(1, &other);
+    assert_eq!(places(&setup, &params()), [FIRST, SECOND]);
+    // Nor has one that pays no more than the goods cost.
+    let setup = crowd(3, vec![alone(2, FIRST, 10.0, 50)]);
+    assert_eq!(places(&setup, &params()), [FIRST]);
+    let setup = crowd(3, vec![alone(2, FIRST, 10.1, 50)]);
+    assert_eq!(places(&setup, &params()), [FIRST, SECOND]);
+}
+
+#[test]
+fn an_order_with_any_other_range_is_not_a_stations_own() {
+    for range in [
+        OrderRange::SolarSystem,
+        OrderRange::Jumps(0),
+        OrderRange::Jumps(5),
+        OrderRange::Region,
+    ] {
+        let ranged = |id, place| MarketOrder {
+            range,
+            ..alone(id, place, 14.0, 10)
+        };
+        let setup = crowd(3, vec![ranged(2, FIRST)]);
+        assert_eq!(profits(&setup, &params()), [(FIRST, 220.0)]);
+        // The place of such an order is filled, and stands for those without any.
+        let setup = crowd(3, vec![alone(2, FIRST, 20.0, 90), ranged(3, THIRD)]);
+        let expected = [(FIRST, 940.0), (THIRD, 220.0)];
+        assert_eq!(profits(&setup, &params()), expected);
+    }
+}
+
+#[test]
+fn a_structure_does_not_stand_for_a_station() {
+    let of = |setup: Setup| profits(&setup, &params());
+    let own = alone(2, STRUCTURE, 20.0, 90);
+    let there = (STRUCTURE, 900.0);
+    // It is the only place with orders.
+    let only = |order| of(crowd(2, vec![order]).without_reaching());
+    assert_eq!(only(own), [there]);
+    assert_eq!(only(in_system(own)), [(FIRST, 900.0), there]);
+    assert_eq!(of(crowd(2, vec![own])), [(FIRST, 200.0), there]);
+    // It is beside a first station with orders of its own.
+    let first = alone(3, FIRST, 30.0, 90);
+    let expected = [(FIRST, 1820.0), (SECOND, 200.0), there];
+    assert_eq!(of(crowd(3, vec![own, first])), expected);
+    let expected = [(FIRST, 1900.0), (SECOND, 920.0), there];
+    assert_eq!(of(crowd(3, vec![in_system(own), first])), expected);
+    let without = crowd(3, vec![in_system(own), first]).without_reaching();
+    assert_eq!(of(without), [(FIRST, 1900.0), (SECOND, 900.0), there]);
+    let without = crowd(3, vec![own, first]).without_reaching();
+    assert_eq!(of(without), [(FIRST, 1800.0), there]);
+}
+
+#[test]
+fn a_re_check_finds_the_haul_to_a_station_that_stood_for_others() {
+    let first = alone(2, FIRST, 20.0, 100);
+    let mut setup = crowd(3, vec![first]);
+    let row = setup.search(&to_second(), &params()).deals.remove(1);
+    assert_eq!((row.to.location, row.profit), (SECOND, 200.0));
+    let reaching = setup.snapshot.buys[&1][1];
+    assert_eq!(reaching.order_id, 100);
+    let mut again = |buys: Vec<MarketOrder>, params: &Params| {
+        setup.snapshot.buys.insert(1, buys);
+        let found = between(&setup.market(), &to_second(), params, row.from, row.to);
+        found.map(|deal| {
+            assert_eq!((deal.from, deal.to), (row.from, row.to));
+            deal.profit
+        })
+    };
+    let all = params();
+    assert_eq!(again(vec![first, reaching], &all), Some(200.0));
+    // The first station has no orders any more, so a search would name that one.
+    assert_eq!(again(vec![reaching], &all), Some(200.0));
+    // The station has got one of its own.
+    let own = alone(3, SECOND, 15.0, 40);
+    assert_eq!(again(vec![first, own, reaching], &all), Some(320.0));
+    // The third is filled for an order that reaches the others, so it would stand for this one.
+    let there = in_system(alone(4, THIRD, 13.0, 50));
+    assert_eq!(again(vec![first, there, reaching], &all), Some(250.0));
+    // What it was sold into is gone.
+    assert_eq!(again(vec![first], &all), None);
+    // The first station's order is hidden, so a search would name that one.
+    let hidden = vec![new(first), reaching, low()];
+    assert_eq!(again(hidden, &hiding()), Some(200.0));
+}
+
+/// The orders that decide what is carried from a station to a place, and the tax there. Found again
+/// from the rules: those that can be filled there, less what is hidden and what is too low, for the
+/// items that something there pays enough for.
+fn book_of(setup: &Setup, params: &Params, from: i64, to: Spot) -> (Vec<i64>, u64) {
+    let tax = setup.tax(params.tax, to.location);
+    let number = |system: i32| setup.graph.number(system).unwrap();
+    let region = |system: i32| setup.graph.region(number(system));
+    let mut book = Vec::new();
+    for (type_id, buys) in &setup.snapshot.buys {
+        let sells = setup.snapshot.sells.get(type_id).into_iter().flatten();
+        let asks = sells.filter(|order| order.location_id == from);
+        let Some(ask) = asks.map(|order| order.price).min_by(f64::total_cmp) else {
+            continue;
+        };
+        let least = match params.bids == BidFilter::default() {
+            true => ask / (1.0 - tax),
+            false => ask / (1.0 - tax) * 0.9,
+        };
+        let in_region = buys
+            .iter()
+            .filter(|it| region(it.system_id) == region(to.system));
+        let lone = in_region.count() == 1;
+        let average = setup.averages.get(type_id).copied();
+        let mut orders: Vec<&MarketOrder> = Vec::new();
+        for order in buys.iter().filter(|order| order.price > least) {
+            let far = average.is_some_and(|average| order.price > 3.0 * average);
+            let structure = from.max(order.location_id) >= FIRST_STRUCTURE_ID;
+            let flagged = lone || far || structure || NOW - order.issued < 3600;
+            let filled = match (order.location_id == to.location, order.range) {
+                (true, _) => true,
+                (_, OrderRange::Station) => false,
+                _ => to.location < FIRST_STRUCTURE_ID,
+            };
+            let reached = setup.reach.reaches(order, number(to.system));
+            if filled && reached && !(params.hide_flagged && flagged) {
+                orders.push(order);
+            }
+        }
+        let pays = |order: &&MarketOrder| order.price > ask / (1.0 - tax);
+        if orders.iter().any(pays) {
+            book.extend(orders.iter().map(|order| order.order_id));
+        }
+    }
+    book.sort_unstable();
+    (book, tax.to_bits())
+}
+
+#[test]
+fn every_distinct_set_of_orders_has_a_place_and_no_other_place_is_added() {
+    let mut rng = StdRng::seed_from_u64(47);
+    let (mut pairs, mut filled, mut added) = (0, 0, 0);
+    for round in 0..1000 {
+        let setup = random_taxes(&mut rng);
+        let query = random_query(&mut rng);
+        let params = Params {
+            hide_flagged: rng.gen_bool(0.4),
+            bids: match rng.gen_bool(0.4) {
+                true => random_filter(&mut rng),
+                false => BidFilter::default(),
+            },
+            ..random_params(&mut rng, round)
+        };
+        let ends = Ends::find(&query, &setup.graph, &setup.statics);
+        let market = setup.market();
+        let index = Index::new(&market, &ends, &params);
+        for pair in index.pairs(&market, &query, &params) {
+            let items = index.items(&market, &params, &pair);
+            let found = index.places(&market, &params, &pair, &items);
+            let from = index.sources[pair.source as usize].station;
+            let system = setup.graph.id(pair.system as usize);
+            let book = |&location: &i64| book_of(&setup, &params, from, Spot { system, location });
+            let stations = &setup.statics.system(system).unwrap().stations;
+            let all: BTreeSet<i64> = stations
+                .iter()
+                .copied()
+                .chain([FIRST_STRUCTURE_ID + i64::from(system)])
+                .filter(|&place| place != from)
+                .collect();
+            let context = || format!("round {round}, from {from}: {found:?} of {all:?}");
+            assert!(found.is_subset(&all), "{}", context());
+            let books: HashSet<_> = found.iter().map(book).collect();
+            for place in &all {
+                let book = book(place);
+                let empty = book.0.is_empty();
+                assert!(empty || books.contains(&book), "{place}, {}", context());
+            }
+            // The first station with the usual tax, and each place with an order or a tax of its own,
+            // are filled whether or not another has the same orders.
+            let taxed = |place: &&i64| setup.tax(1.0, **place) != 1.0;
+            let stations = stations.iter().filter(|&&it| it != from);
+            let usual = stations.clone().find(|place| !taxed(place)).copied();
+            let mut always: BTreeSet<i64> = items
+                .iter()
+                .flat_map(|(_, buys)| buys)
+                .filter(|order| order.system_id == system && order.location_id != from)
+                .map(|order| order.location_id)
+                .collect();
+            always.extend(stations.filter(taxed).copied().chain(usual));
+            assert!(always.is_subset(&found), "{}", context());
+            let stations = always.iter().filter(|&&place| place < FIRST_STRUCTURE_ID);
+            let books: HashSet<_> = stations.map(book).collect();
+            let more: Vec<_> = found.difference(&always).map(book).collect();
+            assert!(more.len() <= 1, "{}", context());
+            for book in &more {
+                assert!(!book.0.is_empty(), "{}", context());
+                assert!(!books.contains(book), "{}", context());
+            }
+            pairs += 1;
+            filled += found.len();
+            added += more.len();
+        }
+    }
+    println!("{pairs} pairs, {filled} places, {added} of them added");
+    assert!(pairs > 10_000 && added > 100);
 }

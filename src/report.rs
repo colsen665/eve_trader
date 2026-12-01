@@ -37,7 +37,7 @@ impl Report<'_> {
         if self.found.deals.iter().any(|deal| deal.flags.any()) {
             let _ = writeln!(text, "{LEGEND}");
         }
-        for warning in self.warnings() {
+        for warning in warnings(self.books, self.statics) {
             let _ = writeln!(text, "warning: {warning}");
         }
         text
@@ -103,6 +103,9 @@ impl Report<'_> {
             deal.roi() * 100.0,
             short(deal.sale),
         );
+        if let Some(tax) = &deal.own_tax {
+            let _ = writeln!(text, "   {}", tax.text());
+        }
         let _ = writeln!(
             text,
             "   {} of {} m3",
@@ -133,13 +136,17 @@ impl Report<'_> {
                 short(profit)
             );
         }
-        for (spot, jumps, profit) in deal.others.iter().take(3) {
+        for other in deal.others.iter().take(3) {
             let _ = writeln!(
                 text,
-                "   or to {} in {jumps} jumps, profit {}",
-                place(*spot),
-                short(*profit)
+                "   or to {} in {} jumps, profit {}",
+                place(other.to),
+                other.jumps,
+                short(other.profit)
             );
+            if let Some(tax) = &other.own_tax {
+                let _ = writeln!(text, "      with {}", tax.text());
+            }
         }
         text.push('\n');
     }
@@ -177,24 +184,25 @@ impl Report<'_> {
             .route(from, to, self.options.query.route_security)?;
         self.graph.lowest_security(&route)
     }
+}
 
-    fn warnings(&self) -> Vec<String> {
-        let mut warnings = Vec::new();
-        for book in self.books {
-            let region = self.statics.region_name(book.region).unwrap_or("?");
-            let side = book.side.as_str();
-            if let Some((_, error)) = book.failed.first() {
-                warnings.push(format!(
-                    "{region} {side} orders are incomplete: {} pages failed, the first with {error}",
-                    book.failed.len()
-                ));
-            }
-            if book.mixed {
-                warnings.push(format!(
-                    "{region} {side} orders are from different snapshots"
-                ));
-            }
+/// What is wrong with the books.
+pub fn warnings(books: &[RegionBook], statics: &StaticData) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for book in books {
+        let region = statics.region_name(book.region).unwrap_or("?");
+        let side = book.side.as_str();
+        if let Some((_, error)) = book.failed.first() {
+            warnings.push(format!(
+                "{region} {side} orders are incomplete: {} pages failed, the first with {error}",
+                book.failed.len()
+            ));
         }
-        warnings
+        if book.mixed {
+            warnings.push(format!(
+                "{region} {side} orders are from different snapshots"
+            ));
+        }
     }
+    warnings
 }
