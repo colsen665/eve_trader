@@ -54,6 +54,12 @@ impl StaticData {
         Ok(Self::from_file(file))
     }
 
+    /// Static data in the layout of the kept file, for tests.
+    #[cfg(test)]
+    pub(crate) fn from_json(json: &serde_json::Value) -> Self {
+        Self::from_file(serde_json::from_value(json.clone()).expect("the kept file's layout"))
+    }
+
     fn from_file(file: file::DataFile) -> Self {
         let mut neighbours: HashMap<i32, BTreeSet<i32>> = HashMap::new();
         for (from, to) in file.gates {

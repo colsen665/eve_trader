@@ -16,8 +16,14 @@ on the book is known at scan time.
 
 ## Consequences
 - A deal's profit is exact for the books as scanned, and wrong once they change. Data age is shown.
-- The tax figures come from sources dated 2025 and are **unverified** against the current game.
-  TODO has the check.
+- The tax at level 5 was checked in game on 2026-12-01: a sale at an NPC station was taxed 3.375% of
+  its value, which no other level gives. The broker's fee was 0. The other levels are from sources
+  dated 2025 and **unverified**.
+- The sell window has a third line, "Safety tax", which was 0 at a high-security NPC station. By
+  CCP's notes it concerns Exordium and orders that are not instant. That it is 0 for an immediate
+  sale there is **unverified**, and it is not modelled.
+- The tax is the same at every station here. CCP's notes of 2026-11-06 reduce it at Amarr VIII (Oris) -
+  Emperor Family Academy, which is not modelled. TODO has the details.
 
 ## Alternatives
 - Sell orders at the destination, buy orders at the source, or both: higher margins, uncertain, and

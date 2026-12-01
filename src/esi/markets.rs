@@ -29,11 +29,22 @@ pub struct MarketOrder {
     pub system_id: i32,
     pub volume_remain: i32,
     pub min_volume: i32,
+    /// In days.
+    pub duration: u16,
     pub range: OrderRange,
     pub is_buy_order: bool,
 }
 
+/// The longest a player's order lasts, in days. ESI lists buy orders of 365 days.
+const LONGEST_PLAYER_ORDER: u16 = 90;
+
 impl MarketOrder {
+    /// Whether the order lasts longer than a player's can, so it is taken to be an NPC's. That such
+    /// orders stay available is not verified in game (ADR 0020).
+    pub fn is_long_lived(&self) -> bool {
+        self.duration > LONGEST_PLAYER_ORDER
+    }
+
     pub fn in_structure(&self) -> bool {
         self.location_id >= FIRST_STRUCTURE_ID
     }

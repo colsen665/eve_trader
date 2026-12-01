@@ -1,10 +1,15 @@
 //! Finds profitable hauls between EVE Online stations from live ESI market data.
 
 pub mod cli;
+pub mod deals;
 pub mod esi;
 pub mod format;
+pub mod graph;
+pub mod market;
 pub mod names;
+pub mod options;
 pub mod paths;
+pub mod report;
 pub mod static_data;
 
 pub use esi::error::EsiError;

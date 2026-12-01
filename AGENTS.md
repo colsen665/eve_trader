@@ -50,6 +50,12 @@ Never run `sudo`, or any other route to root privileges. Installing or configuri
 is a human action. When a tool needed for a task is missing, report what is missing and what it
 would be used for, and stop there.
 
+A user namespace that maps root, such as `unshare -r`, counts as a route to root privileges, also as
+a test of whether it is available.
+
+End every process that a task started before reporting that it is done, including test runs that
+hang, and by PID rather than by a name or path that can match something else.
+
 ## Verification
 
 - Check numbers against the code or the running program before writing them down. Counts, sizes, and

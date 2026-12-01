@@ -67,8 +67,6 @@ struct Type {
     name: Name,
     #[serde(default)]
     published: bool,
-    #[serde(rename = "marketGroupID")]
-    market_group: Option<i32>,
     volume: Option<f64>,
     #[serde(rename = "packagedVolume")]
     packaged_volume: Option<f64>,
@@ -109,18 +107,15 @@ pub(super) fn extract(archive: &[u8]) -> Result<DataFile, StaticDataError> {
     records(&mut archive, STATIONS, |station: Station| {
         data.stations.push((station.id, station.system));
     })?;
-    // Only what can be on the market, and takes up space in a hold. The packaged volume is the one
-    // that is hauled: a Rifter is 27,289 m³ assembled and 2,500 m³ packaged.
+    // The packaged volume is the one that is hauled: a Rifter is 27,289 m³ assembled and 2,500 m³
+    // packaged. The export leaves the volume out when it is 0, as it is for some crates. Types
+    // without a market group are kept, since some of them have orders (ADR 0018).
     records(&mut archive, TYPES, |item: Type| {
-        let volume = item
-            .packaged_volume
-            .or(item.volume)
-            .filter(|volume| *volume > 0.0);
-        if let (true, Some(_), Some(volume)) = (item.published, item.market_group, volume) {
+        if item.published {
             data.types.push(TypeRow {
                 id: item.id,
                 name: item.name.en,
-                volume,
+                volume: item.packaged_volume.or(item.volume).unwrap_or(0.0).max(0.0),
             });
         }
     })?;
@@ -210,15 +205,15 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn what_cannot_be_hauled_from_the_market_is_left_out() {
+    fn unpublished_types_are_left_out_and_a_missing_volume_is_zero() {
         let data = extract(&archive(
             r#"{"_key":1,"marketGroupID":64,"name":{"en":"unpublished"},"published":false,"volume":1.0}
 {"_key":2,"name":{"en":"no market group"},"published":true,"volume":1.0}
-{"_key":3,"marketGroupID":64,"name":{"en":"no volume"},"published":true}
-{"_key":4,"marketGroupID":64,"name":{"en":"zero volume"},"published":true,"volume":0.0}"#,
+{"_key":3,"marketGroupID":64,"name":{"en":"no volume"},"published":true}"#,
         ))
         .unwrap();
-        assert!(data.types.is_empty());
+        let volumes: Vec<(i32, f64)> = data.types.iter().map(|t| (t.id, t.volume)).collect();
+        assert_eq!(volumes, [(2, 1.0), (3, 0.0)]);
     }
 
     #[test]

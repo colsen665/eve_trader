@@ -16,7 +16,10 @@ Systems differ in risk both where one trades and on the way. The static data has
 - Zarzakh is never used as transit.
 
 ## Consequences
-- Displayed security rounds 0.45 to 0.5, so such systems count as high security.
+- Displayed security rounds 0.45 to 0.5, so such systems pass a floor of 0.5. The user confirmed
+  that this is what the floor has to mean.
+- ESI's route endpoint is not used. The user reports its `secure` route as wrong compared with the
+  game and Dotlan, and it was: Jita to Amarr is 45 by ESI, and 34 both here and by Dotlan.
 - eve_lpstore's `best_routes` is not copied: it keeps one route per system, and its gate counts can
   be too high.
 - Wormholes, jump bridges, and jump drives are not modelled.

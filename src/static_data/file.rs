@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 const FILE: &str = "static_data.json";
 
 /// Raised when a stored field changes meaning, so an older file is downloaded again.
-pub(super) const VERSION: u32 = 1;
+pub(super) const VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct TypeRow {

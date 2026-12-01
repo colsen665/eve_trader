@@ -107,7 +107,7 @@ mod tests {
     /// Jita with one station, read the way the program reads it.
     fn statics(dir: &Path) -> StaticData {
         std::fs::create_dir_all(dir).unwrap();
-        let text = r#"{"version":1,"regions":[[10000002,"The Forge"]],
+        let text = r#"{"version":2,"regions":[[10000002,"The Forge"]],
             "systems":[[30000142,"Jita",0.95,10000002]],"gates":[],
             "stations":[[60003760,30000142]],"types":[]}"#;
         std::fs::write(dir.join("static_data.json"), text).unwrap();

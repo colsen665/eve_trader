@@ -24,6 +24,103 @@ const fn with(name: &'static str, value: &'static str, help: &'static str) -> Sp
 }
 
 const OPTIONS: &[Spec] = &[
+    with(
+        "--from",
+        "PLACE",
+        "Where to buy: any, a region, or a system. any by default",
+    ),
+    with(
+        "--to",
+        "PLACE",
+        "Where to sell, in the same form. any by default",
+    ),
+    with(
+        "--from-security",
+        "RANGE",
+        "Security where goods are bought: 0.5, 0.5..0.7, 0.5.., any. 0.5.. by default",
+    ),
+    with(
+        "--to-security",
+        "RANGE",
+        "Security where goods are sold. 0.5.. by default",
+    ),
+    with(
+        "--route-security",
+        "LEVEL",
+        "Lowest security passed through on the way, or any. 0.5 by default",
+    ),
+    with("--max-jumps", "N", "The most jumps between the two ends"),
+    flag(
+        "--structures",
+        "Include player structures. Whether you can dock there is not known",
+    ),
+    with(
+        "--cargo",
+        "M3",
+        "The hold's size, such as 60k. Needed by --report",
+    ),
+    with(
+        "--budget",
+        "ISK",
+        "The most the goods may cost, such as 2B. No limit by default",
+    ),
+    with(
+        "--collateral",
+        "ISK",
+        "The most the goods may sell for, on every route. No limit by default",
+    ),
+    with(
+        "--min-profit",
+        "ISK",
+        "The least profit of a deal, 1M by default. 0 for none",
+    ),
+    with(
+        "--min-roi",
+        "PERCENT",
+        "The least profit of a deal, in percent of its cost",
+    ),
+    with(
+        "--accounting",
+        "LEVEL",
+        "The Accounting skill, 0 to 5, for the sales tax. 0 by default",
+    ),
+    with(
+        "--skip-bids",
+        "N",
+        "Price every item as if its N best bids did not exist, in case they go",
+    ),
+    with(
+        "--min-bids",
+        "N",
+        "The least buy orders within 10% of an item's best bid",
+    ),
+    with(
+        "--min-volume",
+        "UNITS",
+        "The least units on the buy orders within 10% of an item's best bid",
+    ),
+    with(
+        "--max-spread",
+        "PERCENT",
+        "The most the lowest ask may be above the best bid, in percent of the bid",
+    ),
+    with(
+        "--min-imbalance",
+        "PERCENT",
+        "The least units bid less units offered, each within 10% of the best, -100 to 100",
+    ),
+    flag(
+        "--hide-flagged",
+        "Leave suspicious items out of every cargo",
+    ),
+    with(
+        "--sort",
+        "KEY",
+        "jump, profit, roi, or m3: by profit per jump, profit, return, or profit per m3",
+    ),
+    with("--depth", "N", "How many deals to list, 10 by default"),
+    flag("--report", "Scan, and print the best deals"),
+    flag("--scan-stats", "Scan, and print what it found and cost"),
     flag(
         "--update-static",
         "Download the static data again, about 100 MB",
@@ -146,6 +243,15 @@ pub fn help() -> String {
     for spec in OPTIONS {
         text.push_str(&format!("  {:width$}  {}\n", left(spec), spec.help));
     }
+    text.push_str(
+        "\nGoods are bought from sell orders and sold into buy orders at once. A cargo is filled\n\
+         greedily, so it is not guaranteed to be the best mix.\n\n\
+         The bid filters leave a best bid out of the prices until the ones behind it pass, and\n\
+         never look at what is bought. Orders lasting over 90 days are taken to be NPC orders\n\
+         and are not filtered. Spread and imbalance also fetch the destination's sell orders.\n\n\
+         Flags in the list:\n",
+    );
+    text.push_str(&format!("{}\n", crate::deals::flags::LEGEND));
     text
 }
 

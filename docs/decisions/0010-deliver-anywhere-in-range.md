@@ -1,6 +1,6 @@
 # 10. Deliver anywhere in a buy order's range
 
-- Status: Accepted
+- Status: Accepted. The merging of deals is superseded by 0019
 - Date: 2026-11-30
 - Chosen by: user; gate distance on the full graph: plan
 
@@ -18,6 +18,8 @@ haul can therefore end well before the order's own station.
 
 ## Consequences
 - More pairs to compare than with the orders' own stations. ADR 0012 covers that.
+- That a bid is filled from an NPC station in another system within its range was checked in game by
+  the user on 2026-12-01, from 1 jump away, for ranges of 2 jumps, 40 jumps, and the region.
 - Whether the game counts jumps through another region towards a range is **unverified**. TODO has
   the check.
 

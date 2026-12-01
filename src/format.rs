@@ -37,9 +37,108 @@ pub fn format_isk(value: f64) -> String {
     }
 }
 
+/// An amount with its unit as a letter, such as `1.23B`. Three figures are shown.
+pub fn short(value: f64) -> String {
+    if !value.is_finite() {
+        return "n/a".to_string();
+    }
+    let units = [(1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "k")];
+    for (size, letter) in units {
+        // 999.95k would be written as 1000k.
+        if value.abs() >= size * 0.9995 {
+            let scaled = value / size;
+            let decimals = match scaled.abs() {
+                figure if figure >= 99.95 => 0,
+                figure if figure >= 9.995 => 1,
+                _ => 2,
+            };
+            return format!("{scaled:.decimals$}{letter}");
+        }
+    }
+    format!("{value:.2}")
+}
+
+/// Reads an amount such as `60000`, `60,000`, `60k`, `1.5M`, or `2B`. It has to be above zero.
+pub fn parse_amount(text: &str) -> Result<f64, String> {
+    let plain = text.trim().replace([',', '_', ' '], "");
+    let (digits, size) = match plain
+        .chars()
+        .last()
+        .map(|letter| letter.to_ascii_lowercase())
+    {
+        Some('k') => (&plain[..plain.len() - 1], 1e3),
+        Some('m') => (&plain[..plain.len() - 1], 1e6),
+        Some('b') => (&plain[..plain.len() - 1], 1e9),
+        Some('t') => (&plain[..plain.len() - 1], 1e12),
+        _ => (plain.as_str(), 1.0),
+    };
+    let numeric = digits
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'.');
+    match digits.parse::<f64>() {
+        Ok(number) if numeric && number > 0.0 => Ok(number * size),
+        _ => Err(format!(
+            "'{text}' is not an amount above zero, such as 60k, 1.5M, or 2B"
+        )),
+    }
+}
+
+/// A time span in its largest unit, such as `4m`.
+pub fn age(seconds: i64) -> String {
+    match seconds.max(0) {
+        seconds if seconds < 60 => format!("{seconds}s"),
+        seconds if seconds < 3600 => format!("{}m", seconds / 60),
+        seconds if seconds < 86400 => format!("{}h", seconds / 3600),
+        seconds => format!("{}d", seconds / 86400),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_amounts_keep_three_figures() {
+        let cases = [
+            (0.5, "0.50"),
+            (999.0, "999.00"),
+            (999.9, "1.00k"),
+            (12_345.0, "12.3k"),
+            (123_456.0, "123k"),
+            (999_999.0, "1.00M"),
+            (2.5e9, "2.50B"),
+            (-3.21e6, "-3.21M"),
+            (f64::INFINITY, "n/a"),
+        ];
+        for (value, text) in cases {
+            assert_eq!(short(value), text, "{value}");
+        }
+    }
+
+    #[test]
+    fn amounts_are_read_with_their_units() {
+        let cases = [
+            ("60000", 6e4),
+            ("60,000", 6e4),
+            ("60k", 6e4),
+            ("1.5M", 1.5e6),
+            ("2 b", 2e9),
+        ];
+        for (text, value) in cases {
+            assert_eq!(parse_amount(text), Ok(value), "{text}");
+        }
+        for bad in ["", "k", "-5", "0", "1e9", "inf", "nan", "5x", "1.2.3", "é"] {
+            assert!(parse_amount(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ages_are_in_their_largest_unit() {
+        assert_eq!(
+            [age(-5), age(59), age(60), age(7200), age(200_000)],
+            ["0s", "59s", "1m", "2h", "2d"]
+        );
+    }
 
     #[test]
     fn format_number_groups_thousands() {
