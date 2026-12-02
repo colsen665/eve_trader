@@ -4,10 +4,12 @@
 use super::app::{Action, App, Job};
 use super::form::FormKind;
 use super::row::{Results, Row, State};
-use crate::engine::{Engine, Loaded, Plan, Step, blocking};
+use crate::engine::{Engine, Loaded, Plan, Refreshed, Step, blocking, spent_text};
 use crate::esi::markets::orders_path;
-use crate::esi::{Budget, Freshness, unix_now};
+use crate::esi::{Budget, ErrorLimit, Freshness, Spent, unix_now};
 use crate::format::{format_number, short};
+use crate::interest::{self, Refresh};
+use crate::market::outage::Unavailable;
 use crate::options::{Options, Settings};
 use crate::saved;
 use std::path::PathBuf;
@@ -38,6 +40,8 @@ pub(super) enum Event {
         problem: bool,
     },
     Failed(String),
+    /// ESI answered none of the job's first requests, so it stopped (ADR 0026).
+    Unavailable(Unavailable),
 }
 
 pub(super) struct Message {
@@ -60,6 +64,12 @@ impl Reporter {
             run: Some(self.run),
             event,
         });
+    }
+
+    /// Logs what the order requests of `job` cost since `before`, by ESI's count.
+    fn spent(&self, engine: &Engine, before: Spent, job: &str) {
+        let spent = engine.order_tokens().since(before);
+        self.send(Event::Log(spent_text(job, spent)));
     }
 }
 
@@ -100,6 +110,11 @@ impl Session {
     /// What is left of the group that order requests belong to.
     pub fn orders_budget(&self) -> Option<Budget> {
         self.engine.client.budget_of(&orders_path(0))
+    }
+
+    /// What the order requests said of ESI's older error limit.
+    pub fn orders_error_limit(&self) -> ErrorLimit {
+        self.engine.client.error_limit_of(&orders_path(0))
     }
 
     /// Stops the job that is running. What it has already sent is ignored.
@@ -152,6 +167,7 @@ impl Session {
                     self.rename(app);
                 }
                 Event::Failed(why) => app.stopped(why, true),
+                Event::Unavailable(unavailable) => app.unavailable(&unavailable),
             }
         }
     }
@@ -200,11 +216,12 @@ impl Session {
 
     pub fn perform(&mut self, app: &mut App, action: Action) {
         match action {
-            Action::None | Action::Quit | Action::Send => {}
+            Action::None | Action::Quit | Action::Send | Action::SendName(_) => {}
             Action::Apply => self.apply(app),
             Action::Scan => self.rescan(app),
             Action::Search => self.search(app),
             Action::Recheck => self.recheck(app),
+            Action::Interest => self.interest(app),
             Action::Cancel => {
                 self.stop();
                 app.stopped("Stopped".to_string(), false);
@@ -278,18 +295,91 @@ impl Session {
         let (engine, settings) = (self.engine.clone(), app.settings.clone());
         self.start(|reporter| async move {
             let report = reporter.clone();
+            let before = engine.order_tokens();
             let loaded = engine
                 .load(options.query, plan, freshness, |step| {
                     report.send(Event::Step(step));
                 })
                 .await;
+            reporter.spent(&engine, before, "the scan");
+            let loaded = match loaded {
+                Ok(loaded) => loaded,
+                Err(unavailable) => return reporter.send(Event::Unavailable(unavailable)),
+            };
             if let Some(why) = nothing_fetched(&loaded) {
                 reporter.send(Event::Failed(why));
                 return;
             }
             let data = Arc::new(RwLock::new(loaded));
             reporter.send(Event::Loaded(data.clone()));
-            search(engine, data, settings, options, reporter, "").await;
+            // A scan that is stopped before this point scores nothing (ADR 0015).
+            let (worker, held) = (engine.clone(), data.clone());
+            let (scored, problem) = blocking(move || {
+                let loaded = held.read().unwrap();
+                worker.rescore(&loaded, &options.params, unix_now())
+            })
+            .await;
+            reporter.send(Event::Log(scored.clone()));
+            let notes = match problem {
+                true => vec![scored],
+                false => Vec::new(),
+            };
+            search_with(engine, data, settings, options, reporter, "", notes).await;
+        });
+    }
+
+    /// Fetches the items of interest for the hold on screen into what is in memory, and searches it
+    /// again (ADR 0015).
+    fn interest(&mut self, app: &mut App) {
+        let (Some(data), Some(results)) = (self.data.clone(), &app.results) else {
+            return;
+        };
+        let (options, settings) = (results.options, results.settings.clone());
+        let cargo = options.params.limits.cargo;
+        let (refresh, count) = {
+            let loaded = data.read().unwrap();
+            self.engine
+                .refresh_plan(&loaded, &options.params, unix_now())
+        };
+        let holds = interest::class_text(interest::class(cargo));
+        if count == 0 {
+            app.complain(format!(
+                "No items of interest are known for holds of {holds}. A scan (u) scores them"
+            ));
+            return;
+        }
+        if refresh.is_empty() {
+            app.complain(format!(
+                "None of the {count} items of interest for holds of {holds} paid in the regions \
+                 in memory"
+            ));
+            return;
+        }
+        let requests = refresh.requests();
+        let title = format!(
+            "Fetching {} items of interest with {requests} requests, about {} tokens",
+            refresh.items,
+            2 * requests
+        );
+        app.started(Job::Interest, title, requests);
+        let engine = self.engine.clone();
+        self.start(|reporter| async move {
+            let report = reporter.clone();
+            let on = |done| report.send(Event::Listings(done));
+            let before = engine.order_tokens();
+            let found = engine
+                .refresh(&data, &refresh, Freshness::Revalidate, on)
+                .await;
+            reporter.spent(&engine, before, "the refresh of the items of interest");
+            let found = match found {
+                Ok(found) => found,
+                Err(unavailable) => return reporter.send(Event::Unavailable(unavailable)),
+            };
+            for problem in &found.problems {
+                reporter.send(Event::Log(problem.clone()));
+            }
+            let said = said_of_refresh(&refresh, &found);
+            search(engine, data, settings, options, reporter, &said).await;
         });
     }
 
@@ -335,7 +425,12 @@ impl Session {
         self.start(|reporter| async move {
             let report = reporter.clone();
             let on = |step| report.send(Event::Step(step));
-            engine.extend(&data, &missing, on).await;
+            let before = engine.order_tokens();
+            let extended = engine.extend(&data, &missing, on).await;
+            reporter.spent(&engine, before, "the fetch of the books the filters need");
+            if let Err(unavailable) = extended {
+                return reporter.send(Event::Unavailable(unavailable));
+            }
             search(engine, data, settings, options, reporter, &said).await;
         });
     }
@@ -356,7 +451,13 @@ impl Session {
         let engine = self.engine.clone();
         self.start(|reporter| async move {
             let on = |done| reporter.send(Event::Listings(done));
+            let before = engine.order_tokens();
             let found = engine.recheck(&data, &options.params, &row.deal, on).await;
+            reporter.spent(&engine, before, "the re-check");
+            let found = match found {
+                Ok(found) => found,
+                Err(unavailable) => return reporter.send(Event::Unavailable(unavailable)),
+            };
             let row = row.rechecked(found, &options, &engine, unix_now());
             let (said, problem) = said_of(&row, items);
             reporter.send(Event::Rechecked {
@@ -385,6 +486,34 @@ fn nothing_fetched(loaded: &Loaded) -> Option<String> {
     Some(format!("Nothing could be fetched: {error}"))
 }
 
+/// What to say about a refresh of the items of interest.
+fn said_of_refresh(refresh: &Refresh, found: &Refreshed) -> String {
+    // An item counts as refreshed when everything of it was replaced (ADR 0021).
+    let in_full = match found.in_full == refresh.items {
+        true => String::new(),
+        false => format!(", {} of them in full", found.in_full),
+    };
+    let mut text = format!(
+        "Fetched {} of interest{in_full}: {} and {}",
+        plural(refresh.items, "item"),
+        plural(found.listings, "listing"),
+        books(found.books)
+    );
+    if refresh.elsewhere > 0 {
+        text.push_str(&format!(
+            ". {} paid outside the regions in memory",
+            refresh.elsewhere
+        ));
+    }
+    if !found.problems.is_empty() {
+        text.push_str(&format!(
+            ". {} could not be replaced, see w",
+            found.problems.len()
+        ));
+    }
+    text
+}
+
 /// Searches and reports what is found, with the names that are known.
 async fn search(
     engine: Arc<Engine>,
@@ -394,12 +523,27 @@ async fn search(
     reporter: Reporter,
     said: &str,
 ) {
+    search_with(engine, data, settings, options, reporter, said, Vec::new()).await;
+}
+
+/// Searches and reports what is found, with `notes` among the warnings.
+async fn search_with(
+    engine: Arc<Engine>,
+    data: Data,
+    settings: Settings,
+    options: Options,
+    reporter: Reporter,
+    said: &str,
+    notes: Vec<String>,
+) {
     let started = Instant::now();
     let (worker, held) = (engine.clone(), data.clone());
     let results = blocking(move || {
         let names = worker.names.lock().unwrap();
         let loaded = held.read().unwrap();
-        Results::find(&worker, &loaded, &names, &settings, &options, unix_now())
+        let mut results = Results::find(&worker, &loaded, &names, &settings, &options, unix_now());
+        results.warnings.extend(notes);
+        results
     })
     .await;
     let mut line = format!(
@@ -426,12 +570,22 @@ fn said_of(row: &Row, items: usize) -> (String, bool) {
             short(after[0])
         )
     });
+    // How many of its items were re-checked, when that is not all of them (ADR 0021).
+    let (whole, of) = checked.items;
+    let done = match whole == of {
+        true => "Re-checked".to_string(),
+        false => format!("Re-checked {whole} of {}", plural(of, "item")),
+    };
     let (text, problem) = match checked.state {
-        State::Same => (format!("Re-checked {items} items, nothing changed"), false),
+        State::Same => (
+            format!("Re-checked {}, nothing changed", plural(items, "item")),
+            false,
+        ),
+        State::Partly => (format!("{done}, nothing changed in them"), true),
         State::Changed => (
             format!(
-                "Re-checked, {} items changed{profit}",
-                checked.changes.len()
+                "{done}, {} changed{profit}",
+                plural(checked.changes.len(), "item")
             ),
             false,
         ),
@@ -440,7 +594,7 @@ fn said_of(row: &Row, items: usize) -> (String, bool) {
                 format!(". It would without: {}", without.by.name())
             });
             (
-                format!("Re-checked, it no longer meets the minimums{profit}{but}"),
+                format!("{done}, it no longer meets the minimums{profit}{but}"),
                 true,
             )
         }
@@ -451,12 +605,12 @@ fn said_of(row: &Row, items: usize) -> (String, bool) {
                 None => ("", ""),
             };
             (
-                format!("Re-checked, still profitable, but your filters leave it out: {by}{too}"),
+                format!("{done}, still profitable, but your filters leave it out: {by}{too}"),
                 true,
             )
         }
         State::Gone => (
-            "Re-checked, it is gone: nothing is profitable there".to_string(),
+            format!("{done}, it is gone: nothing is profitable there"),
             true,
         ),
         State::Failed => match &checked.earlier {
@@ -476,9 +630,20 @@ fn said_of(row: &Row, items: usize) -> (String, bool) {
     match checked.problems.len() {
         0 => (text, problem),
         count => (
-            format!("{text}. {count} listings could not be replaced, see the details"),
+            format!(
+                "{text}. {} could not be replaced, see the details",
+                plural(count, "listing")
+            ),
             true,
         ),
+    }
+}
+
+/// `count` and `noun`, with an `s` unless it is one.
+fn plural(count: usize, noun: &str) -> String {
+    match count {
+        1 => format!("1 {noun}"),
+        count => format!("{count} {noun}s"),
     }
 }
 

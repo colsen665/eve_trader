@@ -6,6 +6,7 @@ mod form;
 mod order;
 mod row;
 mod session;
+mod station;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod ui;
@@ -125,6 +126,7 @@ fn ui_loop(
                 statics: &session.engine.statics,
                 stats: &stats,
                 orders_budget: session.orders_budget(),
+                orders_error_limit: session.orders_error_limit(),
                 now: unix_now(),
             };
             layout = ui::draw(frame, app, &info);
@@ -146,6 +148,7 @@ fn ui_loop(
 fn act(out: &mut impl io::Write, app: &mut App, session: &mut Session, action: Action) {
     match action {
         Action::Send => order::send(out, app),
+        Action::SendName(end) => station::send(out, app, end),
         action => session.perform(app, action),
     }
 }

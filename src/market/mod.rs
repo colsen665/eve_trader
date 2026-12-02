@@ -1,6 +1,7 @@
 //! The market: where to look, downloading its orders, and what a buy order's range reaches.
 
 pub mod fetch;
+pub mod outage;
 pub mod query;
 pub mod reach;
 pub mod snapshot;

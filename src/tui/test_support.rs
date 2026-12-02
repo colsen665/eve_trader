@@ -7,6 +7,7 @@ use crate::deals::{Deal, Line, Other, Spot};
 use crate::graph::tests::world;
 use crate::options::{Field, Options, Settings};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::collections::BTreeSet;
 
 /// The time in tests of the view, in unix seconds.
 pub(crate) const NOW: i64 = 1_700_000_600;
@@ -49,6 +50,8 @@ pub(crate) fn row(number: usize) -> Row {
     Row {
         from: format!("From{number} VIII - Moon 11 - Prompt Delivery Storage Facility"),
         to: format!("To{number} IV - Moon 4 - Caldari Navy Assembly Plant"),
+        from_named: true,
+        to_named: true,
         from_system: format!("From{number}"),
         to_system: format!("To{number}"),
         route: vec![
@@ -61,6 +64,7 @@ pub(crate) fn row(number: usize) -> Row {
             format!("Second Item {number}"),
         ],
         others: vec![format!("Other{number} I - Moon 1 - Other Station")],
+        of_interest: BTreeSet::new(),
         checked: None,
         deal: Deal {
             from: spot(number),
@@ -93,6 +97,7 @@ pub(crate) fn checked(state: State) -> Checked {
         changes: Vec::new(),
         without: None,
         problems: Vec::new(),
+        items: (2, 2),
         earlier: None,
     }
 }

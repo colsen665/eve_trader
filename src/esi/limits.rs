@@ -7,6 +7,40 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
+/// What the responses to one route said they cost, by `X-Ratelimit-Used`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Spent {
+    pub tokens: u64,
+    /// Every response, retries and refusals included.
+    pub responses: u64,
+    /// The responses without `X-Ratelimit-Used`, whose cost is not known.
+    pub unreported: u64,
+}
+
+impl Spent {
+    /// What was spent after `earlier`, a reading of the same route.
+    #[must_use]
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            tokens: self.tokens.saturating_sub(earlier.tokens),
+            responses: self.responses.saturating_sub(earlier.responses),
+            unreported: self.unreported.saturating_sub(earlier.unreported),
+        }
+    }
+}
+
+/// What the responses to one route said of ESI's older error limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ErrorLimit {
+    /// No response to the route has come yet.
+    #[default]
+    Unanswered,
+    /// Its responses came without the `X-ESI-Error-Limit-*` headers.
+    NotSent,
+    /// What the last response that had them said: errors left, and seconds until the window resets.
+    Left { errors: u32, resets_in: u32 },
+}
+
 /// What one rate-limit group has left, from the `X-Ratelimit-*` headers of its last response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Budget {
@@ -50,6 +84,9 @@ struct Groups {
 pub(super) struct Limits {
     groups: Mutex<Groups>,
     hold_until: Mutex<Option<Instant>>,
+    /// By route.
+    spent: Mutex<HashMap<String, Spent>>,
+    error_limits: Mutex<HashMap<String, ErrorLimit>>,
 }
 
 impl Limits {
@@ -152,6 +189,51 @@ impl Limits {
                     .to_string(),
             },
         );
+    }
+
+    /// Counts what a response to `route` says it cost, and what it says of the error limit. A
+    /// response without the error-limit headers keeps what an earlier one said.
+    pub(super) fn count(&self, route: &str, headers: &HeaderMap) {
+        let number = |name: &str| {
+            let text = headers.get(name)?.to_str().ok()?;
+            text.trim().parse::<u64>().ok()
+        };
+        let mut spent = self.spent.lock().unwrap();
+        let spent = spent.entry(route.to_string()).or_default();
+        spent.responses += 1;
+        match number("x-ratelimit-used") {
+            Some(tokens) => spent.tokens += tokens,
+            None => spent.unreported += 1,
+        }
+        let said = match (
+            number("x-esi-error-limit-remain"),
+            number("x-esi-error-limit-reset"),
+        ) {
+            (Some(errors), Some(resets_in)) => Some(ErrorLimit::Left {
+                errors: errors as u32,
+                resets_in: resets_in as u32,
+            }),
+            _ => None,
+        };
+        let mut limits = self.error_limits.lock().unwrap();
+        let limit = limits.entry(route.to_string()).or_default();
+        match said {
+            Some(said) => *limit = said,
+            None if *limit == ErrorLimit::Unanswered => *limit = ErrorLimit::NotSent,
+            None => {}
+        }
+    }
+
+    /// What the responses to `route` cost so far.
+    pub(super) fn spent(&self, route: &str) -> Spent {
+        let spent = self.spent.lock().unwrap();
+        spent.get(route).copied().unwrap_or_default()
+    }
+
+    /// What the responses to `route` said of the error limit.
+    pub(super) fn error_limit(&self, route: &str) -> ErrorLimit {
+        let limits = self.error_limits.lock().unwrap();
+        limits.get(route).copied().unwrap_or_default()
     }
 
     /// What the group of a route has left, when ESI has said.

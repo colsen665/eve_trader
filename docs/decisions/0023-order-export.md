@@ -42,7 +42,8 @@ window imports pasted lines of an item and an amount, separated by a tab. It ign
 - In tmux, the clipboard is reached only with `set -s set-clipboard on`. With its default, `external`,
   tmux 3.8 drops the sequence of a program inside it. The sequence wrapped in tmux's pass-through needs
   another option that is off by default, so it is not used.
-- That a terminal outside tmux takes the sequence, and that the game imports what the program sends, is
+- A terminal outside tmux took the sequence, and the game imported what the program sent, as checked
+  by the user on 2026-12-02. That it imports names with letters outside ASCII or a no-break space is
   **unverified**.
 - A total at or below the cost can hide one item that got dearer and another that got cheaper, so the
   prices are there to compare item by item. Selecting with the mouse takes them along.

@@ -3,7 +3,8 @@
 use super::*;
 use crate::deals::flags::LEGEND;
 
-const KEYS: &[(&str, &str)] = &[
+/// The keys of the list and their help. A test holds them to the keys the view handles.
+pub(super) const KEYS: &[(&str, &str)] = &[
     (
         "f",
         "filters: what is fetched and carried. The same places are searched in memory",
@@ -18,11 +19,22 @@ const KEYS: &[(&str, &str)] = &[
         "re-check the selected deal: fetch only its items, and show what changed",
     ),
     (
+        "i",
+        "fetch only the items of interest of the hold, each alone or its whole region where that \
+         costs fewer tokens, and search again in memory",
+    ),
+    (
         "e",
         "the selected deal's items as lines to import in multibuy. There, c sends them to the \
          clipboard",
     ),
-    ("Esc", "stop a scan or a re-check"),
+    (
+        "c, C",
+        "send the name of the selected deal's source station to the clipboard, and C that of its \
+         destination",
+    ),
+    ("Esc", "stop a scan, a re-check, or i"),
+    ("/", "look for a station, system, or item"),
     (
         "s",
         "next sort: profit per jump, profit, ROI, profit per m3. Searches again in memory",
@@ -32,21 +44,26 @@ const KEYS: &[(&str, &str)] = &[
         "F",
         "leave flagged orders and items out of every cargo, or let them in again",
     ),
-    ("/", "look for a station, system, or item"),
     ("n, N", "next match, and the one before"),
     ("w", "the warnings in full"),
-    ("Tab", "to the other pane"),
+    ("Tab, Shift-Tab", "to the other pane"),
     ("Up, Down, j, k", "move in the pane"),
-    ("PgUp, PgDn", "move a page. Home and End go to its ends"),
+    ("PgUp, PgDn", "move a page"),
+    ("Home, End", "go to the first or the last row of the pane"),
+    ("?", "this help"),
     ("q, Ctrl-C", "quit"),
 ];
 
-const MARKS: &str = "Before a deal, after a re-check: = nothing changed, * it changed, - it no longer meets the \
-     minimums, f it is still profitable and your filters leave it out, x it is gone, ! nothing could be fetched. f and x \
+const MARKS: &str = "Before a deal, after a re-check: = nothing changed, ~ nothing changed in the items that could \
+     be re-checked and some could not, * it changed, - it no longer meets the minimums, f it is still profitable and your filters leave it out, x it is gone, ! nothing could be fetched. f and x \
      stay until a re-check can fetch something.";
 
 const COLUMNS: &str = "sec is the lowest security of the route, its ends included. age is that of the oldest orders \
      a deal uses. A cargo is filled greedily, so it is not guaranteed to be the best mix.";
+
+const INTEREST: &str = "An item marked i in the details is of interest: one of the 100 that earned the most per jump \
+     alone in the hold, in the scans so far of holds between the same two powers of 2 in m3, such as 32,768 to \
+     65,535. A scan scores them again where it fetched, and scores halve every 7 days. Only a scan finds new ones.";
 
 pub(super) fn help(frame: &mut Frame, area: Rect, scroll: usize) -> (usize, usize) {
     let width = usize::from(area.width) - 2;
@@ -58,7 +75,7 @@ pub(super) fn help(frame: &mut Frame, area: Rect, scroll: usize) -> (usize, usiz
             (format!("{key:<16}{row}"), Style::new())
         }));
     }
-    for text in [MARKS, COLUMNS, &format!("Flags: {LEGEND}")] {
+    for text in [MARKS, COLUMNS, INTEREST, &format!("Flags: {LEGEND}")] {
         lines.push((String::new(), Style::new()));
         let rows = wrap(text, width, 0);
         lines.extend(rows.into_iter().map(|row| (row, Style::new())));

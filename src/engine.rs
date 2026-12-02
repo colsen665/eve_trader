@@ -1,20 +1,22 @@
 //! The way from what is asked for to the deals: fetching, searching, and re-checking. The report
 //! and the view both go through it.
 
-use crate::deals::search::{Found, Market, between, search};
+use crate::deals::search::{Found, Market, alone, between, search};
 use crate::deals::steady::BidFilter;
 use crate::deals::tax::{STATIONS, StationTax};
-use crate::deals::{Deal, Params};
-use crate::esi::markets::{AveragePrice, PRICES_PATH, Side};
-use crate::esi::{EsiClient, EsiError, Freshness, unix_now};
-use crate::graph::Graph;
+use crate::deals::{Deal, Params, SortKey};
+use crate::esi::markets::{AveragePrice, FIRST_STRUCTURE_ID, PRICES_PATH, Side, orders_path};
+use crate::esi::{EsiClient, EsiError, Freshness, Spent, unix_now};
+use crate::graph::{Graph, UNREACHABLE};
+use crate::interest::{self, FILE, Interest, PAIRS, Paid, Refresh, class, class_text};
 use crate::market::fetch::{Progress, scan, type_orders};
+use crate::market::outage::{Unavailable, Watch};
 use crate::market::query::{Ends, Query};
 use crate::market::reach::Reach;
 use crate::market::snapshot::{RegionBook, Snapshot};
 use crate::names::{self, StationNames};
 use crate::static_data::StaticData;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::task::JoinSet;
@@ -28,6 +30,7 @@ pub struct Engine {
     pub graph: Arc<Graph>,
     pub client: Arc<EsiClient>,
     pub names: Mutex<StationNames>,
+    pub interest: Mutex<Interest>,
     /// The stations with a sales tax of their own.
     taxes: &'static [StationTax],
     reach: Reach,
@@ -104,15 +107,70 @@ pub struct Rechecked {
     pub problems: Vec<String>,
     /// Whether any were replaced.
     pub replaced: bool,
+    /// The types with a listing that could not be replaced.
+    pub unreplaced: BTreeSet<i32>,
+}
+
+/// What each item earns alone in the hold, in the books a scan fetched in full.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scored {
+    pub class: i32,
+    /// By type. An item without a profitable haul there is not in it.
+    pub items: BTreeMap<i32, Vec<Paid>>,
+    /// The books fetched in full.
+    pub covered: BTreeSet<(i32, Side)>,
+    /// What the scan searched for, and the systems its settings allow at each end.
+    pub query: Query,
+    pub ends: Ends,
+}
+
+impl Scored {
+    /// Whether a pair's two books were fetched in full.
+    fn has_books(&self, paid: &Paid) -> bool {
+        self.covered.contains(&(paid.from, Side::Sell))
+            && self.covered.contains(&(paid.to, Side::Buy))
+    }
+}
+
+/// What a refresh of the items of interest replaced.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Refreshed {
+    /// Whole books and listings of one type.
+    pub books: usize,
+    pub listings: usize,
+    /// What could not be replaced, and why.
+    pub problems: Vec<String>,
+    /// The items whose every book and listing was replaced.
+    pub in_full: usize,
+}
+
+/// What the order requests of a job cost, by ESI's `X-Ratelimit-Used`, as a line of the log. `job`
+/// names it, as in "the re-check".
+pub fn spent_text(job: &str, spent: Spent) -> String {
+    let responses = match spent.responses {
+        1 => "1 response".to_string(),
+        count => format!("{count} responses"),
+    };
+    let mut text = format!(
+        "The order requests of {job} spent {} tokens by ESI's count, over {responses}",
+        spent.tokens
+    );
+    match spent.unreported {
+        0 => {}
+        1 => text.push_str(", of which 1 did not say what it cost"),
+        count => text.push_str(&format!(", of which {count} did not say what they cost")),
+    }
+    text
 }
 
 impl Engine {
-    /// `data` is where station names are kept.
+    /// `data` is where station names and the items of interest are kept.
     pub fn new(statics: StaticData, client: Arc<EsiClient>, data: &Path) -> Self {
         let graph = Arc::new(Graph::new(&statics));
         Self {
             reach: Reach::new(graph.clone()),
             names: Mutex::new(StationNames::load(data)),
+            interest: Mutex::new(Interest::load(data)),
             taxes: &STATIONS,
             statics,
             graph,
@@ -130,23 +188,46 @@ impl Engine {
         }
     }
 
+    /// What the order requests have cost so far, by ESI's count.
+    pub fn order_tokens(&self) -> Spent {
+        self.client.spent_on(&orders_path(0))
+    }
+
+    /// Downloads what `plan` needs, unless ESI answers none of the first pages (ADR 0026).
     pub async fn load(
         &self,
         query: Query,
         plan: Plan,
         freshness: Freshness,
         mut on: impl FnMut(Step),
-    ) -> Loaded {
-        let mut books = scan(&self.client, &plan.books, freshness, |progress| {
+    ) -> Result<Loaded, Unavailable> {
+        let watch = Watch::new(plan.books.len());
+        let fetch = scan(&self.client, &plan.books, freshness, &watch, |progress| {
             on(Step::Scan(progress));
-        })
-        .await;
+        });
+        let mut books = watch.run(fetch).await?;
         on(Step::Averages);
+        let (averages, averages_error) = self.averages(freshness).await;
+        on(Step::Grouping);
+        let snapshot = Snapshot::new(&books, query.structures, &self.statics);
+        books.iter_mut().for_each(drop_orders);
+        Ok(Loaded {
+            query,
+            ends: plan.ends,
+            books,
+            snapshot,
+            averages,
+            averages_error,
+        })
+    }
+
+    /// CCP's average prices by type, or why they are not known.
+    async fn averages(&self, freshness: Freshness) -> (HashMap<i32, f64>, Option<String>) {
         let averages = self
             .client
             .get::<Vec<AveragePrice>>(PRICES_PATH, &[], freshness)
             .await;
-        let (averages, averages_error) = match averages {
+        match averages {
             Ok(prices) => (
                 prices
                     .into_iter()
@@ -160,18 +241,319 @@ impl Engine {
                     "prices cannot be flagged, the averages failed: {error}"
                 )),
             ),
+        }
+    }
+
+    /// What each item earns alone in the hold, on its best pairs by profit per jump, in the books
+    /// that were fetched in full (ADR 0015). The minimums are not applied, since an item below them
+    /// can still be part of a cargo that meets them. Everything else is as `params` say.
+    pub fn score(&self, loaded: &Loaded, params: &Params, now: i64) -> Scored {
+        let params = Params {
+            sort: SortKey::ProfitPerJump,
+            depth: PAIRS,
+            ..without_minimums(*params)
         };
-        on(Step::Grouping);
+        let covered = loaded.books.iter().filter(|book| book.failed.is_empty());
+        let covered: BTreeSet<(i32, Side)> = covered.map(|book| (book.region, book.side)).collect();
+        let found = alone(
+            &self.market(loaded, now),
+            &loaded.query,
+            &loaded.ends,
+            &params,
+        );
+        let region = |system| Some(self.graph.region(self.graph.number(system)?));
+        let mut scored = Scored {
+            class: class(params.limits.cargo),
+            items: BTreeMap::new(),
+            covered,
+            query: loaded.query,
+            ends: loaded.ends.clone(),
+        };
+        let mut items = BTreeMap::new();
+        for (type_id, deals) in found {
+            let pairs: Vec<Paid> = deals
+                .iter()
+                .filter_map(|deal| {
+                    let paid = Paid {
+                        from: region(deal.from.system)?,
+                        to: region(deal.to.system)?,
+                        from_system: deal.from.system,
+                        to_system: deal.to.system,
+                        structure: deal.from.location >= FIRST_STRUCTURE_ID
+                            || deal.to.location >= FIRST_STRUCTURE_ID,
+                        per_jump: deal.per_jump(),
+                        at: deal.as_of.unwrap_or(now),
+                    };
+                    scored.has_books(&paid).then_some(paid)
+                })
+                .collect();
+            if !pairs.is_empty() {
+                items.insert(type_id, pairs);
+            }
+        }
+        scored.items = items;
+        scored
+    }
+
+    /// Whether the scan of `scored` covers a pair (ADR 0015): its settings could have found it, and
+    /// it fetched the pair's two books in full. Its places, securities, and structures allow both
+    /// ends, and its route security and jumps allow the way between them. What the hold, the limits,
+    /// the tax, and the filters make of the pair does not matter: the scan's figure replaces it.
+    pub fn coverage<'a>(&'a self, scored: &'a Scored) -> impl FnMut(&Paid) -> bool + 'a {
+        let mut distances: HashMap<usize, Vec<u16>> = HashMap::new();
+        move |paid: &Paid| {
+            let (Some(from), Some(to)) = (
+                self.graph.number(paid.from_system),
+                self.graph.number(paid.to_system),
+            ) else {
+                return false;
+            };
+            let query = &scored.query;
+            let ends = &scored.ends;
+            if !scored.has_books(paid)
+                || (paid.structure && !query.structures)
+                || ends.sources.binary_search(&from).is_err()
+                || ends.destinations.binary_search(&to).is_err()
+            {
+                return false;
+            }
+            let limit = query.max_jumps.unwrap_or(UNREACHABLE - 1);
+            let found = distances
+                .entry(from)
+                .or_insert_with(|| self.graph.distances(&[from], query.route_security, limit));
+            found[to] != UNREACHABLE
+        }
+    }
+
+    /// Scores what a scan fetched, takes it into the items of interest, and keeps them. Returns
+    /// what to say, and whether that is a problem.
+    pub fn rescore(&self, loaded: &Loaded, params: &Params, now: i64) -> (String, bool) {
+        let scored = self.score(loaded, params, now);
+        let holds = class_text(scored.class);
+        if scored.covered.is_empty() {
+            let text = format!(
+                "No book was fetched in full, so the items of interest for holds of {holds} are \
+                 as they were"
+            );
+            return (text, true);
+        }
+        let mut interest = self.interest.lock().unwrap();
+        let found = scored.items.len();
+        interest.rescore(
+            scored.class,
+            scored.items.clone(),
+            self.coverage(&scored),
+            now,
+        );
+        let kept = interest.top(scored.class, now).len();
+        let text = format!(
+            "{found} items paid alone in the hold. {kept} are of interest for holds of {holds}"
+        );
+        match interest.save() {
+            Ok(true) => {
+                // What was wrong with the file is gone with it.
+                interest.note = None;
+                (text, false)
+            }
+            Ok(false) => (format!("{text}. {FILE} is left as it is"), true),
+            Err(error) => (format!("{text}. They could not be saved: {error}"), true),
+        }
+    }
+
+    /// The types of interest for a hold of `cargo` m³.
+    pub fn interest_types(&self, cargo: f64) -> BTreeSet<i32> {
+        self.interest.lock().unwrap().types(class(cargo))
+    }
+
+    /// What refreshes the items of interest of the hold in `params`, in the books of `loaded` that
+    /// are not missing, with how many items there are.
+    pub fn refresh_plan(&self, loaded: &Loaded, params: &Params, now: i64) -> (Refresh, usize) {
+        let books = loaded.books.iter().filter(|book| !book.is_missing());
+        let books = books.map(|book| (book.region, book.side)).collect();
+        let pages = |region, side| {
+            let book = loaded
+                .books
+                .iter()
+                .find(|book| (book.region, book.side) == (region, side));
+            book.map(|book| book.pages)
+        };
+        self.interest_plan(params, &books, pages, now)
+    }
+
+    /// What fetches the items of interest of the hold in `params` in `books`, with how many items
+    /// there are.
+    pub fn interest_plan(
+        &self,
+        params: &Params,
+        books: &BTreeSet<(i32, Side)>,
+        pages: impl Fn(i32, Side) -> Option<u32>,
+        now: i64,
+    ) -> (Refresh, usize) {
+        let class = class(params.limits.cargo);
+        let items = self.interest.lock().unwrap().top(class, now);
+        let refresh = interest::plan(&items, params.bids.needs_asks(), books, pages);
+        (refresh, items.len())
+    }
+
+    /// The pages of a book that the cache knows of, current or not.
+    pub async fn cached_pages(&self, region: i32, side: Side) -> Option<u32> {
+        let query = [("order_type", side.as_str().to_string())];
+        self.client.cached_pages(&orders_path(region), &query).await
+    }
+
+    /// Fetches what `refresh` asks for. `on` gets how many requests are answered.
+    async fn fetch_refresh(
+        &self,
+        refresh: &Refresh,
+        freshness: Freshness,
+        mut on: impl FnMut(usize),
+    ) -> Result<(Vec<RegionBook>, Vec<(i32, RegionBook)>), Unavailable> {
+        let keys: Vec<(i32, Side)> = refresh
+            .books
+            .iter()
+            .map(|&(region, side, _)| (region, side))
+            .collect();
+        let watch = Watch::new(keys.len() + refresh.listings.len());
+        let fetch = async {
+            let (mut firsts, mut rest) = (0, 0);
+            let books = match keys.is_empty() {
+                true => Vec::new(),
+                false => {
+                    scan(&self.client, &keys, freshness, &watch, |progress| {
+                        match progress {
+                            Progress::Counting { done, .. } => firsts = done,
+                            Progress::Fetching { done, .. } => rest = done as usize,
+                            Progress::Planned { .. } | Progress::Again { .. } => return,
+                        }
+                        on(firsts + rest);
+                    })
+                    .await
+                }
+            };
+            let done = firsts + rest;
+            let listings = self
+                .listings_of(
+                    refresh.listings.iter().copied(),
+                    freshness,
+                    &watch,
+                    |count| {
+                        on(done + count);
+                    },
+                )
+                .await;
+            (books, listings)
+        };
+        watch.run(fetch).await
+    }
+
+    /// Fetches each of `listings`, a region, a side, and a type, and returns them by type. `on` gets
+    /// how many are in.
+    async fn listings_of(
+        &self,
+        listings: impl IntoIterator<Item = (i32, Side, i32)>,
+        freshness: Freshness,
+        watch: &Arc<Watch>,
+        mut on: impl FnMut(usize),
+    ) -> Vec<(i32, RegionBook)> {
+        let mut tasks = JoinSet::new();
+        for (region, side, type_id) in listings {
+            let (client, watch) = (self.client.clone(), watch.clone());
+            tasks.spawn(async move {
+                let book = type_orders(&client, region, side, type_id, freshness, &watch).await;
+                (type_id, book)
+            });
+        }
+        let mut fetched = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            fetched.push(joined.expect("fetching a listing does not panic"));
+            on(fetched.len());
+        }
+        fetched.sort_by_key(|(type_id, book)| (*type_id, book.side, book.region));
+        fetched
+    }
+
+    /// Fetches the items of interest as `refresh` says and replaces their orders in `loaded`, by the
+    /// rules of a re-check. A whole book replaces every type of it but those that a re-check took
+    /// after it.
+    pub async fn refresh(
+        self: &Arc<Self>,
+        loaded: &Arc<RwLock<Loaded>>,
+        refresh: &Refresh,
+        freshness: Freshness,
+        on: impl FnMut(usize),
+    ) -> Result<Refreshed, Unavailable> {
+        let (books, listings) = self.fetch_refresh(refresh, freshness, on).await?;
+        let (engine, loaded) = (self.clone(), loaded.clone());
+        let of_item = refresh.of_item.clone();
+        let refreshed = blocking(move || {
+            let mut refreshed = Refreshed::default();
+            let mut failed = BTreeSet::new();
+            let mut held = loaded.write().unwrap();
+            for book in books {
+                let key = (book.region, book.side, None);
+                match held.replace_book(book, &engine.statics) {
+                    Ok(()) => refreshed.books += 1,
+                    Err(problem) => {
+                        refreshed.problems.push(problem);
+                        failed.insert(key);
+                    }
+                }
+            }
+            for (type_id, book) in &listings {
+                match held.replace(*type_id, book, &engine.statics) {
+                    Ok(()) => refreshed.listings += 1,
+                    Err(problem) => {
+                        refreshed.problems.push(problem);
+                        failed.insert((book.region, book.side, Some(*type_id)));
+                    }
+                }
+            }
+            let whole = |type_id: i32, &(region, side): &(i32, Side)| {
+                !failed.contains(&(region, side, None))
+                    && !failed.contains(&(region, side, Some(type_id)))
+            };
+            refreshed.in_full = of_item
+                .iter()
+                .filter(|(type_id, books)| books.iter().all(|book| whole(**type_id, book)))
+                .count();
+            refreshed
+        })
+        .await;
+        Ok(refreshed)
+    }
+
+    /// Fetches the items of interest as `refresh` says, with nothing else, for `--interest`. Returns
+    /// them with the listings that could not be used, and why.
+    pub async fn load_interest(
+        &self,
+        query: Query,
+        plan: Plan,
+        refresh: &Refresh,
+        freshness: Freshness,
+        on: impl FnMut(usize),
+    ) -> Result<(Loaded, Vec<String>), Unavailable> {
+        let (mut books, listings) = self.fetch_refresh(refresh, freshness, on).await?;
+        let (averages, averages_error) = self.averages(freshness).await;
         let snapshot = Snapshot::new(&books, query.structures, &self.statics);
         books.iter_mut().for_each(drop_orders);
-        Loaded {
+        let mut loaded = Loaded {
             query,
             ends: plan.ends,
             books,
             snapshot,
             averages,
             averages_error,
+        };
+        let mut problems = Vec::new();
+        for (type_id, book) in &listings {
+            if let Some((_, error)) = book.failed.first() {
+                let what = listing_name(*type_id, book, &self.statics);
+                problems.push(format!("{what} could not be fetched: {error}"));
+            } else if let Err(problem) = loaded.replace(*type_id, book, &self.statics) {
+                problems.push(problem);
+            }
         }
+        Ok((loaded, problems))
     }
 
     /// The books that are needed and that `loaded` has nothing of.
@@ -191,14 +573,16 @@ impl Engine {
         loaded: &Arc<RwLock<Loaded>>,
         books: &[(i32, Side)],
         mut on: impl FnMut(Step),
-    ) {
-        let books = scan(&self.client, books, Freshness::Cached, |progress| {
+    ) -> Result<(), Unavailable> {
+        let watch = Watch::new(books.len());
+        let fetch = scan(&self.client, books, Freshness::Cached, &watch, |progress| {
             on(Step::Scan(progress));
-        })
-        .await;
+        });
+        let books = watch.run(fetch).await?;
         on(Step::Grouping);
         let (engine, loaded) = (self.clone(), loaded.clone());
         blocking(move || loaded.write().unwrap().add(books, &engine.statics)).await;
+        Ok(())
     }
 
     pub fn search(&self, loaded: &Loaded, params: &Params, now: i64) -> Found {
@@ -271,34 +655,27 @@ impl Engine {
         loaded: &Arc<RwLock<Loaded>>,
         params: &Params,
         deal: &Deal,
-        mut on: impl FnMut(usize),
-    ) -> Rechecked {
-        let mut tasks = JoinSet::new();
-        for (region, side, type_id) in self.listings(deal, params) {
-            let client = self.client.clone();
-            tasks.spawn(async move {
-                let fresh = Freshness::Revalidate;
-                let book = type_orders(&client, region, side, type_id, fresh).await;
-                (type_id, book)
-            });
-        }
-        let mut fetched = Vec::new();
-        while let Some(joined) = tasks.join_next().await {
-            fetched.push(joined.expect("fetching a listing does not panic"));
-            on(fetched.len());
-        }
-        fetched.sort_by_key(|(type_id, book)| (*type_id, book.side, book.region));
+        on: impl FnMut(usize),
+    ) -> Result<Rechecked, Unavailable> {
+        let listings = self.listings(deal, params);
+        let watch = Watch::new(listings.len());
+        let fetch = self.listings_of(listings, Freshness::Revalidate, &watch, on);
+        let fetched = watch.run(fetch).await?;
 
         let (engine, loaded) = (self.clone(), loaded.clone());
         let (params, from, to) = (*params, deal.from, deal.to);
-        blocking(move || {
+        let rechecked = blocking(move || {
             let mut problems = Vec::new();
             let mut replaced = false;
+            let mut unreplaced = BTreeSet::new();
             let mut held = loaded.write().unwrap();
             for (type_id, book) in &fetched {
                 match held.replace(*type_id, book, &engine.statics) {
                     Ok(()) => replaced = true,
-                    Err(problem) => problems.push(problem),
+                    Err(problem) => {
+                        problems.push(problem);
+                        unreplaced.insert(*type_id);
+                    }
                 }
             }
             drop(held);
@@ -311,9 +688,11 @@ impl Engine {
                 deal,
                 problems,
                 replaced,
+                unreplaced,
             }
         })
-        .await
+        .await;
+        Ok(rechecked)
     }
 }
 
@@ -384,12 +763,7 @@ impl Loaded {
         book: &RegionBook,
         statics: &StaticData,
     ) -> Result<(), String> {
-        let what = format!(
-            "{}: the {} orders in {}",
-            statics.item(type_id).map_or("?", |item| item.name.as_str()),
-            book.side.as_str(),
-            statics.region_name(book.region).unwrap_or("?")
-        );
+        let what = listing_name(type_id, book, statics);
         if let Some((_, error)) = book.failed.first() {
             return Err(format!(
                 "{what} could not be fetched, the older ones are kept: {error}"
@@ -414,6 +788,45 @@ impl Loaded {
         Ok(())
     }
 
+    /// Replaces one side of a region by `book`, unless it is incomplete, from different snapshots,
+    /// or older than what is here. Types that a re-check took after it keep those orders.
+    fn replace_book(&mut self, mut book: RegionBook, statics: &StaticData) -> Result<(), String> {
+        let what = format!(
+            "The {} orders in {}",
+            book.side.as_str(),
+            statics.region_name(book.region).unwrap_or("?")
+        );
+        if let Some((_, error)) = book.failed.first() {
+            return Err(format!(
+                "{what} could not be fetched in full, the older ones are kept: {} pages failed, \
+                 the first with {error}",
+                book.failed.len()
+            ));
+        }
+        let taken = self.snapshot.as_of.get(&(book.region, book.side)).copied();
+        if book.as_of.is_none() && taken.is_some() {
+            return Err(format!(
+                "{what} came without their age, the older ones are kept"
+            ));
+        }
+        if book.as_of < taken {
+            return Err(format!("{what} are older than those here, which are kept"));
+        }
+        if book.mixed {
+            return Err(format!(
+                "{what} are from different snapshots, the older ones are kept"
+            ));
+        }
+        self.snapshot
+            .replace_book(&book, self.query.structures, statics);
+        drop_orders(&mut book);
+        self.books
+            .retain(|held| (held.region, held.side) != (book.region, book.side));
+        self.books.push(book);
+        self.books.sort_by_key(|book| (book.region, book.side));
+        Ok(())
+    }
+
     /// When ESI took the oldest and the newest of what is here.
     pub fn taken(&self) -> Option<(i64, i64)> {
         let times = || {
@@ -429,6 +842,16 @@ pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send 
     tokio::task::spawn_blocking(work)
         .await
         .expect("the work does not panic")
+}
+
+/// A listing of one type, as it is named in what is said about it.
+fn listing_name(type_id: i32, book: &RegionBook, statics: &StaticData) -> String {
+    format!(
+        "{}: the {} orders in {}",
+        statics.item(type_id).map_or("?", |item| item.name.as_str()),
+        book.side.as_str(),
+        statics.region_name(book.region).unwrap_or("?")
+    )
 }
 
 fn drop_orders(book: &mut RegionBook) {

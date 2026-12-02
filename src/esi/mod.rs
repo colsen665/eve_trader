@@ -10,7 +10,7 @@ pub(crate) mod test_market;
 #[cfg(test)]
 pub(crate) mod test_server;
 
-pub use limits::Budget;
+pub use limits::{Budget, ErrorLimit, Spent};
 
 use cache::{Cache, Entry, Meta};
 pub use error::EsiError;
@@ -39,8 +39,6 @@ pub const USER_AGENT: &str = concat!("eve_trader/", env!("CARGO_PKG_VERSION"));
 pub struct ClientStats {
     pub in_flight: usize,
     pub waiting: usize,
-    /// The older error limit: errors left in the window, and seconds until it resets.
-    pub errors_left: Option<(u32, u32)>,
     /// The rate-limit group with the least of its budget left.
     pub budget: Option<Budget>,
     /// Responses with a body, and answers that the cached one is still current.
@@ -67,6 +65,8 @@ pub struct EsiConfig {
     /// How long past its expiry a cached response is still used without asking ESI.
     pub cache_grace: Duration,
     pub max_inflight: usize,
+    /// How often a request is sent again after a server error or a dropped connection.
+    pub retries: u32,
     pub log: Option<LogSink>,
 }
 
@@ -79,6 +79,7 @@ impl Default for EsiConfig {
             expire: false,
             cache_grace: Duration::ZERO,
             max_inflight: 4,
+            retries: retry::MAX_RETRIES,
             log: None,
         }
     }
@@ -166,6 +167,16 @@ impl EsiClient {
         self.limits.of_route(&route_of("GET", path))
     }
 
+    /// What the responses to GET requests on `path`'s route said they cost so far.
+    pub fn spent_on(&self, path: &str) -> Spent {
+        self.limits.spent(&route_of("GET", path))
+    }
+
+    /// What the responses to GET requests on `path`'s route said of ESI's older error limit.
+    pub fn error_limit_of(&self, path: &str) -> ErrorLimit {
+        self.limits.error_limit(&route_of("GET", path))
+    }
+
     fn log(&self, line: String) {
         if let Some(sink) = &self.config.log {
             sink(line);
@@ -235,6 +246,16 @@ impl EsiClient {
             }),
             Err(error) => Err(error),
         }
+    }
+
+    /// How many pages the cached first page of an endpoint said there are, current or not. Nothing
+    /// is asked of ESI.
+    pub async fn cached_pages(&self, path: &str, query: &[(&str, String)]) -> Option<u32> {
+        let mut query = query.to_vec();
+        query.push(("page", "1".to_string()));
+        let key = cache::key_of(&self.url(path, &query).ok()?);
+        let entry = self.cache.as_ref()?.read(&key).await?;
+        entry.meta.pages
     }
 
     /// GET several pages of one endpoint in parallel, each reported as it arrives. The client's own
@@ -352,10 +373,21 @@ impl EsiClient {
         let route = route_of(method.as_str(), url.path());
         let mut attempt = 0u32;
         let mut refused = 0u32;
+        // The turn of a request that is sent again after a server error or a dropped connection.
+        let mut kept = None;
         loop {
-            let waiting = Counted::new(&self.stats, |stats| &mut stats.waiting);
-            let (permit, _gate) = self.turn(&route).await;
-            drop(waiting);
+            let (permit, gate) = match kept.take() {
+                Some(turn) => {
+                    self.limits.wait_for_hold().await;
+                    turn
+                }
+                None => {
+                    let waiting = Counted::new(&self.stats, |stats| &mut stats.waiting);
+                    let turn = self.turn(&route).await;
+                    drop(waiting);
+                    turn
+                }
+            };
             let in_flight = Counted::new(&self.stats, |stats| &mut stats.in_flight);
 
             let mut request = self
@@ -372,23 +404,25 @@ impl EsiClient {
             }
             let response = match request.send().await {
                 Ok(response) => response,
-                // Nothing arrived: a timeout, a reset, or no connection.
+                // Nothing arrived: a timeout, a reset, or no connection. The request keeps its
+                // turn while it waits, as for a server error.
                 Err(error) => {
-                    drop((in_flight, permit));
+                    drop(in_flight);
                     self.back_off(&mut attempt, EsiError::Http(error)).await?;
+                    kept = Some((permit, gate));
                     continue;
                 }
             };
             let status = response.status();
             let headers = response.headers().clone();
             self.limits.record(&route, &headers);
+            self.limits.count(&route, &headers);
             if let Some(used) = number(&headers, "x-ratelimit-used") {
                 self.count(|stats| stats.tokens += used);
             }
             let errors_left = number(&headers, "x-esi-error-limit-remain");
             let resets_in = number(&headers, "x-esi-error-limit-reset");
             if let (Some(remain), Some(reset)) = (errors_left, resets_in) {
-                self.count(|stats| stats.errors_left = Some((remain as u32, reset as u32)));
                 // With no errors left, ESI answers everything with 420 until the window resets.
                 // A response that succeeded is kept, since its body is valid.
                 if remain == 0 {
@@ -420,8 +454,9 @@ impl EsiClient {
                     }
                     // The connection broke partway through the body.
                     Err(error) => {
-                        drop((in_flight, permit));
+                        drop(in_flight);
                         self.back_off(&mut attempt, EsiError::Http(error)).await?;
+                        kept = Some((permit, gate));
                         continue;
                     }
                 }
@@ -457,11 +492,17 @@ impl EsiClient {
             }
 
             if status.as_u16() == 420 || status.is_server_error() {
-                drop((in_flight, permit));
+                drop(in_flight);
+                // A server error keeps the request's turn while it waits, so it runs through its
+                // retries before requests that wait for a turn are sent, rather than after all of
+                // them. When ESI is down, a job then learns it from its first requests (ADR 0026).
+                // A 420 is the error limit, which the hold answers.
+                let keep = status.is_server_error().then_some((permit, gate));
                 let error = EsiError::Throttle {
                     status: status.as_u16(),
                 };
                 self.back_off(&mut attempt, error).await?;
+                kept = keep;
                 continue;
             }
 
@@ -475,7 +516,7 @@ impl EsiClient {
 
     /// Waits out the backoff of one more attempt, or returns `error` when there are none left.
     async fn back_off(&self, attempt: &mut u32, error: EsiError) -> Result<(), EsiError> {
-        if *attempt >= retry::MAX_RETRIES {
+        if *attempt >= self.config.retries {
             return Err(error);
         }
         self.count(|stats| stats.retries += 1);

@@ -6,6 +6,7 @@ pub mod engine;
 pub mod esi;
 pub mod format;
 pub mod graph;
+pub mod interest;
 pub mod market;
 pub mod names;
 pub mod options;

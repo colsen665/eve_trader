@@ -136,6 +136,7 @@ fn mark(row: &Row) -> &'static str {
     match row.state() {
         None => "",
         Some(State::Same) => "=",
+        Some(State::Partly) => "~",
         Some(State::Changed) => "*",
         Some(State::BelowMinimum) => "-",
         Some(State::Filtered) => "f",

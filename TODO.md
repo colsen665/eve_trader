@@ -10,7 +10,7 @@ implements, in `docs/decisions/`.
 | --- | --- | --- | --- |
 | [0001](docs/decisions/0001-record-decisions.md) | Record decisions | user | Accepted |
 | [0002](docs/decisions/0002-standalone-rust-tui.md) | Standalone Rust TUI | user | Accepted |
-| [0003](docs/decisions/0003-download-whole-regions.md) | Download whole regions | plan | Accepted |
+| [0003](docs/decisions/0003-download-whole-regions.md) | Download whole regions | plan; the error-limit line of the order requests: user on 2026-12-02 | Accepted |
 | [0004](docs/decisions/0004-instant-trades-at-both-ends.md) | Instant trades at both ends | user | Accepted |
 | [0005](docs/decisions/0005-one-stop-each-with-mixed-cargo.md) | One stop each, with mixed cargo | user | Accepted |
 | [0006](docs/decisions/0006-rank-by-profit-per-jump.md) | Rank by net profit per jump | user; the zero-jump rule: plan | Accepted |
@@ -22,16 +22,45 @@ implements, in `docs/decisions/`.
 | [0012](docs/decisions/0012-bound-and-prune-search.md) | Bound-and-prune deal search | plan | Accepted |
 | [0013](docs/decisions/0013-greedy-cargo-fill.md) | Greedy cargo fill | plan | Accepted |
 | [0014](docs/decisions/0014-rules-and-flags.md) | Rules always applied, suspicious deals flagged | user; thresholds: plan | Accepted |
-| [0015](docs/decisions/0015-items-of-interest.md) | Items of interest | user; half-life, cargo classes and list size: plan | Accepted |
-| [0016](docs/decisions/0016-manual-scan-and-re-check.md) | Manual scan and re-check | user; token estimate: plan | Accepted |
+| [0015](docs/decisions/0015-items-of-interest.md) | Items of interest | user; half-life, cargo classes and list size: plan; the score, the rescoring, its coverage by the scan's settings, `--interest`, and what `i` says of items not fetched in full: user on 2026-12-02; the rest of the implementation: plan | Accepted |
+| [0016](docs/decisions/0016-manual-scan-and-re-check.md) | Manual scan and re-check | user; token estimate: plan; the tokens spent in the log: user on 2026-12-02, which jobs and how: plan | Accepted |
 | [0017](docs/decisions/0017-user-agent-without-contact.md) | User-Agent without a contact until publication | user | Accepted |
 | [0018](docs/decisions/0018-which-items-take-part.md) | Which items take part | plan | Accepted |
 | [0019](docs/decisions/0019-merge-near-identical-hauls.md) | Merge near-identical hauls | user | Accepted |
 | [0020](docs/decisions/0020-bids-a-cargo-may-count-on.md) | Bids a cargo may count on | user; asks from the whole region, usable bids: plan | Accepted |
-| [0021](docs/decisions/0021-what-the-view-fetches-and-keeps.md) | What the view fetches and keeps | user; when a form searches in memory, revalidation, the re-check's rules, and what is kept: plan, kept by the user on review | Accepted |
+| [0021](docs/decisions/0021-what-the-view-fetches-and-keeps.md) | What the view fetches and keeps | user; when a form searches in memory, revalidation, the re-check's rules, and what is kept: plan, kept by the user on review; a re-check with listings refused as older: user on 2026-12-02, the rest of it: plan | Accepted |
 | [0022](docs/decisions/0022-sales-tax-by-station.md) | Sales tax by station | user for the table and the rate; plan for the rest, confirmed by the user | Accepted |
 | [0023](docs/decisions/0023-order-export.md) | Order export | user for the key, the lines, `c`, and the price check; plan for the rest, confirmed by the user | Accepted |
 | [0024](docs/decisions/0024-stations-without-orders-of-their-own.md) | Stations without orders of their own | plan, confirmed by the user | Accepted |
+| [0025](docs/decisions/0025-station-name-to-the-clipboard.md) | Station name to the clipboard | user for the keys, the text, the stations covered, and names with `(` left as they are; plan for the rest | Accepted |
+| [0026](docs/decisions/0026-stop-when-esi-does-not-answer.md) | Stop when ESI does not answer | user on 2026-12-02 for stopping the whole job, what is said, the jobs covered, the window in which the downtime is named, and a request keeping its turn; plan for the threshold and what counts as an answer | Accepted |
+
+## To verify against ESI
+
+These need live requests to ESI, at a time the user chooses. Each is an assumption the program
+depends on.
+
+- [ ] What ESI answers during the daily downtime from 11:00 UTC, and whether those errors count toward
+      its error limit (0026). The program stops a job when 2 first pages have failed after their
+      retries before any was answered. Observed by the user on 2026-12-02, with the program's
+      User-Agent, 5 requests in all:
+  - At 11:05:41 UTC, `GET /status/` answered 502 after 0.11 s, with the body
+    `{"status":502,"error":"Bad Gateway"}`, `x-ratelimit-group: status`, `x-ratelimit-used: 0`, and no
+    `x-esi-error-limit-*` headers.
+  - `GET /markets/10000002/orders/?order_type=sell&page=1&type_id=34` and
+    `/markets/10000043/orders/?order_type=buy&page=1` each answered 504 after 10.09 s, with the body
+    `{"error":"Timeout contacting tranquility","timeout":10}`, `x-esi-cache-status: MISS`,
+    `x-ratelimit-group: market-order`, `x-ratelimit-used: 0`, `x-ratelimit-remaining` 10,156 and
+    10,190, no `x-esi-error-limit-*` headers, and no `Retry-After`.
+  - At 11:08:12, the first poll after that, `/status/` answered 200 in 0.10 s (`x-esi-cache-status:
+    HIT`, `x-ratelimit-used: 2`) with a `start_time` of 2026-12-02T11:05:35Z and 0 players, and at
+    11:08:13 the same listing of The Forge answered 200 in 0.16 s (`HIT`, `x-ratelimit-used: 2`). So the
+    server reported a start at 11:05:35 while requests from 11:05:41 to 11:06:01 still had 502 and 504.
+    When normal answers came back between 11:06:01 and 11:08:12 is not known.
+  - Not known: whether the 502 and 504 count toward an error limit, since none was sent with them;
+    whether the answers before 11:05:41 were the same; and how long other downtimes last. This one
+    lasted at most about 8 minutes, so the window of 11:00 to 11:30 UTC in which the program names the
+    downtime is not a measured length.
 
 ## To verify in game
 
@@ -84,8 +113,17 @@ These need a person at the client. Each is an assumption the results depend on.
       ESI's `secure` route gives 45 for Jita to Amarr. The two 34-jump routes differ in the systems
       between, so more than one is shortest
 - [ ] Whether an unpublished item with orders, such as an expired booster, can be bought (0018)
-- [ ] The import into multibuy of lines that `c` sent, also with a name that has letters outside ASCII
-      or a no-break space (0023)
+- [x] The import into multibuy of lines that `c` sent from a terminal outside tmux (0023). Checked
+      by the user on 2026-12-02: the import worked. The terminal was not named
+- [ ] The import into multibuy of lines with a name that has letters outside ASCII or a no-break
+      space (0023). Not known to have been among the lines checked on 2026-12-02
+- [x] Pasting a station name that `c` or `C` sent in the list into the game's search (0025). Checked
+      by the user on 2026-12-02, outside tmux: `c` and `C` sent the names, and the search took them.
+      It found no name with a `(` in it, such as `Amarr VIII (Oris) - Emperor Family Academy`. The
+      start of such a name, up to before the `(`, as `Amarr VIII`, finds the station among other
+      matches. Not worked around, chosen by the user on 2026-12-02 (0025)
+- [ ] Pasting a station name with characters outside ASCII into the game's search (0025). Not known
+      to have been among the names checked on 2026-12-02
 - [x] One top deal, end to end: prices, quantities, tax, and jumps (0004, 0012). The plan said the
       top three, and one was done. Checked by the user on 2026-12-01, on a deal between two NPC
       stations. The buy orders match, with and without `--structures`. The sell order matches in
@@ -137,7 +175,9 @@ and `cargo fmt --check` clean, and a commit offered.
 - [x] `any`, region, and system parsing, with `region:` and `system:` prefixes (0007)
 - [x] Source, destination, and route security filters (0008)
 - [x] Regions to fetch, from the filters and maximum jumps (0007)
-- [x] First pages first, the exact token cost shown, and a notice when the scan has to be paced (0003)
+- [x] First pages first, the most tokens the scan can cost shown, and a notice when the scan has to be
+      paced (0003). Correction on 2026-12-02: this said the exact cost. What is shown is 2 tokens a
+      page, and an unchanged page costs 1 (0016)
 - [x] Mixed `Last-Modified` handled, orders deduplicated, incomplete regions reported (0003)
 - [x] Buy-order reach, with the structure rules (0009, 0010)
 - [x] `--scan-stats`, and a cold any-to-any scan measured: pages, tokens, time, and peak memory.
@@ -311,11 +351,6 @@ use CCP's 50% without a check in game.
 - [x] `u` scans, and `r` re-checks the selected deal and shows what changed (0016, 0021). Tested
       against the local test server only
 - [x] Tests: key handling and render tests, and one driven run
-- [ ] `u` and `r` against ESI: the tokens they cost, that a listing by type has a `Last-Modified` no
-      older than the region's book, how often it is refused as older, and the peak memory of `u`.
-      None of this is verified live (0021)
-- [ ] The budget, pacing, error limit, and refetch lines of the progress view in a live scan. The
-      driven run was offline, where ESI says none of them (0003)
   - 316 tests, 161 of them new. 349 mutations of the state, search, files, requests, and drawing of
     phase 4. 348 are caught, each by a failing test. The one left changes nothing but how often the
     hold is filled: without a filter set, the haul is filled once more to find that nothing is left
@@ -345,6 +380,69 @@ use CCP's 50% without a check in game.
     a view that had also fetched names or prices that could be another group. It is now the group of
     the order requests. `--report` compared before anything else was fetched.
   - Structures were tested only by unit tests.
+- [ ] `u` and `r` against ESI: the tokens they cost, that a listing by type has a `Last-Modified` no
+      older than the region's book, how often it is refused as older, and the peak memory of `u`.
+      Measured live on 2026-12-02, see below. Not checked: the tokens are inferred, and the
+      listing's age is corrected below (0021)
+  - Run on 2026-12-02 in the view, in tmux at 120x40, any to any with every security filter open, a
+    hold of 60k, 4 in flight, after a scan from the form. Times are from that scan's start, t=0.
+  - The program shows no tokens spent for `u` or `r`, and the budget only during a scan. The tokens
+    below are counted from the cache files each action rewrote: 2 for a response whose ETag changed
+    and 1 for one whose ETag stayed, the costs ESI's rate-limiting page gives for a 200 and a 304.
+    That an unchanged ETag was a 304 is an inference.
+  - `u` at +86 s, 29 s: 1,619 pages, and 82 fetched again since The Forge's buy orders (81 pages)
+    and sell orders (1) came from two snapshots. 419 pages had a new ETag and 1,200 the same: 2,120
+    to 2,202 tokens by the count, as the 82 cost 1 or 2 before they were fetched again. Its plan
+    said at most 3,078 tokens for the pages after the first 80. 416 of the 419 changed pages were
+    The Forge's, whose `Last-Modified` had gone from -214 s to +86 s. The other 78 books still
+    had the snapshot of the scan.
+  - Observed in the budget line during `u`: 6,001 before its first answer and 4,041 at its end. The
+    drop is not the cost: tokens spent 15 minutes earlier came back meanwhile, and the line rose to
+    6,094 within 0.1 s of the start. 12,000 less 4,041 is 7,959 tokens in the window. The scan
+    before it was 3,244 tokens by the count, and other requests from the same address in that
+    window at most 2,508 tokens. With `u` that is 7,872 to 7,954, which fits, by inference, since
+    their share is an upper bound.
+  - Peak memory of `u`: VmHWM, reset just before it, went from 326,700 kB to 1,020,828 kB in a
+    sample at its end, and read 1,019,180 kB afterwards (KiB, as `/proc` gives them): about 1.05 GB,
+    under the 1.2 GB that ADR 0021 estimates. The scan from the form before it, with its search and
+    scoring, peaked at 354,620 kB. After `u` the program held 931,080 kB.
+  - `r` on three deals from +184 to +227 s: 6, 64, and 46 listings, as many as their footers
+    planned. None was in the cache, so all were new: 232 tokens by the count, the 12, 128, and 92
+    the footers said. Every listing had one page, with at most 140 orders.
+  - Correction to what this task assumed: a listing by type can be older than the region's book. 25
+    of the 116 were refused as older: 3 of 6 (buy orders in The Forge, 81 to 204 s older than the
+    book), 20 of 64 (sell orders in The Forge, up to 175 s), and 2 of 46 (buy orders in Domain,
+    9 s). Their `Last-Modified` differed from listing to listing and lay before the request. The 3
+    other listings of the first deal, of another region, had the time of the request. That ESI keeps
+    each URL for up to 5 minutes, and that others had asked for these listings of The Forge, is an
+    inference. The deal with 20 refused listings was marked `=`, nothing changed, and the footer
+    said that 20 listings could not be replaced.
+  - Since then, chosen by the user on 2026-12-02 (phase 7 below): such a re-check is marked `~` and
+    says how many items were re-checked, and the tokens ESI says each response cost are summed in the
+    log. Neither was run against ESI, so the tokens of this task are still inferred.
+- [ ] The budget, pacing, error limit, and refetch lines of the progress view in a live scan. The
+      driven run was offline, where ESI says none of them. Seen live on 2026-12-02, see below. Not
+      checked: the error-limit line is corrected below (0003)
+  - Seen in the scan from the form, t=0 to +44 s, 80 books of 1,619 pages and 3 fetched
+    again, and in `u` above, captured from tmux every 0.25 and 0.05 s.
+  - Budget: "9,148 of 12,000 tokens left per 15m (market-order)" with 12 first pages in, then a new
+    figure with the answers, 6,001 at the end. Pacing: "Not needed for this plan" in both, for plans
+    of 3,078 tokens with 8,990 and about 6,000 left. A plan over the budget, and the spacing below a
+    tenth of it, did not occur, and are not verified live. Refetch: "Verge Vendor buy: 1 pages are
+    from an older snapshot, fetching them again" and the same for Exordium buy, 2 pages, in the
+    scan, and The Forge buy, 81 pages, and sell, 1 page, in `u`. Afterwards each book had one
+    `Last-Modified` in the cache.
+  - Correction: the error-limit line does not show an error limit of the order requests. It said
+    "ESI has not said" through the 1,619 pages of the scan, and "100 errors left, the window resets
+    in 55 s" once the average prices had been read at its end. In `u` it said "resets in 54 s" for
+    28 s, unchanged, and 44 s after the prices were read again. So it shows the last values of
+    `/markets/prices/`. That the order route sends no `X-ESI-Error-Limit-*` headers at all is an
+    inference from these two scans. ESI's rate-limiting page says its headers and the error-limit
+    headers are exclusive. The hold that the README describes for no errors left can then come only
+    from the prices route.
+  - Since then, chosen by the user on 2026-12-02 (phase 7 below): the line shows only what the order
+    requests send, and says when they send none. The refetch line has "1 page is" for one page. Not
+    seen live yet.
 
 ### Phase 4.1: Order export
 
@@ -416,19 +514,247 @@ by `c`, and the price check. The rest is the plan's.
     before this task, styles included, except for ages. Left out was not driven.
   - 12 runs of `--report`, `--scan-stats`, and a mistaken option have the same output as before, except
     for ages and times. Nine of them list deals, 376 in all.
-- [ ] `c` in a terminal outside tmux, and the import of what it sent into multibuy. Neither is verified
-      (0023)
+- [x] `c` in a terminal outside tmux, and the import of what it sent into multibuy (0023). Checked
+      by the user on 2026-12-02. Names with letters outside ASCII stay under *To verify in game*
+
+### Phase 4.2: Station name to the clipboard
+
+The user chose the keys, the text, and which stations are covered on 2026-12-02. The rest is the
+plan's, and is listed in ADR 0025.
+
+- [x] In the list, in either pane, `c` sends the selected deal's source station name to the clipboard
+      and `C` its destination station name: the whole name alone, with no line break, through OSC 52
+      as in the order window. `c` in the order window still sends its lines, and Ctrl-C still quits.
+      The other delivery stations are not covered. The help and the README have the keys, and the
+      footer does not, since its keys take 78 of 80 columns (0025)
+- [x] A name that is not known is not sent, nor anything in its place, and the footer says why in red:
+      not known yet for a station, a structure for a structure. A deal found gone or left out has its
+      stations sent. What is said fits in 80 columns (0025)
+  - 484 tests, 14 of them new: the bytes sent to the terminal for each end, a name with letters outside
+    ASCII and a no-break space, a name not known yet, a structure, a deal found gone, left out, failed,
+    or below the minimums, a control character, a terminal that cannot be written to, the keys in each
+    pane, while a job runs, in the popups, forms, and the text to look for, and names that arrive after
+    the list, against the local test server. Four tests held that `c` outside the order window writes
+    nothing, and now hold that it sends the source station's name.
+  - 29 mutations of the keys, the names a row knows, what is sent, and what is said. All are caught,
+    each by a failing test, and none by the time limit. 3 survived at first: whether a row knows its
+    names was set when it is made, and no test read it there, since the view looks the names up again
+    after every search. A test of the row holds it now. One more did not compile and is not counted.
+  - Driven in a terminal of tmux 3.8 with `set-clipboard on`, at 120x40 and 80x24, on the offline copy
+    of the orders, in a copy of the program whose ESI address is a closed local port, with the bytes
+    the program wrote kept and decoded. The station names were those of an earlier local file, with
+    Jita 4-4's replaced by a made-up name with letters outside ASCII, a no-break space, and `Ω`. 9
+    sequences were written, 8 names and 1 order, each after the end of a frame, and tmux's buffers
+    held the same 9 texts. A station whose name was not known, at either end, and a structure as the
+    destination wrote none, and the footer said why. `C` in the order window closed it, and `c` after
+    that sent the source station's name. No deal of the copy had a structure as its source, and no
+    re-check was driven, so a deal found gone or left out was not.
+- [x] Pasting a sent name into the game's search, and `c` and `C` in a terminal outside tmux (0025).
+      Checked by the user on 2026-12-02, with the finding on `(` under *To verify in game*. Names
+      with characters outside ASCII stay there
 
 ### Phase 5: Items of interest
 
-- [ ] Scores after a full scan, per cargo class, halving every 7 days (0015)
-- [ ] `interest.json`: load, save, and a corrupt or older file (0015)
-- [ ] `i` refreshes by item or by whole region, whichever costs fewer tokens, and merges (0015)
-- [ ] `--interest`, and items of interest marked in the view (0015)
-- [ ] Tests: decay, the choice by token cost, and the merge keeping other orders and their ages
+The user chose the score, the rescoring, its coverage by the scan's settings, and `--interest` on
+2026-12-02. The rest is the plan's, and is listed in ADR 0015.
+
+- [x] Scores after a full scan, per cargo class, halving every 7 days (0015). The score is the mean
+      profit per jump of the 3 best rows of the item alone in the hold, a missing one counting as
+      nothing. A scan replaces the pairs it covers: those its places, securities, jumps, and structures
+      could have found, whose two books it fetched in full. The others keep what is left of their
+      scores. The hold, limits, tax, and filters do not decide coverage (plan)
+  - Correction: the first version covered a pair wherever the scan fetched its two books, as first
+    chosen, so a scan with narrower settings in the same regions dropped pairs it could not reach. The
+    user chose on 2026-12-02 to cover by the scan's settings as well. A pair now keeps its two systems
+    and whether a structure is at either end. Tests hold that 5 scans with narrower places, end
+    securities, or jumps keep three pairs that no longer pay and that they could not reach, that a
+    route floor of 0.8 drops the one it reaches and keeps the two it cannot, that 3 jumps drop all
+    three, and that a scan from one system to another replaces the pair it reaches and keeps the
+    other.
+  - Each item is searched alone with the search's own bounds, pair by pair. A random test compares it
+    with a search of a market that holds that item alone, on 300 worlds of four stations a system with
+    taxes, bid filters, and flags: 1,436 items, 1,769 rows, the same to the field, other places
+    included. In chunks of 64 the rows are the same, and their other places can differ, since more
+    pairs are filled.
+  - On the offline copy of 25 regions of 2026-12-02, scoring took 0.02 s after a search any to any at
+    0.5 and above, and 0.04 to 0.06 s with every security filter open, in which up to 1,744 items
+    paid. The peak memory of that report was 542 to 596 MB in two runs, against 568 to 584 MB of the
+    program before this phase, with other tests running at the time. With the coverage by
+    settings, which searches the routes from each stored pair's source system once, scoring took 0.00
+    to 0.05 s in the 11 reports below. The peak memory was not measured again.
+- [x] `interest.json`: load, save, and a corrupt or older file (0015). Version 1. A damaged or older
+      file is a warning and is replaced by the next scan. A newer or unreadable one is a warning and is
+      left as it is
+- [x] `i` refreshes by item or by whole region, whichever costs fewer tokens, and merges (0015). A
+      listing of one type is counted as one page. The pages of a book come from what is in memory for
+      `i`, and from the cache for `--interest`. A tie goes to the listings. The merge is that of `r`,
+      and a whole book keeps the types a re-check took after it
+- [x] `--interest`, and items of interest marked in the view (0015). An `i` before an item's name in the
+      details, in a column that only a deal with one has. `i items` took the place of `/ find` in the
+      footer
+- [x] Tests: decay, the choice by token cost, and the merge keeping other orders and their ages
+  - 467 tests, 55 of them new.
+  - 82 mutations of the scores, the file, the plan of a refresh, the merge of a whole book, the search of
+    an item alone, and the view. All are caught, each by a failing test, and none by the time limit. 12
+    survived at first, and led to 7 new tests and a stricter one: a book with one failed page was not
+    tested apart from a missing one, nor an item with more than 3 pairs that a sort by profit orders
+    otherwise, nor a book as old as what it replaces or as a re-check, nor an order in two regions, nor
+    the progress of books and listings together, nor a missing book in a refresh, nor an empty class in
+    the file.
+  - After the change of coverage, 16 mutations of it and of what a pair keeps: each end, the way, the
+    jumps, the route floor, structures at either end, the books, and an unknown system. All are caught,
+    each by a failing test, and none by the time limit.
+  - 14 runs of `--report`, `--scan-stats`, and two mistaken commands have the output of the program
+    before this phase, except for ages and times, and a new line on standard error with what was
+    scored. 11 of them list deals, 1,240 in all.
+  - `--interest` was compared with a scan by the program before this phase, of a copy of the books that
+    holds only what `--interest` fetched, served by a local stand-in for ESI built from the same
+    offline copy. In 9 reports that list deals, 1,220 in all, the deals are the same to the byte but for
+    ages. In 1 of them, any to any with every filter open, the scan also warns of 16 regions that the
+    copy lacks, both sides, which `--interest` does not ask for. 5 of the 9 fetched by item only, and 4
+    fetched 1 or 2 books whole, such as Domain's buy orders, 61 pages for 100 listings. A hold of a
+    class with no items ended with the error.
+  - Both comparisons were repeated after the change of coverage, with the same outcome: 14 runs the
+    same, and 8 of 9 reports of `--interest` the same to the byte, the ninth but for the 32 warnings.
+    The first report fetched 293 listings where it had fetched 281, so the pairs kept differ. That this
+    is since fewer pairs drop is an inference.
+  - Driven in tmux at 120x40 and 80x24 on that copy, with the stand-in: a scan from the form scored
+    1,361 items and kept 100. The marks in the details of the first deal are those of the file. `i`
+    fetched 100 items with 319 requests, 296 listings and 3 books of 23 pages, and the list was the
+    same as before it, since the stand-in serves the same orders. Esc during `i` left the list. `u`
+    scored again. The help has `i` and the marks.
+- [ ] `i` and `--interest` against ESI: the tokens they cost, whether a listing of one type fits on
+      one page, and how often one is refused as older than the book in memory. Measured live on
+      2026-12-02, see below. Not checked: the tokens are inferred (0015)
+  - Run on 2026-12-02 against ESI, after the scan, `u`, and `r` of phase 4 above, with the 100 items
+    that the scan from the form scored for holds of 32,768 to 65,535 m³, of 1,878 that paid. Tokens
+    are counted from the cache as there, and times are from the start of that scan.
+  - `i` at +241 s, 15 s: the footer planned 100 items with 329 requests, about 658 tokens. It made
+    329 requests: 313 listings and 4 whole books of 16 pages, the sell orders of three regions and
+    the buy orders of one. 296 listings were new to the cache. Of the 17 that the re-checks had
+    fetched, 16 had the same ETag and 1 a new one, and the 16 book pages had the same: 626 tokens by
+    the count. 10 listings, all in The Forge, were refused as older than the orders in memory, up to
+    124 s older, and 303 replaced them.
+  - `--interest` at +575 s, 29 s, once the listings that `i` cached had expired. Its plan line was
+    "100 of 100 items of interest for holds of 32,768 to 65,535 m3: 313 listings and 4 region books,
+    329 requests, at most 658 tokens". It made 329 requests: 13 listings had a new ETag, and 300
+    listings and the 16 book pages the same, with a later `Last-Modified`: 342 tokens by the count.
+    None was refused, and nothing was warned of: only the 4 books fetched whole are in memory to be
+    older than. Its peak memory was 65,908 kB by `time -v`.
+  - Each of the 742 listings that `r`, `i`, and `--interest` fetched had one page, with at most 140
+    orders.
+  - The plans count 2 tokens a request, so they are the most it can cost. `i` spent 626 of 658, by
+    the count, and `--interest` 342 of 658, since 300 of its 313 listings had the ETag they had had
+    5 to 6 minutes before.
+  - Since then (phase 7 below), `i` logs and `--interest` writes to standard error the tokens ESI says
+    each response cost, and `i` says how many items it fetched in full. Not run against ESI yet, so
+    the tokens above are still inferred.
 
 ### Phase 6: Documentation
 
-- [ ] README with usage, limitations, and ESI use
-- [ ] `--help` complete, and checked against the option table by a test
-- [ ] `TODO.md`, its decision log, and the ADRs brought up to date (0001)
+- [x] README with usage, limitations, and ESI use. The view and its keys, `--report`, `--interest`, every
+      option, the files by platform, how hauls are found, the limitations, and the requests, the token
+      budget, the cache, and the User-Agent (0017). Each open item under *To verify in game*, each
+      unchecked live item of phases 4 and 5, and the tax levels other than 5 (0004) are marked as
+      unverified there. The only external links are CCP's ESI documentation and the static data export
+      the program downloads
+- [x] `--help` complete, and checked against the option table by a test. It now says when the view
+      opens, how a name that is both a region and a system is written, the defaults and largest values
+      that were missing, that the bid filters are off unless set, the station with its own tax and that
+      the 90-day rule is not verified, and that `--verbose` prints where files are kept
+- [x] `--help` wrapped at 80 columns, chosen by the user on 2026-12-02. The help of an option goes on
+      under its own column, indented by 27 spaces, and the paragraphs before and after the options and
+      the legend of the flags are wrapped too. Before this phase each option had one line, and the
+      widest, that of `--interest`, was 146 columns
+  - The widest line of `--help` is now 80 columns, in 78 lines. A test holds every line to 80 columns,
+    with no space at its end and words one space apart, the help of each option to start at the same
+    column, and every line that goes on to start at that column. 5 mutations, each caught by a failing
+    test: the options wrapped at 80 rather than at what is left of it, a line that goes on one column
+    further, paragraphs wrapped at 90, two spaces between words, and a space at a line's end. The
+    first runs of two of them did not apply, since their text did not match the formatted code, and
+    were done again
+- [x] The keys in the view's help checked against the keys the list handles. `?` and `Shift-Tab` were
+      handled and not in the help, and are now. Home and End have a line of their own
+- [x] `TODO.md`, its decision log, and the ADRs brought up to date (0001)
+  - 470 tests, 3 of them new, and one replaced by a stricter one that reads an option's help over the
+    lines it is wrapped into. The help has a line for every option
+    of the table, with its value and help text, and nothing reads an option that is not in it: every
+    whole `"--…"` literal of `src/main.rs` and every field's option. Each option of the table is read
+    by one or the other. The README has a row for every option, and names no other outside the build
+    command. Every printable key, with and without Ctrl, F1 to F12, and 15 other keys, are pressed in
+    the list, idle and during a re-check: a key does something, an action or a change of the state,
+    exactly when the help names it.
+  - 9 mutations, all caught, each by a failing test: the help without `?` or Shift-Tab, the help naming
+    `W`, an option nobody reads, an option read and not in the table, a blank help text, a help line
+    left out, and the README without one option's row or with an option that does not exist. The
+    README check let a missing row pass at first, since the option was named elsewhere, and is now
+    stricter.
+  - The form, find, and popup keys are not checked against a list: they are in the footer, not the
+    help.
+  - Run offline only, with every directory in a scratch location, checked with `--verbose`:
+    `--help`, `--version`, `--clear-cache`, `--interest` without `--report`, and an option without its
+    value. The README's Linux paths are those printed. Those of macOS and Windows are read from the
+    `directories` crate, and were not tried.
+  - Corrections, each recorded in its ADR: ADR 0003 said single-item requests serve re-checks only,
+    and `i` and `--interest` use them too. ADR 0012 named ADR 0010 for merging, which 0019 replaced,
+    and said a change of the limits searches in memory, where a change of the maximum jumps scans
+    (0021). The task under phase 2 above said the exact token cost. ADRs 0004, 0008, 0010, 0011, 0012,
+    and 0014 were changed on 2026-12-01 and gave only their first date, and now say so as ADR 0015
+    does.
+  - Checked without a finding: every ADR has its row with the same title, status, and chooser; every
+    link of the decision log and every ADR number cited exists; the constants that ADRs 0014, 0015,
+    0019, 0020, and 0022 state are those of the code.
+
+### Phase 7: After the live ESI checks
+
+The user chose these on 2026-12-02, after the live checks recorded under phases 4 and 5. The rest is
+the plan's, and is listed in each ADR.
+
+- [x] A re-check where some listings were not replaced, such as one refused as older, is not marked
+      `=`. Where nothing changed in what was re-checked it is marked `~`. The footer and the details
+      say how many of the deal's items were re-checked, and `i` how many it fetched in full (0021,
+      0015)
+- [x] The error-limit line of the progress view shows only what the order requests send, and says
+      when they send none. The README says which route can start the hold for no errors left. The
+      refetch line says "1 page is" for one page (0003)
+- [x] The tokens each response says it cost, by `X-Ratelimit-Used`, summed over a job's order
+      requests: in the log after a scan, `u`, the books a filter needs, `r`, and `i`, and on standard
+      error for `--report` and `--interest` (0016)
+- [x] A job whose first pages ESI does not answer stops, says that ESI looks unavailable, and names the
+      daily downtime from 11:00 to 11:30 UTC. A request with a server error or a dropped connection
+      keeps its turn through its retries (0026)
+- [x] ADR 0021's estimate of 1.2 GB replaced by the 1.05 GB measured, and ADR 0015's consequence that
+      `i` was not measured against ESI brought up to date
+- [x] Tests: the mark, the counts, the error limit by route, the tokens by route, the stop of each job,
+      and the turn kept
+  - 509 tests, 25 of them new, against 484 before. The local test server now answers as ESI did in the
+    downtime, 502 and 504 with the bodies and headers seen, or by dropping the connection, a listing
+    204 s older than the others, `X-Ratelimit-Used` of 2 for an answer and 5 for a refusal, and the
+    error-limit headers on the average prices only. The view's tests, and the engine's tests of a
+    stop, send a failed request again once.
+  - 59 mutations of the new code: the counts by route, the turn kept and its wait for a hold, what is
+    unanswered, the threshold and what counts as an answer, the downtime's window and text, each job's
+    stop, the unreplaced types and items in full, the mark, its style and texts, the token lines, and
+    the error-limit and refetch lines. All are caught, each by a failing test, and none by the time
+    limit. One did not compile as first written, and was caught once written again. A first run of all
+    of them did not build, since the copy lacked the README that a test reads; that run says nothing
+    either way. The wait of a kept turn for a hold had no test until one was added for this pass.
+  - Driven in tmux at 120x40 and 80x24 on 2026-12-02, in a copy of the program that asks a local
+    stand-in for ESI and keeps its files in a scratch directory, checked with `--verbose`. During a
+    scan the error-limit line said "Not known until an order request is answered" and then "ESI sends
+    none with the order requests", and so it did during `u` after the average prices had sent 100
+    errors left. The refetch line said "The Forge sell: 1 page is from an older snapshot, fetching it
+    again". The log said 10 tokens over 5 responses for the scan, the 5 order requests the stand-in
+    logged, 28 over 14 for `r`, and 8 over 4 for `i`. A re-check with 2 types' listings 204 s older
+    than the book was marked `~`, "Re-checked 5 of 7 items, nothing changed in them. 4 listings
+    could not be replaced", and `i` with both books older said "Fetched 7 items of interest, 0 of
+    them in full". With the stand-in answering 504 after 1.2 s, `u` stopped about 23 s after it was
+    pressed, by the stand-in's log, with "Stopped: ESI looks unavailable. Nothing was changed. See
+    w", 12 requests, the list as it was, and 0 tokens over 12 responses in the log. With connections dropped, `r` stopped after 23 of the 84 requests
+    its 14 listings would have taken with every retry, and the row had no mark. A scan from the form
+    with 502 opened the form again with the whole text. `--report` and `--interest` wrote their tokens
+    to standard error, and `--interest` against 504 ended with the error after 16 s.
+  - Not driven: the downtime named in the view, since the drive began after its window. Its text
+    is held by a test at 11:00:00, 11:05:41, and 11:29:59, and not at 10:59:59 and 11:30:00.
+  - Not run against ESI: any of this. The live items of phases 4 and 5 and the item under *To verify
+    against ESI* stay open.

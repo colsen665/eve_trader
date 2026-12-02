@@ -169,7 +169,11 @@ async fn the_error_limit_holds_and_keeps_a_good_body() {
     let client = client(&server.base);
     assert_eq!(get(&client).await.unwrap(), [1]);
     assert!(client.limits.held_until().is_some());
-    assert_eq!(client.stats().errors_left, Some((0, 1)));
+    let limit = ErrorLimit::Left {
+        errors: 0,
+        resets_in: 1,
+    };
+    assert_eq!(client.error_limit_of("things/1/"), limit);
 }
 
 #[tokio::test]
@@ -349,4 +353,227 @@ async fn tokens_used_are_summed() {
     get(&client).await.unwrap();
     get(&client).await.unwrap();
     assert_eq!(client.stats().tokens, 4);
+}
+
+#[tokio::test]
+async fn tokens_are_counted_by_route_with_every_response() {
+    // A 429 is answered, and counted, before the request is sent again.
+    let server = Server::start(|request| match (request.target.as_str(), request.index) {
+        (_, 0) => Reply::new(429, "{}")
+            .header("retry-after", 0)
+            .header("x-ratelimit-used", 0),
+        (target, _) if target.contains("orders") => {
+            Reply::new(200, "[]").header("x-ratelimit-used", 2)
+        }
+        (target, _) if target.contains("names") => Reply::new(200, "[]"),
+        _ => Reply::new(200, "[]").header("x-ratelimit-used", 5),
+    })
+    .await;
+    let client = client(&server.base);
+    let before = client.spent_on("markets/1/orders/");
+    assert_eq!(before, Spent::default());
+    for path in ["markets/1/orders/", "markets/2/orders/", "markets/prices/"] {
+        let _: Vec<i32> = client.get(path, &[], Freshness::Cached).await.unwrap();
+    }
+    let _: Vec<i32> = client.post("universe/names/", &[1]).await.unwrap();
+    let orders = Spent {
+        tokens: 4,
+        responses: 3,
+        unreported: 0,
+    };
+    assert_eq!(client.spent_on("markets/10000002/orders/"), orders);
+    let prices = Spent {
+        tokens: 5,
+        responses: 1,
+        unreported: 0,
+    };
+    assert_eq!(client.spent_on("markets/prices/"), prices);
+    assert_eq!(
+        client.spent_on("universe/names/"),
+        Spent::default(),
+        "a GET"
+    );
+    assert_eq!(client.stats().tokens, 9, "every route");
+    let _: Vec<i32> = client
+        .get("markets/1/orders/", &[], Freshness::Revalidate)
+        .await
+        .unwrap();
+    let after = client.spent_on("markets/1/orders/");
+    let one = Spent {
+        tokens: 2,
+        responses: 1,
+        unreported: 0,
+    };
+    assert_eq!(after.since(orders), one);
+}
+
+#[tokio::test]
+async fn a_response_without_its_cost_is_counted_as_unreported() {
+    let server = Server::start(|request| match request.index {
+        0 => Reply::new(200, "[]"),
+        _ => Reply::new(200, "[]").header("x-ratelimit-used", " 2 "),
+    })
+    .await;
+    let client = client(&server.base);
+    get(&client).await.unwrap();
+    let _: Vec<i32> = client
+        .get("things/1/", &[], Freshness::Revalidate)
+        .await
+        .unwrap();
+    let spent = Spent {
+        tokens: 2,
+        responses: 2,
+        unreported: 1,
+    };
+    assert_eq!(client.spent_on("things/2/"), spent);
+}
+
+#[tokio::test]
+async fn the_error_limit_is_known_by_route() {
+    let server = Server::start(|request| match request.target.as_str() {
+        target if target.contains("prices") => Reply::new(200, "[]")
+            .header("x-esi-error-limit-remain", 100)
+            .header("x-esi-error-limit-reset", 55),
+        _ if request.index == 2 => Reply::new(200, "[]")
+            .header("x-esi-error-limit-remain", 97)
+            .header("x-esi-error-limit-reset", 12),
+        // One of the two headers alone is not the limit.
+        _ => Reply::new(200, "[]").header("x-esi-error-limit-remain", 50),
+    })
+    .await;
+    let client = client(&server.base);
+    let orders = "markets/1/orders/";
+    assert_eq!(client.error_limit_of(orders), ErrorLimit::Unanswered);
+    let _: Vec<i32> = client
+        .get("markets/prices/", &[], Freshness::Cached)
+        .await
+        .unwrap();
+    assert_eq!(client.error_limit_of(orders), ErrorLimit::Unanswered);
+    let prices = ErrorLimit::Left {
+        errors: 100,
+        resets_in: 55,
+    };
+    assert_eq!(client.error_limit_of("markets/prices/"), prices);
+    let fetch = async |path: &str| {
+        let _: Vec<i32> = client.get(path, &[], Freshness::Revalidate).await.unwrap();
+    };
+    fetch(orders).await;
+    assert_eq!(client.error_limit_of(orders), ErrorLimit::NotSent);
+    fetch("markets/2/orders/").await;
+    let left = ErrorLimit::Left {
+        errors: 97,
+        resets_in: 12,
+    };
+    assert_eq!(client.error_limit_of(orders), left);
+    fetch(orders).await;
+    assert_eq!(
+        client.error_limit_of(orders),
+        left,
+        "kept by one without it"
+    );
+}
+
+#[tokio::test]
+async fn retries_are_as_many_as_configured() {
+    let server = Server::start(|_| Reply::new(504, "{}")).await;
+    let client = Arc::new(EsiClient::new(EsiConfig {
+        base_url: server.base.clone(),
+        retries: 1,
+        ..EsiConfig::default()
+    }));
+    let error = get(&client).await.unwrap_err();
+    assert!(error.is_unanswered(), "{error}");
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
+fn what_is_unanswered() {
+    for status in [500, 502, 503, 504] {
+        assert!(EsiError::Throttle { status }.is_unanswered(), "{status}");
+    }
+    let answered = [
+        EsiError::Throttle { status: 420 },
+        EsiError::Esi {
+            status: 404,
+            message: String::new(),
+        },
+        EsiError::Esi {
+            status: 429,
+            message: String::new(),
+        },
+        EsiError::RateLimit {
+            remain: 0,
+            reset: 1,
+        },
+        EsiError::UnexpectedNotModified,
+        EsiError::Task("cancelled".to_string()),
+    ];
+    for error in answered {
+        assert!(!error.is_unanswered(), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_keeps_its_turn_through_its_retries() {
+    for failure in [
+        Reply::new(503, "{}"),
+        Reply::hang_up(),
+        Reply::new(420, "{}"),
+    ] {
+        let keeps = failure.status != 420;
+        let server = Server::start(move |request| match request.index {
+            0 => failure.clone(),
+            _ => Reply::new(200, "[1]"),
+        })
+        .await;
+        let client = Arc::new(EsiClient::new(EsiConfig {
+            base_url: server.base.clone(),
+            max_inflight: 1,
+            ..EsiConfig::default()
+        }));
+        let (first, second) = tokio::join!(get(&client), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            client
+                .get::<Vec<i32>>("things/2/", &[], Freshness::Cached)
+                .await
+        });
+        assert!(first.is_ok() && second.is_ok());
+        let targets: Vec<String> = server.requests().into_iter().map(|it| it.target).collect();
+        let retried_first = targets[1] == "/things/1/";
+        assert_eq!(retried_first, keeps, "{targets:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_keeps_its_turn_still_waits_for_a_hold() {
+    let server = Server::start(|request| match (request.target.as_str(), request.index) {
+        (_, 0) => Reply::new(503, "{}"),
+        (_, 1) => Reply::new(429, "{}").header("retry-after", 1),
+        _ => Reply::new(200, "[1]"),
+    })
+    .await;
+    let client = client(&server.base);
+    let (first, second) = tokio::join!(get(&client), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        client
+            .get::<Vec<i32>>("things/2/", &[], Freshness::Cached)
+            .await
+    });
+    assert!(first.is_ok() && second.is_ok());
+    let requests = server.requests();
+    let again = requests.iter().skip(1).find(|it| it.target == "/things/1/");
+    let waited = again.unwrap().arrived - requests[0].arrived;
+    // The hold of the 429 is 2 s from 50 ms on. The backoff alone is under 0.7 s.
+    assert!(waited >= Duration::from_millis(1900), "{waited:?}");
+}
+
+#[tokio::test]
+async fn a_dropped_connection_is_unanswered() {
+    let server = Server::start(|_| Reply::hang_up()).await;
+    let client = Arc::new(EsiClient::new(EsiConfig {
+        base_url: server.base.clone(),
+        retries: 0,
+        ..EsiConfig::default()
+    }));
+    assert!(get(&client).await.unwrap_err().is_unanswered());
 }

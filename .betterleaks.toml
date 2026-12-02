@@ -1,0 +1,5 @@
+# The platform directories that the README's table of files documents for the cache, the data, and
+# the configuration on Linux and macOS. The local rule's match ends at a space, so the macOS
+# `~/Library/Application Support/eve_trader` is found as `~/Library/Application` alone.
+[[allowlists]]
+regexes = ['''~/(\.cache|\.config|\.local/share|Library/Caches|Library/Application Support)/eve_trader$''', '''~/Library/Application$''']

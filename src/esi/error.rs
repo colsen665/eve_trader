@@ -34,4 +34,14 @@ impl EsiError {
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::Esi { status: 404, .. })
     }
+
+    /// Whether ESI did not answer: its retries ran out on server errors, or on connections that
+    /// dropped or timed out. A 420 or any other answer, refusals included, is an answer.
+    pub fn is_unanswered(&self) -> bool {
+        match self {
+            Self::Http(_) => true,
+            Self::Throttle { status } => *status >= 500,
+            _ => false,
+        }
+    }
 }

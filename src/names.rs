@@ -89,6 +89,11 @@ impl StationNames {
         }
     }
 
+    /// Whether the name of a place is known. That of a structure never is.
+    pub fn knows(&self, location: i64) -> bool {
+        self.names.contains_key(&location)
+    }
+
     /// The name of a place, or its system and ID when the name is not known. Structures have no
     /// name without a login.
     pub fn label(&self, location: i64, system_id: i32, statics: &StaticData) -> String {

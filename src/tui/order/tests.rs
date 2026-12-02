@@ -1,5 +1,5 @@
 use super::*;
-use crate::esi::ClientStats;
+use crate::esi::{ClientStats, ErrorLimit};
 use crate::static_data::StaticData;
 use crate::tui::app::Overlay;
 use crate::tui::test_support::{NOW, app, clipboard, letter, line, row};
@@ -150,6 +150,7 @@ fn draw(terminal: &mut Screen, app: &App) {
         statics: &statics,
         stats: &stats,
         orders_budget: None,
+        orders_error_limit: ErrorLimit::Unanswered,
         now: NOW,
     };
     let draw = |frame: &mut ratatui::Frame| {

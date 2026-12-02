@@ -1,16 +1,20 @@
 use eve_trader::cli::{self, Args};
-use eve_trader::engine::{Engine, NOTHING_MATCHES, Step};
+use eve_trader::engine::{Engine, NOTHING_MATCHES, Step, spent_text};
 use eve_trader::esi::cache::Cache;
+use eve_trader::esi::markets::Side;
 use eve_trader::esi::{Freshness, LogSink, unix_now};
 use eve_trader::format::format_number;
 use eve_trader::graph::Graph;
-use eve_trader::market::fetch::{Progress, scan};
+use eve_trader::interest::{class, class_text};
+use eve_trader::market::fetch::{Progress, older_pages, scan};
+use eve_trader::market::outage::Watch;
 use eve_trader::market::query::Ends;
 use eve_trader::market::snapshot::Snapshot;
 use eve_trader::options::{Options, Settings};
 use eve_trader::report::Report;
 use eve_trader::tui;
 use eve_trader::{EsiClient, EsiConfig, Paths, StaticData};
+use std::collections::{BTreeSet, HashMap};
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -28,6 +32,12 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let asks_only = args.has("--help") || args.has("--version");
+    if args.has("--interest") && !args.has("--report") && !asks_only {
+        eprintln!("error: --interest is used with --report. In the view, i fetches them");
+        eprintln!("See eve_trader --help");
+        return ExitCode::from(2);
+    }
     match run(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -151,9 +161,10 @@ fn print_progress(statics: &StaticData, progress: &Progress, line: fn(String)) {
             side,
             pages,
         } => line(format!(
-            "{} {}: {pages} pages are from an older snapshot, fetching them again",
+            "{} {}: {}",
             statics.region_name(*region).unwrap_or("?"),
-            side.as_str()
+            side.as_str(),
+            older_pages(*pages)
         )),
         Progress::Counting { .. } | Progress::Fetching { .. } => {}
     }
@@ -164,13 +175,33 @@ async fn report(args: &Args, paths: &Paths, statics: StaticData) -> Result<(), S
     let client = Arc::new(EsiClient::new(config(args, paths)?));
     let engine = Engine::new(statics, client, &paths.data);
     let plan = engine.plan(&options.query, options.params.bids.needs_asks())?;
-    let loaded = engine
-        .load(options.query, plan, Freshness::Cached, |step| {
-            if let Step::Scan(progress) = step {
-                print_progress(&engine.statics, &progress, |line| eprintln!("{line}"));
-            }
-        })
-        .await;
+    let note = engine.interest.lock().unwrap().note.clone();
+    if let Some(note) = note {
+        eprintln!("warning: {note}");
+    }
+    let interest = args.has("--interest");
+    let before = engine.order_tokens();
+    let loaded = match interest {
+        true => load_interest(&engine, &options, plan).await,
+        false => engine
+            .load(options.query, plan, Freshness::Cached, |step| {
+                if let Step::Scan(progress) = step {
+                    print_progress(&engine.statics, &progress, |line| eprintln!("{line}"));
+                }
+            })
+            .await
+            .map_err(|unavailable| unavailable.to_string()),
+    };
+    let job = match interest {
+        true => "the items of interest",
+        false => "the scan",
+    };
+    // Not after a plan that fetched nothing, such as one without items of interest.
+    let spent = engine.order_tokens().since(before);
+    if loaded.is_ok() || spent.responses > 0 {
+        eprintln!("{}", spent_text(job, spent));
+    }
+    let loaded = loaded?;
     if let Some(error) = &loaded.averages_error {
         eprintln!("warning: {error}");
     }
@@ -197,7 +228,68 @@ async fn report(args: &Args, paths: &Paths, statics: StaticData) -> Result<(), S
         now,
     };
     print!("{}", report.text());
+    drop(names);
+    if !interest {
+        let started = Instant::now();
+        let (text, problem) = engine.rescore(&loaded, &options.params, unix_now());
+        let warning = if problem { "warning: " } else { "" };
+        eprintln!(
+            "{warning}{text}, scored in {:.2} s",
+            started.elapsed().as_secs_f64()
+        );
+    }
     Ok(())
+}
+
+/// Fetches the items of interest of the hold, by item or by whole book, for `--interest`.
+async fn load_interest(
+    engine: &Engine,
+    options: &Options,
+    plan: eve_trader::engine::Plan,
+) -> Result<eve_trader::engine::Loaded, String> {
+    let books: BTreeSet<(i32, Side)> = plan.books.iter().copied().collect();
+    let mut pages = HashMap::new();
+    for &(region, side) in &books {
+        if let Some(count) = engine.cached_pages(region, side).await {
+            pages.insert((region, side), count);
+        }
+    }
+    let pages_of = |region, side| pages.get(&(region, side)).copied();
+    let (refresh, count) = engine.interest_plan(&options.params, &books, pages_of, unix_now());
+    let holds = class_text(class(options.params.limits.cargo));
+    if count == 0 {
+        return Err(format!(
+            "no items of interest are known for holds of {holds}. A scan scores them: --report \
+             without --interest, or the view"
+        ));
+    }
+    if refresh.is_empty() {
+        return Err(format!(
+            "none of the {count} items of interest for holds of {holds} paid in the regions asked \
+             for"
+        ));
+    }
+    let elsewhere = match refresh.elsewhere {
+        0 => String::new(),
+        other => format!(", {other} paid elsewhere"),
+    };
+    eprintln!(
+        "{} of {count} items of interest for holds of {holds}{elsewhere}: {} listings and {} \
+         region books, {} requests, at most {} tokens",
+        refresh.items,
+        refresh.listings.len(),
+        refresh.books.len(),
+        refresh.requests(),
+        2 * refresh.requests()
+    );
+    let (loaded, problems) = engine
+        .load_interest(options.query, plan, &refresh, Freshness::Cached, |_| ())
+        .await
+        .map_err(|unavailable| unavailable.to_string())?;
+    for problem in problems {
+        eprintln!("warning: {problem}");
+    }
+    Ok(loaded)
 }
 
 async fn scan_stats(args: &Args, paths: &Paths, statics: &StaticData) -> Result<(), String> {
@@ -217,10 +309,14 @@ async fn scan_stats(args: &Args, paths: &Paths, statics: &StaticData) -> Result<
         return Err(NOTHING_MATCHES.to_string());
     }
     let started = Instant::now();
-    let books = scan(&client, &wanted, Freshness::Cached, |progress| {
+    let watch = Watch::new(wanted.len());
+    let fetch = scan(&client, &wanted, Freshness::Cached, &watch, |progress| {
         print_progress(statics, &progress, |line| println!("{line}"));
-    })
-    .await;
+    });
+    let books = watch
+        .run(fetch)
+        .await
+        .map_err(|unavailable| unavailable.to_string())?;
     let fetched = started.elapsed();
     let started = Instant::now();
     let snapshot = Snapshot::new(&books, query.structures, statics);

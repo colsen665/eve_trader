@@ -1,7 +1,7 @@
 # 10. Deliver anywhere in a buy order's range
 
 - Status: Accepted. The merging of deals is superseded by 0019
-- Date: 2026-11-30
+- Date: 2026-11-30, updated 2026-12-01
 - Chosen by: user; gate distance on the full graph: plan
 
 ## Context

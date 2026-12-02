@@ -25,6 +25,27 @@ pub(crate) struct State {
     pub names_delay: Duration,
     /// Parts of the targets whose second page is from a time before the first.
     pub mixed: Vec<&'static str>,
+    /// Parts of the targets that ESI fails to answer, as in its daily downtime: with a status of
+    /// 502 or 504, or by dropping the connection for 0.
+    pub down: Vec<(&'static str, u16)>,
+    /// How long those failures take more than an answer.
+    pub down_delay: Duration,
+    /// Parts of the targets whose `Last-Modified` is 204 s before that of the others, as ESI's
+    /// listings of one type were on 2026-12-02.
+    pub older: Vec<&'static str>,
+}
+
+/// What ESI answered during its downtime on 2026-12-02, measured by the user: a 502 for `/status/`
+/// and a 504 for market orders, each with these bodies, with `X-Ratelimit-Used` of 0, and without
+/// the error-limit headers or `Retry-After`.
+pub(crate) fn downtime(status: u16) -> Reply {
+    let body = match status {
+        502 => r#"{"status":502,"error":"Bad Gateway"}"#,
+        _ => r#"{"error":"Timeout contacting tranquility","timeout":10}"#,
+    };
+    Reply::new(status, body)
+        .header("x-esi-cache-status", "MISS")
+        .header("x-ratelimit-used", 0)
 }
 
 pub(crate) struct TestMarket {
@@ -82,6 +103,9 @@ impl TestMarket {
             delay: Duration::ZERO,
             names_delay: Duration::ZERO,
             mixed: Vec::new(),
+            down: Vec::new(),
+            down_delay: Duration::ZERO,
+            older: Vec::new(),
         }));
         let shared = state.clone();
         let server = Server::start(move |request| answer(&shared.lock().unwrap(), request)).await;
@@ -108,8 +132,18 @@ fn answer(state: &State, request: &Request) -> Reply {
         true => state.delay + state.names_delay,
         false => state.delay,
     };
+    if let Some((_, status)) = state.down.iter().find(|(part, _)| target.contains(part)) {
+        return match status {
+            0 => Reply::hang_up(),
+            status => downtime(*status).budget("12000/15m", state.budget),
+        }
+        .delay(delay + state.down_delay);
+    }
+    // ESI's rate-limiting page gives 5 tokens for a 4xx, and 2 for a 2xx.
     if state.refused.iter().any(|part| target.contains(part)) {
-        return Reply::new(400, "refused").delay(delay);
+        return Reply::new(400, "refused")
+            .header("x-ratelimit-used", 5)
+            .delay(delay);
     }
     let reply = if target.starts_with("/universe/names") {
         let ids: Vec<i64> = serde_json::from_str(&request.body).unwrap();
@@ -119,7 +153,12 @@ fn answer(state: &State, request: &Request) -> Reply {
             .collect();
         Reply::new(200, serde_json::json!(names).to_string())
     } else if target.starts_with("/markets/prices") {
-        Reply::new(200, r#"[{"type_id": 1, "average_price": 20.0}]"#)
+        // The route of the average prices has the older error limit, and no budget, as ESI's
+        // answers on 2026-12-02 showed.
+        return Reply::new(200, r#"[{"type_id": 1, "average_price": 20.0}]"#)
+            .header("x-esi-error-limit-remain", 100)
+            .header("x-esi-error-limit-reset", 55)
+            .delay(delay);
     } else {
         let region = target.split('/').nth(2).unwrap().parse::<i32>().unwrap();
         let side = request.query("order_type").unwrap();
@@ -139,13 +178,18 @@ fn answer(state: &State, request: &Request) -> Reply {
         match state.modified {
             Some(at) => {
                 let at = if mixed && later { at - 60 } else { at };
+                let older = state.older.iter().any(|part| target.contains(part));
+                let at = if older { at - 204 } else { at };
                 let time = chrono::DateTime::from_timestamp(at, 0).unwrap();
                 reply.header("last-modified", time.to_rfc2822().replace("+0000", "GMT"))
             }
             None => reply,
         }
     };
-    reply.budget("12000/15m", state.budget).delay(delay)
+    reply
+        .budget("12000/15m", state.budget)
+        .header("x-ratelimit-used", 2)
+        .delay(delay)
 }
 
 fn json(order: &MarketOrder) -> serde_json::Value {

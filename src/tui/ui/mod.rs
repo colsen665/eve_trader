@@ -16,7 +16,7 @@ use super::form::FormKind;
 use super::row::{Results, Row, State};
 use crate::deals::SortKey;
 use crate::deals::steady::BidFilter;
-use crate::esi::{Budget, ClientStats};
+use crate::esi::{Budget, ClientStats, ErrorLimit};
 use crate::format::{age, format_number, short};
 use crate::options::{Field, Settings};
 use crate::static_data::StaticData;
@@ -38,6 +38,8 @@ pub(super) struct Info<'a> {
     pub stats: &'a ClientStats,
     /// What is left of the group that order requests belong to.
     pub orders_budget: Option<Budget>,
+    /// What the order requests said of ESI's older error limit.
+    pub orders_error_limit: ErrorLimit,
     /// In unix seconds.
     pub now: i64,
 }
@@ -255,7 +257,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         (Overlay::Find(text), _, _) => {
             (format!("/{}_", tail(text, width - 2)), Style::new().bold())
         }
-        (_, Some(Job::Recheck), Some((text, false))) => {
+        (_, Some(Job::Recheck | Job::Interest), Some((text, false))) => {
             let (done, total) = app.rechecking;
             (format!("{text}, {done} of {total} in"), Style::new().cyan())
         }
@@ -284,7 +286,8 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
             }
         },
         (_, None, Some(Job::Recheck)) => "Esc stops the re-check  q quits",
-        _ => "f filters v bids s/S sort F flags / find u scan r check e order ? help q quit",
+        (_, None, Some(Job::Interest)) => "Esc stops the fetch  q quits",
+        _ => "f filters v bids s/S sort F flags u scan r check i items e order ? help q quit",
     };
     paragraph(
         frame,

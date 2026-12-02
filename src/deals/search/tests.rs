@@ -1831,7 +1831,7 @@ fn places(setup: &Setup, params: &Params) -> Vec<i64> {
     let mut pairs = index.pairs(&market, &query, params);
     pairs.retain(|pair| index.sources[pair.source as usize].number == 0);
     assert_eq!(pairs.len(), 1);
-    let items = index.items(&market, params, &pairs[0]);
+    let items = index.items(&market, params, &pairs[0], None);
     let places = index.places(&market, params, &pairs[0], &items);
     places.into_iter().collect()
 }
@@ -2318,7 +2318,7 @@ fn every_distinct_set_of_orders_has_a_place_and_no_other_place_is_added() {
         let market = setup.market();
         let index = Index::new(&market, &ends, &params);
         for pair in index.pairs(&market, &query, &params) {
-            let items = index.items(&market, &params, &pair);
+            let items = index.items(&market, &params, &pair, None);
             let found = index.places(&market, &params, &pair, &items);
             let from = index.sources[pair.source as usize].station;
             let system = setup.graph.id(pair.system as usize);
@@ -2366,4 +2366,71 @@ fn every_distinct_set_of_orders_has_a_place_and_no_other_place_is_added() {
     }
     println!("{pairs} pairs, {filled} places, {added} of them added");
     assert!(pairs > 10_000 && added > 100);
+}
+
+/// The orders of one type alone.
+fn only(snapshot: &Snapshot, type_id: i32) -> Snapshot {
+    let mut single = snapshot.clone();
+    single.sells.retain(|&id, _| id == type_id);
+    single.buys.retain(|&id, _| id == type_id);
+    single
+}
+
+#[test]
+fn each_item_alone_has_the_deals_a_search_of_it_alone_finds() {
+    let mut rng = StdRng::seed_from_u64(53);
+    let (mut types, mut count, mut several, mut none, mut merged) = (0, 0, 0, 0, 0);
+    for round in 0..300 {
+        let setup = random_taxes(&mut rng);
+        let query = random_query(&mut rng);
+        let params = Params {
+            hide_flagged: rng.gen_bool(0.3),
+            bids: match rng.gen_bool(0.4) {
+                true => random_filter(&mut rng),
+                false => BidFilter::default(),
+            },
+            ..random_params(&mut rng, round)
+        };
+        let ends = Ends::find(&query, &setup.graph, &setup.statics);
+        let found = super::alone(&setup.market(), &query, &ends, &params);
+        let kinds: BTreeSet<i32> = setup.snapshot.sells.keys().copied().collect();
+        for type_id in kinds {
+            let single = only(&setup.snapshot, type_id);
+            let market = Market {
+                snapshot: &single,
+                ..setup.market()
+            };
+            // Pair by pair, as each item is filled alone. Other places depend on how many pairs
+            // are filled, so in chunks they are compared apart.
+            let expected = search_in_chunks(&market, &query, &ends, &params, 1).deals;
+            let context = || format!("round {round}, type {type_id}");
+            let deals = found.get(&type_id).cloned().unwrap_or_default();
+            assert_eq!(deals, expected, "{}", context());
+            let rows = |deals: Vec<Deal>| -> Vec<Deal> {
+                let without = |deal| Deal {
+                    others: Vec::new(),
+                    ..deal
+                };
+                deals.into_iter().map(without).collect()
+            };
+            let chunked = search(&market, &query, &ends, &params).deals;
+            assert_eq!(rows(deals), rows(chunked), "{}", context());
+            types += 1;
+            count += expected.len();
+            several += usize::from(expected.len() > 1);
+            none += usize::from(expected.is_empty());
+            merged += expected
+                .iter()
+                .filter(|deal| !deal.others.is_empty())
+                .count();
+            for deal in &expected {
+                assert!(deal.lines.iter().all(|line| line.type_id == type_id));
+            }
+        }
+        assert!(found.values().all(|deals| !deals.is_empty()));
+    }
+    println!(
+        "{types} types, {count} deals, {several} with several, {none} with none, {merged} merged"
+    );
+    assert!(types > 1000 && count > 1000 && several > 200 && none > 100 && merged > 100);
 }

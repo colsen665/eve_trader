@@ -1,7 +1,7 @@
 # 8. Three security filters and offline routes
 
 - Status: Accepted
-- Date: 2026-11-30
+- Date: 2026-11-30, updated 2026-12-01
 - Chosen by: user; endpoints exempt from the route floor, Zarzakh exclusion: plan
 
 ## Context

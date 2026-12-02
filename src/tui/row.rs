@@ -8,14 +8,18 @@ use crate::names::StationNames;
 use crate::options::{Options, Settings};
 use crate::report::warnings;
 use rayon::prelude::*;
+use std::collections::BTreeSet;
 
 /// A deal of the list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
     pub deal: Deal,
-    /// The station names, never cut.
+    /// The station names, never cut. Where a name is not known, the system and the ID.
     pub from: String,
     pub to: String,
+    /// Whether the names of the two stations are known.
+    pub from_named: bool,
+    pub to_named: bool,
     pub from_system: String,
     pub to_system: String,
     /// The systems of a route with the fewest jumps, both ends included, with their displayed
@@ -25,6 +29,8 @@ pub struct Row {
     pub items: Vec<String>,
     /// The names of the deal's other delivery places, in their order.
     pub others: Vec<String>,
+    /// The deal's items that are of interest for its hold (ADR 0015).
+    pub of_interest: BTreeSet<i32>,
     /// What the last re-check of it found.
     pub checked: Option<Checked>,
 }
@@ -45,6 +51,8 @@ impl Row {
         Self {
             from: place(deal.from),
             to: place(deal.to),
+            from_named: names.knows(deal.from.location),
+            to_named: names.knows(deal.to.location),
             from_system: system(deal.from.system),
             to_system: system(deal.to.system),
             route: route
@@ -53,9 +61,17 @@ impl Row {
                 .collect(),
             items: item_names(&deal, engine),
             others: deal.others.iter().map(|other| place(other.to)).collect(),
+            of_interest: BTreeSet::new(),
             checked: None,
             deal,
         }
+    }
+
+    /// Marks the items of the deal that are among `types`.
+    fn mark(&mut self, types: &BTreeSet<i32>) {
+        let lines = self.deal.lines.iter();
+        let marked = lines.filter(|line| types.contains(&line.type_id));
+        self.of_interest = marked.map(|line| line.type_id).collect();
     }
 
     /// Looks the names of its places up again.
@@ -63,6 +79,8 @@ impl Row {
         let place = |spot: Spot| names.label(spot.location, spot.system, &engine.statics);
         self.from = place(self.deal.from);
         self.to = place(self.deal.to);
+        self.from_named = names.knows(self.deal.from.location);
+        self.to_named = names.knows(self.deal.to.location);
         let others = self.deal.others.iter();
         self.others = others.map(|other| place(other.to)).collect();
     }
@@ -96,6 +114,9 @@ fn item_name(type_id: i32, engine: &Engine) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Same,
+    /// Nothing changed in the items that were re-checked, and some listings could not be replaced,
+    /// such as one older than the orders here (ADR 0021).
+    Partly,
     Changed,
     /// It is still profitable, and no longer meets the minimum profit or return.
     BelowMinimum,
@@ -120,6 +141,8 @@ pub struct Checked {
     pub changes: Vec<(String, Change)>,
     pub without: Option<Without>,
     pub problems: Vec<String>,
+    /// The items whose every listing was replaced, and the items of the deal before it.
+    pub items: (usize, usize),
     /// What an earlier re-check found, when that was that the figures do not hold and this one
     /// fetched nothing.
     pub earlier: Option<Box<Checked>>,
@@ -159,7 +182,7 @@ impl Row {
         match checked.state {
             State::Filtered | State::Gone => Some(checked),
             State::Failed => checked.earlier.as_deref(),
-            State::Same | State::Changed | State::BelowMinimum => None,
+            State::Same | State::Partly | State::Changed | State::BelowMinimum => None,
         }
     }
 
@@ -179,12 +202,18 @@ impl Row {
         let now = now.or(found.left_out.as_ref().map(|left_out| &left_out.deal));
         let changed = changes(&self.deal, now);
         let params = &options.params;
+        let lines = &self.deal.lines;
+        let whole = lines
+            .iter()
+            .filter(|line| !found.unreplaced.contains(&line.type_id));
+        let items = (whole.count(), lines.len());
         let state = match &found.deal {
             _ if !found.replaced => State::Failed,
             None if found.left_out.is_some() => State::Filtered,
             None => State::Gone,
             Some(deal) if !deal.meets_minimums(params) => State::BelowMinimum,
-            Some(_) if changed.is_empty() => State::Same,
+            Some(_) if changed.is_empty() && found.problems.is_empty() => State::Same,
+            Some(_) if changed.is_empty() => State::Partly,
             Some(_) => State::Changed,
         };
         let mut row = self.clone();
@@ -197,6 +226,7 @@ impl Row {
                 changes: Vec::new(),
                 without: None,
                 problems: found.problems,
+                items,
                 earlier: self.lost().cloned().map(Box::new),
             });
             return row;
@@ -214,6 +244,7 @@ impl Row {
                 .left_out
                 .map(|left_out| Without::new(&left_out, options)),
             problems: found.problems,
+            items,
             earlier: None,
         });
         if let Some(deal) = found.deal {
@@ -223,6 +254,7 @@ impl Row {
                 ..deal
             };
             row.items = item_names(&row.deal, engine);
+            row.mark(&engine.interest_types(params.limits.cargo));
         }
         row
     }
@@ -257,14 +289,20 @@ impl Results {
         now: i64,
     ) -> Self {
         let found = engine.search(loaded, &options.params, now);
+        let types = engine.interest_types(options.params.limits.cargo);
         let rows = found
             .deals
             .into_par_iter()
-            .map(|deal| Row::new(deal, &loaded.query, engine, names))
+            .map(|deal| {
+                let mut row = Row::new(deal, &loaded.query, engine, names);
+                row.mark(&types);
+                row
+            })
             .collect();
         let failed = loaded.books.iter().filter(|book| !book.failed.is_empty());
         let mut warnings = warnings(&loaded.books, &engine.statics);
         warnings.extend(loaded.averages_error.clone());
+        warnings.extend(engine.interest.lock().unwrap().note.clone());
         Self {
             rows,
             settings: settings.clone(),
@@ -315,6 +353,39 @@ mod tests {
         let row = Row::new(deal, &Query::default(), &engine, &names);
         assert_eq!(row.others, ["S1 (station 60000001)"]);
         assert_ne!(row.to, row.others[0]);
+    }
+
+    #[tokio::test]
+    async fn a_row_knows_which_of_its_station_names_are_known() {
+        let client = Arc::new(EsiClient::new(EsiConfig::default()));
+        let dir = scratch_dir("row_named");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("station_names.json"),
+            r#"{"60000001":"Station One"}"#,
+        )
+        .unwrap();
+        let engine = Engine::new(world(&[(1, 0.9, 1)], &[]), client, &dir);
+        let names = engine.names.lock().unwrap();
+        let (known, unknown) = (60_000_001, 60_000_002);
+        let mut deal = row(0).deal;
+        for (from, to) in [(known, unknown), (unknown, known), (known, known)] {
+            deal.from.location = from;
+            deal.to.location = to;
+            let new = Row::new(deal.clone(), &Query::default(), &engine, &names);
+            let mut renamed = row(0);
+            renamed.deal = deal.clone();
+            (renamed.from_named, renamed.to_named) = (to == known, from == known);
+            renamed.rename(&engine, &names);
+            for row in [new, renamed] {
+                let named = (row.from_named, row.to_named);
+                assert_eq!(named, (from == known, to == known), "{from} {to}");
+                assert_eq!(row.from_named, row.from == "Station One");
+                assert_eq!(row.to_named, row.to == "Station One");
+            }
+        }
+        drop(names);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

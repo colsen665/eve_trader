@@ -165,12 +165,19 @@ fn items(row: &Row, width: usize) -> Vec<Styled> {
         }
         format!("{text} {flags:<5}")
     };
+    // A column for the mark of an item of interest, where the deal has one.
+    let marks = !row.of_interest.is_empty();
+    let mark = |type_id: i32| match (marks, row.of_interest.contains(&type_id)) {
+        (false, _) => "",
+        (true, true) => "i ",
+        (true, false) => "  ",
+    };
     let name = row.items.iter().map(|name| name.chars().count()).max();
-    let name = name.unwrap_or(0).max("item".len());
+    let name = name.unwrap_or(0).max("item".len()) + mark(0).len();
     let together = name + widths.iter().map(|width| width + 1).sum::<usize>() + 6 <= width;
     let heads = cells(&COLUMNS.map(str::to_string), "flags");
     let title = match together {
-        true => format!("{:<name$}{heads}", "item"),
+        true => format!("{:<name$}{heads}", format!("{}item", mark(0))),
         false => format!(" {heads}"),
     };
     let mut lines = vec![(title, Style::new().bold())];
@@ -181,10 +188,11 @@ fn items(row: &Row, width: usize) -> Vec<Styled> {
             false => Style::new(),
         };
         let figures = cells(figures, &letters);
+        let item = format!("{}{item}", mark(line.type_id));
         if together {
             lines.push((format!("{item:<name$}{figures}"), style));
         } else {
-            let rows = wrap(item, width, 4);
+            let rows = wrap(&item, width, 4);
             lines.extend(rows.into_iter().map(|row| (row, style)));
             lines.push((format!(" {figures}"), style));
         }
@@ -196,6 +204,7 @@ fn items(row: &Row, width: usize) -> Vec<Styled> {
 pub(super) fn checked_head(checked: &Checked, now: i64) -> Styled {
     let text = match checked.state {
         State::Same => "nothing changed",
+        State::Partly => "nothing changed in the items that could be re-checked",
         State::Changed => "it changed",
         State::BelowMinimum => "it no longer meets the minimum profit or ROI",
         State::Filtered => {
@@ -227,7 +236,7 @@ fn earlier_head(earlier: &Checked, now: i64) -> Styled {
 fn style(state: State) -> Style {
     match state {
         State::Same => Style::new().green(),
-        State::Changed | State::Filtered => Style::new().yellow(),
+        State::Partly | State::Changed | State::Filtered => Style::new().yellow(),
         State::BelowMinimum | State::Gone | State::Failed => Style::new().red(),
     }
 }
@@ -251,6 +260,14 @@ fn checked_entries(checked: &Checked, now: i64) -> Vec<Styled> {
 /// What goes with the first line of a re-check. `when` names the time of what it found.
 fn findings(checked: &Checked, when: &str) -> Vec<Styled> {
     let mut entries: Vec<Styled> = Vec::new();
+    let (whole, of) = checked.items;
+    if checked.state != State::Failed && whole < of {
+        let text = format!(
+            "{whole} of {of} items were re-checked. The others keep the orders that were here, \
+             since a listing of each could not be replaced"
+        );
+        entries.push((text, Style::new().yellow()));
+    }
     let totals = |totals: &[f64; 3]| {
         format!(
             "profit {}, cost {}, {} m3",

@@ -140,6 +140,49 @@ impl Snapshot {
         }
     }
 
+    /// Replaces one side of a region by `book`, which holds all of it. A type that a re-check took
+    /// after the book keeps those orders. What was left out is not counted again.
+    pub fn replace_book(&mut self, book: &RegionBook, structures: bool, statics: &StaticData) {
+        let key = (book.region, book.side);
+        let newer: HashSet<i32> = self
+            .rechecked
+            .iter()
+            .filter(|((region, side, _), at)| (*region, *side) == key && Some(**at) > book.as_of)
+            .map(|((_, _, type_id), _)| *type_id)
+            .collect();
+        let left_out = self.left_out.clone();
+        let fresh: HashSet<i64> = book.orders.iter().map(|order| order.order_id).collect();
+        let in_region = |order: &MarketOrder| {
+            let system = statics.system(order.system_id);
+            system.is_some_and(|system| system.region == book.region)
+        };
+        let side = self.side_mut(book.side);
+        for (type_id, orders) in side.iter_mut() {
+            if !newer.contains(type_id) {
+                orders.retain(|order| !in_region(order) && !fresh.contains(&order.order_id));
+            }
+        }
+        let mut seen = HashSet::new();
+        for order in &book.orders {
+            if order.volume_remain > 0
+                && !newer.contains(&order.type_id)
+                && seen.insert(order.order_id)
+            {
+                self.admit(order, book.side, structures, statics);
+            }
+        }
+        self.left_out = left_out;
+        let side = self.side_mut(book.side);
+        side.retain(|_, orders| !orders.is_empty());
+        side.values_mut().for_each(|orders| sort(orders, book.side));
+        self.rechecked.retain(|&(region, side, type_id), _| {
+            (region, side) != key || newer.contains(&type_id)
+        });
+        if let Some(as_of) = book.as_of {
+            self.as_of.insert(key, as_of);
+        }
+    }
+
     /// When ESI took the orders of a type in one book.
     pub fn taken(&self, region: i32, side: Side, type_id: i32) -> Option<i64> {
         let rechecked = self.rechecked.get(&(region, side, type_id));
@@ -327,6 +370,46 @@ mod tests {
         snapshot.sells.get_mut(&1).unwrap().push(lost);
         snapshot.replace_type(&book(Side::Sell, vec![lost]), 1, false, &statics);
         assert_eq!(ids(snapshot.sells.get(&1)), [6, 3]);
+    }
+
+    #[test]
+    fn a_whole_book_keeps_only_what_was_re_checked_after_it() {
+        let (mut snapshot, statics) = two_regions();
+        let mut fresh = book(Side::Sell, vec![with(9, 1, 60_000_001, 7.0)]);
+        fresh.as_of = Some(50);
+        snapshot.replace_type(&fresh, 1, false, &statics);
+        let mut later = book(Side::Sell, vec![with(8, 2, 60_000_001, 6.0)]);
+        later.as_of = Some(60);
+        snapshot.replace_type(&later, 2, false, &statics);
+        // A book as old as the re-check of type 1, and older than that of type 2.
+        let mut whole = book(
+            Side::Sell,
+            vec![with(11, 1, 60_000_001, 3.0), with(12, 2, 60_000_001, 3.0)],
+        );
+        whole.as_of = Some(50);
+        snapshot.replace_book(&whole, false, &statics);
+        assert_eq!(ids(snapshot.sells.get(&1)), [11, 3], "region 2 stays");
+        assert_eq!(ids(snapshot.sells.get(&2)), [8]);
+        assert_eq!(
+            snapshot.rechecked.keys().copied().collect::<Vec<_>>(),
+            [(1, Side::Sell, 2)]
+        );
+        assert_eq!(snapshot.taken(1, Side::Sell, 1), Some(50));
+        assert_eq!(snapshot.taken(1, Side::Sell, 2), Some(60));
+        assert_eq!(snapshot.as_of[&(1, Side::Sell)], 50);
+    }
+
+    #[test]
+    fn an_order_that_moved_into_a_whole_book_is_not_there_twice() {
+        let (mut snapshot, statics) = two_regions();
+        let lost = MarketOrder {
+            system_id: 99,
+            ..with(6, 1, 60_000_001, 5.0)
+        };
+        snapshot.sells.get_mut(&1).unwrap().push(lost);
+        snapshot.replace_book(&book(Side::Sell, vec![lost]), false, &statics);
+        assert_eq!(ids(snapshot.sells.get(&1)), [6, 3]);
+        assert_eq!(ids(snapshot.sells.get(&2)), Vec::<i64>::new(), "gone");
     }
 
     #[test]

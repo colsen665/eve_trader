@@ -1,0 +1,339 @@
+# eve_trader
+
+eve_trader finds hauls between EVE Online stations that make a profit at the prices on the market
+now. It downloads the market orders of whole regions from ESI, fills a given cargo hold with goods
+bought at one station and sold at another, and ranks the hauls by net profit per jump. It runs as a
+full-screen view in the terminal, or prints a report.
+
+Goods are bought from sell orders at the source and sold into buy orders at the destination, both at
+once. No order is placed, so a haul's figures hold for the orders as they were fetched, and change
+when those orders do.
+
+The design decisions are in [`docs/decisions/`](docs/decisions/), one per file, and the work done and
+left to do is in [`TODO.md`](TODO.md).
+
+## Building
+
+```sh
+cargo build --release
+```
+
+The program is `target/release/eve_trader`. It uses Rust edition 2024 and let chains, so it needs
+Rust 1.88 or newer. That minimum is inferred from the language features, and only a newer toolchain
+was tried.
+
+On its first run the program downloads CCP's static data export, which it gives as about 100 MB, and
+keeps what it needs of it: regions, systems, stargates, NPC stations, and the items with their
+packaged volumes. `--update-static` downloads it again. Nothing updates it otherwise, so an item
+newer than the kept copy is counted as unlisted and left out until then.
+
+## Usage
+
+### The view
+
+```sh
+eve_trader
+eve_trader --cargo 60k --from "The Forge" --to Domain
+```
+
+Without `--report`, `--scan-stats`, `--update-static`, `--clear-cache`, `--version`, or `--help`,
+the program opens the view. It needs a terminal of at least 80 columns and 24 rows.
+
+The view starts with the filter form: the places, the three securities, the hold, the budget, the
+collateral, the most jumps, the minimum profit and return, the Accounting level, and whether player
+structures take part. Enter scans, and the list of hauls follows. The settings are kept for the next
+run, and options given on the command line go over them.
+
+The list has one row per haul: where it starts and ends, its jumps, the lowest security of its
+route with its ends included (`sec`), its volume, cost, profit, profit per jump, return, flags, and
+the age of the oldest orders it uses. The details under the list have each item with the price to
+buy up to, the route, the tax where it is not the usual one, and the other stations the same cargo
+can be delivered to.
+
+Keys of the list, which `?` also shows:
+
+| Key | What it does |
+| --- | --- |
+| `f` | The filter form: what is fetched and carried. With the same places, securities, jumps, and structures it searches what is in memory, and otherwise it scans |
+| `v` | The display form: the bid filters and how many hauls are listed. It searches what is in memory, and fetches only the destination's sell orders when a filter compares with them |
+| `u` | Scan again with the settings on screen, asking ESI about every page |
+| `r` | Re-check the selected haul: fetch only its items, and show what changed |
+| `i` | Fetch only the items of interest of the hold, by item or by whole region where that costs fewer tokens, and search again in memory |
+| `e` | The selected haul's items as lines to import into the game's multibuy window. There, `c` sends them to the clipboard |
+| `c`, `C` | Send the selected haul's source station name to the clipboard, and with `C` its destination station name |
+| `Esc` | Stop a scan, a re-check, or `i` |
+| `/` | Look for a station, system, or item. `n` goes to the next match and `N` to the one before |
+| `s` | The next sort: profit per jump, profit, return, profit per m³. It searches again in memory |
+| `S` | Turn the list round |
+| `F` | Leave flagged orders and items out of every cargo, or let them in again |
+| `w` | The warnings in full, and the log |
+| `Tab`, `Shift-Tab` | To the other pane |
+| `Up`, `Down`, `j`, `k` | Move in the pane |
+| `PgUp`, `PgDn` | Move a page |
+| `Home`, `End` | Go to the first or the last row of the pane |
+| `?` | The help |
+| `q`, `Ctrl-C` | Quit |
+
+In a form, `Tab`, `Up`, and `Down` move between the fields, `Enter` runs, `Ctrl-U` clears a field,
+and `Esc` closes the form, or quits from the first one. In the help, the warnings, and the order
+window, `Up`, `Down`, `j`, `k`, `PgUp`, and `PgDn` scroll, `c` sends the lines of the order window,
+and any other key closes it.
+
+After a re-check a mark stands before the row: `=` nothing changed, `~` nothing changed in the items
+that could be re-checked and some could not, `*` it changed, `-` it no longer meets the minimums, `f`
+it is still profitable and the filters leave it out, `x` it is gone, and `!` nothing could be
+fetched. `f` and `x` stay until a re-check can fetch something. A listing that ESI gives older than
+the orders in memory, or that fails, leaves its item with those orders: the status line and the
+details then say how many of the haul's items were re-checked, and `i` how many items it fetched in
+full.
+
+After a scan, `r`, or `i`, the log (`w`) has the tokens that its order requests spent, by ESI's count.
+
+Flags in the list: `P` a bid above 3 times CCP's average price, `1` a single buy order in the region,
+`N` a buy order under an hour old, and `S` a player structure. Flags mark orders that may be bait;
+they do not hide them unless `F` or `--hide-flagged` is used.
+
+The order window of `e` has a line per item: its name, a tab, and the units. Beside each line on
+screen is the price to buy up to, which is not sent: the game ignores pasted prices, so the prices
+are compared by hand in the multibuy window before buying. `c` sends the lines with the terminal's
+clipboard sequence (OSC 52). Whether the terminal passes it on cannot be seen by the program. In
+tmux it needs `set -s set-clipboard on`.
+
+In the list, `c` and `C` send a station's whole name alone, with no line break, in the same way, to
+paste into the game's search. A name that is not known yet, or that of a structure, is not sent, and
+the status line at the bottom says why. The other stations a cargo can be delivered to are not sent.
+
+### The report
+
+```sh
+eve_trader --report --cargo 60k
+eve_trader --report --cargo 60k --from "The Forge" --to Domain --sort profit --depth 20
+eve_trader --report --cargo 60k --interest
+```
+
+`--report` scans with the given options and prints the best hauls to standard output, with the
+progress of the scan on standard error. `--cargo` is needed. Like a scan in the view, it scores the
+items of interest afterwards. Standard error also has the tokens the order requests spent, by ESI's
+count, as with `--interest`.
+
+`--interest` with `--report` fetches only the items of interest for the hold's size instead of whole
+regions, by item or by whole region where that costs fewer tokens, and prints the report. A book
+fetched whole brings every item in it, so the report can have items that are not of interest. It
+ends with an error when no items of interest are known for holds of that size. A scan without
+`--interest` finds them.
+
+Items of interest are kept per size of hold, by powers of 2 in m³: 60,000 m³ is among holds of
+32,768 to 65,535 m³. An item's score is the mean profit per jump of its 3 best hauls alone in the
+hold, the 100 best items are kept, and scores halve every 7 days. A scan scores again what its
+settings could have found, and only a scan finds new items. In the view's details an item of
+interest has an `i` before its name.
+
+`--scan-stats` scans and prints what it fetched and what it cost, without searching.
+
+### Options
+
+| Option | What it sets |
+| --- | --- |
+| `--from PLACE` | Where to buy: `any`, a region, or a system. `region:` or `system:` before a name that is both. `any` by default |
+| `--to PLACE` | Where to sell, in the same form. `any` by default |
+| `--from-security RANGE` | Security where goods are bought: `0.5`, `0.5..0.7`, `0.5..`, `..0.7`, or `any`. `0.5..` by default |
+| `--to-security RANGE` | Security where goods are sold, in the same form. `0.5..` by default |
+| `--route-security LEVEL` | The lowest security passed through between the two ends, or `any`. `0.5` by default |
+| `--max-jumps N` | The most jumps between the two ends. No limit by default |
+| `--structures` | Include player structures, flagged |
+| `--cargo M3` | The hold's size, such as `60k` |
+| `--budget ISK` | The most the goods may cost, such as `2B`. No limit by default |
+| `--collateral ISK` | The most the goods may sell for, before tax. No limit by default |
+| `--min-profit ISK` | The least profit of a haul. `1M` by default, and `0` for none |
+| `--min-roi PERCENT` | The least profit in percent of the cost. None by default |
+| `--accounting LEVEL` | The Accounting skill, 0 to 5, for the sales tax. 0 by default |
+| `--skip-bids N` | Price each item as if its N best bids did not exist |
+| `--min-bids N` | The least buy orders within 10% of an item's best bid |
+| `--min-volume UNITS` | The least units on the buy orders within 10% of an item's best bid |
+| `--max-spread PERCENT` | The most the lowest ask may be above the best bid, in percent of the bid |
+| `--min-imbalance PERCENT` | The least units bid less units offered, each within 10% of the best, from -100 to 100 |
+| `--hide-flagged` | Leave flagged orders and items out of every cargo |
+| `--sort KEY` | `jump`, `profit`, `roi`, or `m3`. `jump` by default |
+| `--depth N` | How many hauls to list. 10 by default, at most 1000 |
+| `--report` | Scan, and print the best hauls |
+| `--interest` | With `--report`: fetch only the items of interest |
+| `--scan-stats` | Scan, and print what was fetched and what it cost |
+| `--update-static` | Download the static data again. Alone, print what it holds |
+| `--clear-cache` | Delete the cached ESI responses, and nothing else |
+| `--cache-dir DIR` | Keep the cached ESI responses in `DIR` |
+| `--cache-minutes N` | Use cached responses up to N minutes past their expiry. 0 by default |
+| `--expire` | Ask ESI even when a cached response is current |
+| `--max-inflight N` | Requests sent at once. 4 by default, at most 64 |
+| `--verbose` | Log to standard error, and print where files are kept |
+| `--version` | Print the version |
+| `--help` | Print the help |
+
+Amounts take `k`, `M`, `B`, and `T`, such as `1.5M`. The bid filters, from `--skip-bids` to `--min-imbalance`, are off
+unless set. They leave an item's best bid out of its price until the bids behind it pass, and never
+look at what is bought. A buy order lasting over 90 days is taken to be an NPC's that stays, which
+is **unverified**, and is not left out. `--max-spread` and `--min-imbalance` also fetch the destination's sell orders.
+
+A displayed security rounds as the game shows it, so a system of 0.45 passes a floor of 0.5.
+
+### Files
+
+The program keeps its files in the platform's directories for an application named `eve_trader`.
+`--verbose` prints them.
+
+| | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Cache | `$XDG_CACHE_HOME/eve_trader`, or `~/.cache/eve_trader` | `~/Library/Caches/eve_trader` | `%LOCALAPPDATA%\eve_trader\cache` |
+| Data | `$XDG_DATA_HOME/eve_trader`, or `~/.local/share/eve_trader` | `~/Library/Application Support/eve_trader` | `%LOCALAPPDATA%\eve_trader\data` |
+| Configuration | `$XDG_CONFIG_HOME/eve_trader`, or `~/.config/eve_trader` | `~/Library/Application Support/eve_trader` | `%APPDATA%\eve_trader\config` |
+
+The Linux paths were printed by the program. Those of macOS and Windows are read from the
+`directories` crate that the program uses, and were not tried on those systems. On Linux an
+`XDG_*_HOME` that is not an absolute path is ignored, and the default under the home directory is
+used.
+
+- The cache holds ESI's responses, one gzipped file per URL. A file that has not been rewritten for
+  7 days is deleted at startup. `--cache-dir` moves the cache alone.
+- The data directory holds `static_data.json`, what is kept of the static data; `station_names.json`,
+  the names of stations as ESI gives them, kept for good; and `interest.json`, the items of
+  interest. A damaged or older `interest.json` is replaced by the next scan, and one of a newer
+  version is left as it is.
+- The configuration directory holds `settings.json`, the view's settings.
+
+## How hauls are found
+
+- A haul is one source station, one delivery station, and the mix of items that fills the hold within
+  the limits: the hold's m³, the budget, the collateral, and the minimum profit and return. Volumes
+  are packaged volumes.
+- The hold is filled greedily, under several weightings of m³, cost, and sale value, and with each
+  item alone, and the most profitable result is kept. It is never worse than the best single item,
+  and it is not guaranteed to be the best mix.
+- A buy order with a range can be filled at any NPC station within it, so every station that passes
+  the destination's filter is a possible delivery place. A bid's minimum volume always applies.
+- Routes are found from the static data's stargates, with the fewest jumps over systems that meet the
+  route's security. A haul within one system counts as 1 jump. Zarzakh is never passed through.
+- Hauls from the same source station that earn at least 80% of their profit from items sold at the
+  same prices are one row, with the others listed as other delivery places.
+- The search bounds what each pair of systems can earn, and fills pairs from the highest bound down
+  until none can beat the last listed haul. A test compares it with filling every pair.
+- The sales tax is `0.075 x (1 - 0.11 x Accounting level)`. At Amarr VIII (Oris) - Emperor Family
+  Academy it is half of that before 2027-05-10, by CCP's notes. There is no broker's fee, since no
+  order is placed.
+
+## Limitations
+
+- Jumps are not time. Warp distances, align times, and docking are left out, and so is the way to the
+  source, since the ship's position is not known.
+- Only one pickup and one delivery: collecting from several stations on a route, and round trips, are
+  not found.
+- Orders placed at the destination are not considered, only those already on the market.
+- Wormholes, jump bridges, and jump drives are not used for routes.
+- Player structures are left out unless `--structures` is given. Without a login their names, and
+  whether one can dock there, are not known.
+- The thresholds of the flags were chosen without data.
+- Types that the static data does not publish, mostly expired boosters and placeholder blueprints,
+  are left out, and their orders are counted.
+- Data in one list can have different ages after `r` or `i`. A haul shows the age of the oldest orders
+  it uses. A partial fetch does not find new items.
+- A scan of every region uses several hundred MB of memory: from 376 MB for the scan alone to 680 MB
+  with the search, as measured on 2026-11-30 and 2026-12-01. During `u` two scans are in memory at
+  once, and its peak was about 1.05 GB on 2026-12-02.
+- EVE has a daily downtime that starts at 11:00 UTC. In the one of 2026-12-02, ESI answered market
+  requests with server errors (504). When ESI answers none of the first pages of a scan, `u`, `r`,
+  `i`, `--report`, or `--interest`, and 2 of them have failed after their retries, the job stops,
+  changes nothing, and says that ESI looks unavailable, naming the downtime from 11:00 to 11:30 UTC.
+  At about 10 s an attempt, as ESI took in the downtime of 2026-12-02, that is about 75 s, by
+  estimate. When ESI goes down partway through a job, every page that is left goes through its
+  retries.
+
+### Unverified
+
+These are assumptions the results depend on that have not been checked in the game or against ESI.
+`TODO.md` lists them with what is known so far.
+
+- The sales tax at Accounting levels other than 5. Level 5 was checked in game. The others are from
+  sources dated 2025, and are **unverified**.
+- That an immediate sale in Exordium pays no "Safety tax". It is not modelled, and is **unverified**.
+- The half tax at Amarr VIII (Oris) - Emperor Family Academy, its end on 2027-05-10, which is
+  inferred from the release date, and that the half multiplies the tax of the Accounting level: all
+  taken from CCP's text and **unverified**.
+- That the tax of the delivery station applies when a bid placed elsewhere is filled there, and not
+  that of the station where it was placed: **unverified**.
+- That buy orders lasting over 90 days are NPC orders that stay available: **unverified**. The bid
+  filters never leave them out.
+- Whether a buy order's range in jumps counts a path through another region: **unverified**. The
+  program counts the gate distance on the full stargate graph, limited to the order's region.
+- Whether a ranged buy order placed in a structure can be filled from an NPC station: **unverified**.
+- Whether an unpublished item with orders can be bought: **unverified**, and such items are left out.
+- That the game imports lines whose names have letters outside ASCII or a no-break space:
+  **unverified**. Lines with a tab, sent from a terminal outside tmux, were imported in game.
+- That the game's search finds a station by a name with characters outside ASCII that `c` or `C`
+  sends: **unverified**. It found the names sent from a terminal outside tmux, except names with a
+  `(`, such as `Amarr VIII (Oris) - Emperor Family Academy`. Typing the start of such a name, up to
+  before the `(`, finds the station among other matches.
+- What `u`, `r`, `i`, and `--interest` cost against ESI in tokens: **unverified**. They were run live
+  on 2026-12-02, when their tokens could only be inferred from the cache files. The sum of what ESI
+  says each response cost, which the log and standard error now have, was tried only against a
+  local stand-in for ESI. That day a listing of one type had one page each time, 25 of 116 listings
+  of `r` were older than the region's book in memory, by up to 204 s, and `u` peaked at about
+  1.05 GB.
+- The pacing line of the progress view for a plan over the budget, and the error-limit line as it now
+  stands, showing only what the order requests send: **unverified** in a live scan. The budget and
+  refetch lines were seen live on 2026-12-02.
+- What ESI answers during the daily downtime, beyond the 502 and 504 seen once on 2026-12-02, and
+  whether those errors count toward ESI's error limit: **unverified**.
+
+## ESI use
+
+The program reads the public, unauthenticated market routes of ESI, CCP's API for EVE Online, at
+`https://esi.evetech.net`. Its documentation is at
+<https://developers.eveonline.com/docs/services/esi/overview/>.
+
+- **Whole regions.** A scan downloads the market orders of whole regions,
+  `GET /markets/{region_id}/orders/` with `order_type=sell` where goods can be bought and `buy` where
+  they can be sold, page by page. It reads every first page before the rest, so the number of pages
+  and the most tokens it can cost are known before the rest is fetched. Pages are fetched in parallel,
+  up to `--max-inflight` at once. When a region's pages come from different snapshots of ESI, those
+  that differ are fetched again once and the orders are deduplicated by ID. A region with a page that
+  failed is reported as incomplete.
+- **Listings by type.** `r`, `i`, and `--interest` ask for single items, the same route with
+  `type_id`, in the regions where they are bought and sold. `i` and `--interest` fetch a region whole
+  where its pages are known and fewer than the listings it would take, counting a listing as one
+  page. A listing that failed, comes from mixed snapshots, is older than what is in memory, or has no
+  age replaces nothing.
+- **Other requests.** CCP's average prices, `GET /markets/prices/`, one request for all items, for the
+  flags; and station names, `POST /universe/names/`, which are kept on disk for good.
+- **Token budget.** ESI limits requests by tokens per rate-limit group and window, counted per address
+  for routes without a login, as its
+  [rate-limiting documentation](https://developers.eveonline.com/docs/services/esi/rate-limiting/)
+  describes. Any other program at the same address draws on the same budget. The program reads the
+  budget from the `X-Ratelimit-*` headers, shows what is left during a scan, and says when a scan
+  needs more than is left. Once under a tenth of a group's budget is left, its requests are spaced
+  out at the window's rate. A scan is planned at 2 tokens a page: a response with a body costs 2 and
+  one that has not changed costs 1. On 2026-11-30 ESI gave its `market-order` group 12,000 tokens per
+  15 minutes, and a scan of every region with every security filter open fetched 1,617 pages for
+  3,255 tokens. The program sums `X-Ratelimit-Used`, which ESI gives as the tokens a response cost,
+  over the order requests of each scan, `r`, and `i`, and writes the total to the log, and to
+  standard error for `--report` and `--interest`.
+- **Errors.** A 429 holds every request for the time ESI gives. ESI's older error limit was seen only
+  on the average prices, not on the order requests, whose rate-limit headers exclude it by ESI's
+  documentation. When it says no errors are left, every request is held until it resets. So, by
+  inference from those, only the request for the average prices, which a scan makes after its books,
+  can start that hold. The progress view shows the error limit of the order requests alone, and
+  says when they send none. Dropped connections and server errors are retried up to 5 times, with a
+  growing wait, and the request keeps its place among those in flight while it waits. When 2 of a
+  job's first pages have failed so, before any was answered, the job stops: ESI looks unavailable,
+  as in its daily downtime. A 404 ends a region's pages from page 2 on, and on page 1 is an error.
+- **Caching.** Every GET response is kept on disk with its `ETag`, `Last-Modified`, page count, and
+  expiry. A response that is still current answers without asking ESI, unless `--expire` is given,
+  and `--cache-minutes` extends that past the expiry. An expired one is revalidated with
+  `If-None-Match`, so an unchanged page comes back as a 304. The filter form and `--report` take
+  current responses from the cache; `u`, `r`, and `i` ask ESI about every page and listing.
+- **User-Agent.** Requests to ESI and the static data download send `eve_trader/<version>`, without a
+  contact. ESI asks clients for one; the repository's address is to be added when the project is
+  published (ADR 0017).
+- **Static data.** The export is downloaded from CCP at
+  <https://developers.eveonline.com/static-data/eve-online-static-data-latest-jsonl.zip>.
+
+## Licence
+
+MIT or Apache-2.0, at your option. See `LICENSE-MIT` and `LICENSE-APACHE`.

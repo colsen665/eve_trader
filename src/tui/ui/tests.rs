@@ -8,10 +8,11 @@ use crate::esi::markets::Side;
 use crate::graph::tests::world;
 use crate::market::fetch::Progress;
 use crate::options::Options;
+use crate::tui::app::Action;
 use crate::tui::form::Form;
 use crate::tui::row::{Checked, Without};
-use crate::tui::test_support::{NOW, app, checked, key, letter, line, row, settings};
-use crossterm::event::KeyCode;
+use crate::tui::test_support::{NOW, app, checked, control, key, letter, line, row, settings};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -19,7 +20,6 @@ fn stats() -> ClientStats {
     ClientStats {
         in_flight: 4,
         waiting: 30,
-        errors_left: Some((98, 41)),
         retries: 2,
         ..ClientStats::default()
     }
@@ -34,7 +34,11 @@ fn screen(app: &App, width: u16, height: u16) -> (Vec<String>, Layout) {
         limit: 12_000,
         window: "15m".to_string(),
     };
-    screen_with(app, width, height, &statics, &stats(), Some(budget))
+    let limit = ErrorLimit::Left {
+        errors: 98,
+        resets_in: 41,
+    };
+    screen_with(app, width, height, &statics, &stats(), Some(budget), limit)
 }
 
 fn screen_with(
@@ -44,11 +48,13 @@ fn screen_with(
     statics: &StaticData,
     stats: &ClientStats,
     orders_budget: Option<Budget>,
+    orders_error_limit: ErrorLimit,
 ) -> (Vec<String>, Layout) {
     let info = Info {
         statics,
         stats,
         orders_budget,
+        orders_error_limit,
         now: NOW,
     };
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -348,6 +354,7 @@ fn the_selected_deal_is_on_screen_and_marked() {
         statics: &statics,
         stats: &stats(),
         orders_budget: None,
+        orders_error_limit: ErrorLimit::Unanswered,
         now: NOW,
     };
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
@@ -699,9 +706,54 @@ fn a_haul_kept_below_the_minimums_by_a_filter_says_so() {
 }
 
 #[test]
+fn the_details_say_how_many_items_were_rechecked_when_not_all() {
+    let partly = "1 of 2 items were re-checked. The others keep the orders that were here, since a \
+                  listing of each could not be replaced";
+    for state in [
+        State::Partly,
+        State::Changed,
+        State::BelowMinimum,
+        State::Gone,
+    ] {
+        let mut view = row(0);
+        view.checked = Some(Checked {
+            items: (1, 2),
+            problems: vec!["T2: the buy orders in R2 are older than those here".to_string()],
+            ..checked(state)
+        });
+        let text = all_details(&view, 80);
+        has(&text, partly);
+        has(&text, "! T2: the buy orders in R2 are older");
+        let lines = details::lines(&view, 80, NOW);
+        let line = lines
+            .iter()
+            .find(|(text, _)| text.starts_with("1 of 2"))
+            .unwrap();
+        assert_eq!(line.1, Style::new().yellow(), "{state:?}");
+    }
+    for (state, items) in [(State::Same, (2, 2)), (State::Failed, (0, 2))] {
+        let mut view = row(0);
+        view.checked = Some(Checked {
+            items,
+            ..checked(state)
+        });
+        has_not(&all_details(&view, 80), "items were re-checked");
+    }
+    let mut view = row(0);
+    view.checked = Some(checked(State::Partly));
+    let head = details::checked_head(view.checked.as_ref().unwrap(), NOW);
+    assert_eq!(head.1, Style::new().yellow().bold());
+}
+
+#[test]
 fn every_outcome_of_a_recheck_is_told_apart() {
     let cases = [
         (State::Same, "nothing changed", "= "),
+        (
+            State::Partly,
+            "nothing changed in the items that could be re-checked",
+            "~ ",
+        ),
         (State::Changed, "it changed", "* "),
         (State::BelowMinimum, "no longer meets the minimum", "- "),
         (
@@ -877,6 +929,11 @@ fn a_scan_shows_its_pages_tokens_budget_and_errors() {
         side: Side::Sell,
         pages: 3,
     }));
+    app.on_step(Step::Scan(Progress::Again {
+        region: 1,
+        side: Side::Buy,
+        pages: 1,
+    }));
     app.push_log("[RATE LIMIT] holding requests for 60s".to_string());
     for (width, height) in SIZES {
         let shown = text(&app, width, height);
@@ -898,6 +955,10 @@ fn a_scan_shows_its_pages_tokens_budget_and_errors() {
         has(
             &shown,
             "Refetch R1 sell: 3 pages are from an older snapshot, fetching them again",
+        );
+        has(
+            &shown,
+            "Refetch R1 buy: 1 page is from an older snapshot, fetching it again",
         );
         has(&shown, "holding requests for 60s");
         has(&shown, "Esc stops");
@@ -926,10 +987,11 @@ fn a_scan_that_has_to_be_paced_says_so() {
     };
     let statics = StaticData::default();
     let stats = ClientStats::default();
-    let show = |budget| {
-        let (rows, _) = screen_with(&app, 80, 24, &statics, &stats, budget);
+    let show_with = |budget, limit| {
+        let (rows, _) = screen_with(&app, 80, 24, &statics, &stats, budget, limit);
         rows.join("\n")
     };
+    let show = |budget| show_with(budget, ErrorLimit::Unanswered);
     has(&show(Some(low.clone())), "requests are spaced out");
     has_not(
         &show(Some(Budget {
@@ -940,7 +1002,20 @@ fn a_scan_that_has_to_be_paced_says_so() {
     );
     let unknown = show(None);
     has(&unknown, "Budget ESI has not said yet");
-    has(&unknown, "Error limit ESI has not said");
+    has(
+        &unknown,
+        "Error limit Not known until an order request is answered",
+    );
+    let none = show_with(None, ErrorLimit::NotSent);
+    has(&none, "Error limit ESI sends none with the order requests");
+    let few = ErrorLimit::Left {
+        errors: 19,
+        resets_in: 30,
+    };
+    has(
+        &show_with(None, few),
+        "Error limit 19 errors left, the window resets in 30 s",
+    );
 }
 
 #[test]
@@ -991,21 +1066,28 @@ fn the_help_has_every_key_and_the_flags() {
         "v bids",
         "u scan",
         "r re-check",
+        "i fetch only the items of interest of the hold, each alone or its whole region",
         "e the selected deal's items as lines to import in multibuy. There, c sends them",
-        "Esc stop",
+        "Esc stop a scan, a re-check, or i",
+        "An item marked i in the details is of interest",
+        "scores halve every 7 days. Only a scan finds new ones.",
         "s next sort",
         "S turn",
         "F leave flagged",
         "/ look",
         "n, N next",
         "w the warnings",
-        "Tab to the other",
+        "Tab, Shift-Tab to the other",
         "Up, Down, j, k",
-        "PgUp, PgDn",
+        "PgUp, PgDn move a page",
+        "Home, End go to the first or the last row of the pane",
+        "? this help",
         "q, Ctrl-C quit",
         "not guaranteed to be the best mix",
         "S: a player structure.",
         "x it is gone",
+        "= nothing changed, ~ nothing changed in the items that could be re-checked and some \
+         could not, * it changed",
         "! nothing could be fetched. f and x stay until a re-check can fetch something.",
         "f it is still profitable and your filters leave it out",
     ] {
@@ -1016,7 +1098,7 @@ fn the_help_has_every_key_and_the_flags() {
 #[test]
 fn the_footer_has_the_status_and_the_keys() {
     let mut app = app(3);
-    let keys = "f filters v bids s/S sort F flags / find u scan r check e order ? help q quit";
+    let keys = "f filters v bids s/S sort F flags u scan r check i items e order ? help q quit";
     let shown = text(&app, 80, 24);
     has(&shown, "found");
     has(&shown, keys);
@@ -1029,6 +1111,47 @@ fn the_footer_has_the_status_and_the_keys() {
     has(&text(&app, 80, 24), "Re-checking 2 items, 0 of 4 in");
     app.rechecking.0 = 3;
     has(&text(&app, 80, 24), "Re-checking 2 items, 3 of 4 in");
+    has(&text(&app, 80, 24), "Esc stops the re-check q quits");
+    app.job = None;
+    app.started(
+        Job::Interest,
+        "Fetching 9 items of interest".to_string(),
+        12,
+    );
+    app.rechecking.0 = 5;
+    has(
+        &text(&app, 80, 24),
+        "Fetching 9 items of interest, 5 of 12 in",
+    );
+    has(&text(&app, 80, 24), "Esc stops the fetch q quits");
+}
+
+#[test]
+fn an_item_of_interest_is_marked_in_the_details_and_no_column_is_added_without_one() {
+    let mut view = row(0);
+    let starts = |text: &str, part: &str| text.lines().any(|row| row.starts_with(part));
+    let plain = all_details(&view, 120);
+    assert!(starts(&plain, "item ") && starts(&plain, "First Item 0 "));
+    view.of_interest.insert(2);
+    let wide = all_details(&view, 120);
+    for part in ["  item ", "  First Item 0 ", "i Second Item 0 "] {
+        assert!(
+            starts(&wide, part),
+            "no row starts with '{part}' in:\n{wide}"
+        );
+    }
+    // The figures stay under their heads.
+    let head = wide.lines().find(|row| row.contains("buy up to")).unwrap();
+    let end = head.find("units").unwrap() + "units".len();
+    for row in wide.lines().filter(|row| row.contains("1,234 ")) {
+        assert_eq!(&row[end - 5..end], "1,234", "{row}");
+    }
+    // Where names have rows of their own, the mark is on the first.
+    long_names(&mut view);
+    view.of_interest = [view.deal.lines[0].type_id].into();
+    let narrow = all_details(&view, 80);
+    let name = &view.items[0];
+    assert!(starts(&narrow, &format!("i {}", &name[..20])), "{narrow}");
 }
 
 #[test]
@@ -1452,6 +1575,7 @@ fn listed(app: &App, width: u16, height: u16) -> Vec<(String, Style)> {
         statics: &statics,
         stats: &stats(),
         orders_budget: None,
+        orders_error_limit: ErrorLimit::Unanswered,
         now: NOW,
     };
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -1522,5 +1646,83 @@ fn a_deal_that_was_gone_fits_on_screen_with_its_last_answer() {
             has_not(&shown, "as it was:");
             has_not(&shown, "Now:");
         }
+    }
+}
+
+/// A key of the help as the view gets it.
+fn help_key(name: &str) -> KeyEvent {
+    let code = match name {
+        "Ctrl-C" => return control('c'),
+        "Esc" => KeyCode::Esc,
+        "Tab" => KeyCode::Tab,
+        "Shift-Tab" => KeyCode::BackTab,
+        "Up" => KeyCode::Up,
+        "Down" => KeyCode::Down,
+        "PgUp" => KeyCode::PageUp,
+        "PgDn" => KeyCode::PageDown,
+        "Home" => KeyCode::Home,
+        "End" => KeyCode::End,
+        _ if name.chars().count() == 1 => KeyCode::Char(name.chars().next().unwrap()),
+        _ => panic!("the help names a key '{name}' that this test does not know"),
+    };
+    key(code)
+}
+
+/// Whether a key does anything in the list: it asks for something, or it changes the state, with
+/// nothing running or while a re-check runs.
+fn does_something(event: KeyEvent) -> bool {
+    let idle = app(30);
+    let mut rechecking = app(30);
+    rechecking.started(Job::Recheck, String::new(), 2);
+    [idle, rechecking].into_iter().any(|mut app| {
+        app.selected = 10;
+        // Any key clears the status line.
+        app.status = None;
+        let before = format!("{app:?}");
+        let action = app.on_key(event);
+        action != Action::None || format!("{app:?}") != before
+    })
+}
+
+#[test]
+fn the_help_names_the_keys_the_list_handles_and_no_others() {
+    let named: Vec<KeyEvent> = popups::KEYS
+        .iter()
+        .flat_map(|(keys, _)| keys.split(", "))
+        .map(help_key)
+        .collect();
+    let mut candidates: Vec<KeyEvent> = (' '..='~').map(letter).collect();
+    candidates.extend((' '..='~').map(control));
+    candidates.extend((1..=12).map(|number| key(KeyCode::F(number))));
+    candidates.extend(
+        [
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Tab,
+            KeyCode::BackTab,
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Insert,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+        ]
+        .map(key),
+    );
+    for event in &named {
+        assert!(candidates.contains(event), "{event:?} is not tried");
+    }
+    for event in candidates {
+        let in_help = named.contains(&event);
+        assert_eq!(
+            does_something(event),
+            in_help,
+            "{event:?}, in the help: {in_help}"
+        );
     }
 }

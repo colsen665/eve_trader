@@ -1,6 +1,6 @@
 use super::*;
 use crate::tui::row::State;
-use crate::tui::test_support::{app, checked, control, key, letter, results, row};
+use crate::tui::test_support::{app, checked, control, key, letter, results, row, settings};
 use crossterm::event::KeyEventState;
 
 fn press(app: &mut App, letters: &str) -> Vec<Action> {
@@ -306,6 +306,46 @@ fn a_running_recheck_lets_the_list_be_read_and_nothing_else_be_started() {
 }
 
 #[test]
+fn i_fetches_the_items_of_interest_and_nothing_else_starts_while_it_runs() {
+    let mut app = app(3);
+    assert_eq!(press(&mut app, "i"), [Action::Interest]);
+    app.started(Job::Interest, "Fetching 5 items of interest".to_string(), 9);
+    assert!(!app.shows_progress());
+    assert_eq!(app.rechecking, (0, 9));
+    assert_eq!(
+        app.status,
+        Some(("Fetching 5 items of interest".to_string(), false))
+    );
+    for busy in "surfFvi".chars() {
+        assert_eq!(press(&mut app, &busy.to_string()), [], "{busy}");
+        let said = &app.status.as_ref().unwrap().0;
+        assert_eq!(
+            said,
+            "The items of interest are being fetched. Esc stops it"
+        );
+        assert!(app.form.is_none());
+    }
+    assert_eq!(app.settings, results(3).settings, "s and F changed nothing");
+    press(&mut app, "j");
+    assert_eq!(app.selected, 1, "the list can be read");
+    assert_eq!(app.on_key(key(KeyCode::Esc)), Action::Cancel);
+    // Nothing else is started by i while another job runs.
+    app.stopped("Stopped".to_string(), false);
+    app.started(Job::Recheck, "Re-checking".to_string(), 4);
+    assert_eq!(press(&mut app, "i"), []);
+    app.job = None;
+    app.started(Job::Search, "Searching".to_string(), 0);
+    assert_eq!(press(&mut app, "i"), []);
+}
+
+#[test]
+fn i_needs_a_list() {
+    let mut app = App::new(settings("60k"));
+    app.form = None;
+    assert_eq!(press(&mut app, "i"), []);
+}
+
+#[test]
 fn a_running_search_can_be_replaced_by_another_only() {
     let mut app = app(3);
     press(&mut app, "s");
@@ -491,7 +531,8 @@ fn an_order_opens_scrolls_sends_and_closes_like_another_popup() {
         assert_eq!(view.overlay, Overlay::Order(None), "nothing is sent yet");
     }
     press(&mut view, "q");
-    assert_eq!(press(&mut view, "c"), [], "only in the window");
+    let names = [Action::SendName(End::From), Action::SendName(End::To)];
+    assert_eq!(press(&mut view, "cC"), names, "the list's own keys");
 }
 
 #[test]
@@ -607,5 +648,53 @@ fn an_order_window_closes_when_its_deal_is_replaced_and_no_other_popup_does() {
         assert_eq!(view.status, Some(("found".to_string(), false)));
         assert_eq!(view.overlay, overlay);
         view.selected = 2;
+    }
+}
+
+#[test]
+fn c_and_shift_c_ask_for_the_station_names_in_the_list_in_either_pane() {
+    let (from, to) = (Action::SendName(End::From), Action::SendName(End::To));
+    let mut view = app(3);
+    assert_eq!(press(&mut view, "cC"), [from, to]);
+    view.on_key(key(KeyCode::Tab));
+    assert_eq!(view.focus, Pane::Details);
+    assert_eq!(press(&mut view, "cC"), [from, to]);
+    // As a terminal reports Shift-C.
+    let shifted = KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT);
+    assert_eq!(view.on_key(shifted), to);
+    for job in [Job::Search, Job::Recheck, Job::Interest] {
+        let mut view = app(3);
+        view.started(job, "Running".to_string(), 4);
+        assert_eq!(press(&mut view, "cC"), [from, to], "{job:?}");
+    }
+    assert_eq!(press(&mut app(0), "cC"), [], "no deal");
+}
+
+#[test]
+fn c_is_still_a_letter_ctrl_c_and_the_send_of_the_order_window() {
+    let mut view = app(3);
+    assert_eq!(view.on_key(control('c')), Action::Quit);
+    press(&mut view, "e");
+    assert_eq!(press(&mut view, "c"), [Action::Send]);
+    assert_eq!(view.on_key(control('c')), Action::Quit);
+    assert_eq!(press(&mut view, "C"), [], "it closes the window");
+    assert_eq!(view.overlay, Overlay::None);
+    for popup in ["?", "w"] {
+        let mut view = app(3);
+        press(&mut view, popup);
+        assert_eq!(press(&mut view, "c"), [], "it closes {popup}");
+        assert_eq!(view.overlay, Overlay::None);
+    }
+    let mut finding = app(3);
+    assert_eq!(press(&mut finding, "/cC"), []);
+    assert_eq!(finding.overlay, Overlay::Find("cC".to_string()));
+    let mut form = app(3);
+    assert_eq!(press(&mut form, "fcC"), []);
+    assert_eq!(form.form.as_ref().unwrap().text(Field::From), "cC");
+    for job in [Job::Scan, Job::Extend] {
+        let mut view = app(3);
+        view.started(job, "Scanning".to_string(), 4);
+        assert_eq!(press(&mut view, "cC"), []);
+        assert_eq!(view.on_key(control('c')), Action::Quit);
     }
 }

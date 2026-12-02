@@ -7,6 +7,7 @@ use super::row::{Results, Row};
 use crate::deals::SortKey;
 use crate::engine::Step;
 use crate::market::fetch::Progress;
+use crate::market::outage::Unavailable;
 use crate::options::{Field, Settings};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::VecDeque;
@@ -27,10 +28,23 @@ pub enum Action {
     Search,
     /// Fetch the selected deal's items again.
     Recheck,
+    /// Fetch the items of interest again, and search.
+    Interest,
     /// Stop what is running.
     Cancel,
     /// Send the lines of the order on screen to the clipboard.
     Send,
+    /// Send the name of the selected deal's station at one end to the clipboard.
+    SendName(End),
+}
+
+/// An end of a deal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// Where the goods are bought.
+    From,
+    /// Where they are sold.
+    To,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +55,9 @@ pub enum Job {
     Extend,
     Search,
     Recheck,
+    /// The items of interest are fetched into what is in memory, which is then searched. The list
+    /// stays on screen until then.
+    Interest,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -113,7 +130,7 @@ pub struct App {
     /// What is running. While a scan or an extension runs, only its progress is on screen.
     pub job: Option<Job>,
     pub scan: Scan,
-    /// How many listings a re-check has, and needs.
+    /// How many requests a re-check or a refresh of the items of interest has answered, and needs.
     pub rechecking: (usize, usize),
     pub overlay: Overlay,
     pub focus: Pane,
@@ -211,7 +228,7 @@ impl App {
                     ..Scan::default()
                 };
             }
-            Job::Recheck => self.rechecking = (0, parts),
+            Job::Recheck | Job::Interest => self.rechecking = (0, parts),
             Job::Search => {}
         }
         if job != Job::Recheck {
@@ -220,7 +237,7 @@ impl App {
         self.overlay = Overlay::None;
         self.job = Some(job);
         self.status = match job {
-            Job::Search | Job::Recheck => Some((title, false)),
+            Job::Search | Job::Recheck | Job::Interest => Some((title, false)),
             Job::Scan | Job::Extend => None,
         };
     }
@@ -286,6 +303,19 @@ impl App {
             Some(_) => {}
             None => self.status = Some((why, problem)),
         }
+    }
+
+    /// What was running stopped since ESI answered none of its first requests (ADR 0026). Nothing
+    /// it fetched is used, as when it is stopped by Esc. The log has all of what is said, and a
+    /// form that started it has it too, since it has room for it. The footer has a short version.
+    pub fn unavailable(&mut self, unavailable: &Unavailable) {
+        let text = format!("{unavailable}. The job was stopped, and nothing was changed");
+        self.push_log(text.clone());
+        let said = match self.applied_form {
+            Some(_) => text,
+            None => unavailable.short(),
+        };
+        self.stopped(said, true);
     }
 
     // Keys.
@@ -409,17 +439,24 @@ impl App {
                 // The same deal stays selected.
                 self.selected = self.rows().len().saturating_sub(1 + self.selected);
             }
-            KeyCode::Esc if self.job == Some(Job::Recheck) => return Action::Cancel,
-            KeyCode::Char('f' | 'v' | 'u' | 'r') if self.job.is_some() => {
+            KeyCode::Esc if self.is_fetching() => return Action::Cancel,
+            KeyCode::Char('f' | 'v' | 'u' | 'r' | 'i') if self.job.is_some() => {
                 self.complain(self.busy());
             }
-            KeyCode::Char('s' | 'F') if self.job == Some(Job::Recheck) => {
+            KeyCode::Char('s' | 'F') if self.is_fetching() => {
                 self.complain(self.busy());
             }
             KeyCode::Char('f') => self.open_form(FormKind::Filters),
             KeyCode::Char('v') => self.open_form(FormKind::Display),
             KeyCode::Char('u') => return Action::Scan,
             KeyCode::Char('r') if self.selected_row().is_some() => return Action::Recheck,
+            KeyCode::Char('c') if self.selected_row().is_some() => {
+                return Action::SendName(End::From);
+            }
+            KeyCode::Char('C') if self.selected_row().is_some() => {
+                return Action::SendName(End::To);
+            }
+            KeyCode::Char('i') => return Action::Interest,
             KeyCode::Char('s') => {
                 let sort = next_sort(&self.settings);
                 self.settings.set(Field::Sort, Some(sort.name()));
@@ -435,9 +472,15 @@ impl App {
         Action::None
     }
 
+    /// Whether a job that fetches runs with the list on screen.
+    fn is_fetching(&self) -> bool {
+        matches!(self.job, Some(Job::Recheck | Job::Interest))
+    }
+
     fn busy(&self) -> &'static str {
         match self.job {
             Some(Job::Recheck) => "A re-check is running. Esc stops it",
+            Some(Job::Interest) => "The items of interest are being fetched. Esc stops it",
             _ => "A search is running",
         }
     }

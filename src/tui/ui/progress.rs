@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::engine::Step;
-use crate::market::fetch::Progress;
+use crate::market::fetch::{Progress, older_pages};
 
 pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App, info: &Info) {
     let block = Block::bordered().title(" Scan ");
@@ -95,13 +95,23 @@ fn entries(app: &App, info: &Info) -> Vec<(&'static str, String, Style)> {
         number(stats.errors)
     );
     entries.push(("Requests", text, plain));
-    entries.push(match stats.errors_left {
-        Some((left, reset)) => (
+    // Only what the order requests say: the average prices have an error limit of their own.
+    entries.push(match info.orders_error_limit {
+        ErrorLimit::Left { errors, resets_in } => (
             "Error limit",
-            format!("{left} errors left, the window resets in {reset} s"),
-            if left < 20 { red } else { plain },
+            format!("{errors} errors left, the window resets in {resets_in} s"),
+            if errors < 20 { red } else { plain },
         ),
-        None => ("Error limit", "ESI has not said".to_string(), plain),
+        ErrorLimit::NotSent => (
+            "Error limit",
+            "ESI sends none with the order requests".to_string(),
+            plain,
+        ),
+        ErrorLimit::Unanswered => (
+            "Error limit",
+            "Not known until an order request is answered".to_string(),
+            plain,
+        ),
     });
     for again in &scan.again {
         if let Progress::Again {
@@ -111,9 +121,10 @@ fn entries(app: &App, info: &Info) -> Vec<(&'static str, String, Style)> {
         } = again
         {
             let text = format!(
-                "{} {}: {pages} pages are from an older snapshot, fetching them again",
+                "{} {}: {}",
                 info.statics.region_name(*region).unwrap_or("?"),
-                side.as_str()
+                side.as_str(),
+                older_pages(*pages)
             );
             entries.push(("Refetch", text, Style::new().yellow()));
         }

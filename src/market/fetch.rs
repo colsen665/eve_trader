@@ -1,5 +1,6 @@
 //! Downloading whole region books (ADR 0003).
 
+use super::outage::Watch;
 use super::snapshot::RegionBook;
 use crate::esi::markets::{MarketOrder, Side, orders_path};
 use crate::esi::{Budget, EsiClient, EsiError, Freshness, Page};
@@ -46,6 +47,14 @@ impl Progress {
     }
 }
 
+/// What is said of a book's `pages` from an older snapshot, which are fetched again.
+pub fn older_pages(pages: usize) -> String {
+    match pages {
+        1 => "1 page is from an older snapshot, fetching it again".to_string(),
+        pages => format!("{pages} pages are from an older snapshot, fetching them again"),
+    }
+}
+
 type Fetched = BTreeMap<u32, Result<Page<MarketOrder>, EsiError>>;
 
 /// Orders that ESI lists together: one side of a region, or of one type there.
@@ -65,23 +74,28 @@ impl Listing {
 }
 
 /// Downloads `books`, each a region and a side, and reports on the way. A book that could not be
-/// fetched, whole or in part, is returned with what failed.
+/// fetched, whole or in part, is returned with what failed. `watch` is told how each first page
+/// ended.
 pub async fn scan(
     client: &Arc<EsiClient>,
     books: &[(i32, Side)],
     freshness: Freshness,
+    watch: &Arc<Watch>,
     mut on: impl FnMut(Progress),
 ) -> Vec<RegionBook> {
     // Every first page before the rest, so the cost of the whole scan is known.
     let mut tasks = JoinSet::new();
     for &(region, side) in books {
-        let client = client.clone();
+        let (client, watch) = (client.clone(), watch.clone());
         let listing = Listing {
             region,
             side,
             type_id: None,
         };
-        tasks.spawn(async move { (region, side, first_page(&client, listing, freshness).await) });
+        tasks.spawn(async move {
+            let first = first_page(&client, listing, freshness, &watch).await;
+            (region, side, first)
+        });
     }
     let mut firsts = Vec::new();
     while let Some(joined) = tasks.join_next().await {
@@ -138,20 +152,22 @@ pub async fn scan(
     fetched
 }
 
-/// Downloads the orders of one type on one side of a region.
+/// Downloads the orders of one type on one side of a region. `watch` is told how its first page
+/// ended.
 pub async fn type_orders(
     client: &Arc<EsiClient>,
     region: i32,
     side: Side,
     type_id: i32,
     freshness: Freshness,
+    watch: &Watch,
 ) -> RegionBook {
     let listing = Listing {
         region,
         side,
         type_id: Some(type_id),
     };
-    let first = first_page(client, listing, freshness).await;
+    let first = first_page(client, listing, freshness, watch).await;
     let last = rest(&first) + 1;
     let (sender, _) = mpsc::unbounded_channel();
     fetch_book(client, listing, first, last, freshness, sender).await
@@ -161,9 +177,12 @@ async fn first_page(
     client: &EsiClient,
     listing: Listing,
     freshness: Freshness,
+    watch: &Watch,
 ) -> Result<Page<MarketOrder>, EsiError> {
     let path = orders_path(listing.region);
-    client.page(&path, &listing.query(), 1, freshness).await
+    let first = client.page(&path, &listing.query(), 1, freshness).await;
+    watch.note(&first);
+    first
 }
 
 /// How many pages come after the first.
@@ -318,7 +337,7 @@ mod tests {
             ..EsiConfig::default()
         }));
         let mut events = Vec::new();
-        let books = scan(&client, books, Freshness::Cached, |event| {
+        let books = scan(&client, books, Freshness::Cached, &Watch::new(0), |event| {
             events.push(event)
         })
         .await;
@@ -503,7 +522,7 @@ mod tests {
             base_url: server.base.clone(),
             ..EsiConfig::default()
         }));
-        let book = type_orders(&client, 7, Side::Buy, 34, Freshness::Cached).await;
+        let book = type_orders(&client, 7, Side::Buy, 34, Freshness::Cached, &Watch::new(1)).await;
         assert_eq!((book.region, book.side), (7, Side::Buy));
         assert_eq!(ids(&book), [1, 2]);
         for request in server.requests() {
@@ -534,11 +553,17 @@ mod tests {
             .unwrap();
         assert!(prices.is_empty());
         let mut remaining = None;
-        scan(&client, &[(1, Side::Sell)], Freshness::Cached, |event| {
-            if let Progress::Planned { budget, .. } = event {
-                remaining = budget.map(|budget| budget.remaining);
-            }
-        })
+        scan(
+            &client,
+            &[(1, Side::Sell)],
+            Freshness::Cached,
+            &Watch::new(1),
+            |event| {
+                if let Progress::Planned { budget, .. } = event {
+                    remaining = budget.map(|budget| budget.remaining);
+                }
+            },
+        )
         .await;
         assert_eq!(remaining, Some(11000));
         assert_eq!(client.stats().budget.unwrap().remaining, 50);

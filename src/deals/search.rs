@@ -6,7 +6,7 @@ use super::fill::{Ask, Bid, Candidate, Fill, Share, Sold, fill};
 use super::flags::{Flags, NEW_SECONDS, is_far_above};
 use super::steady::{Asks, LOWEST_NEAR, steady};
 use super::tax::{StationTax, Taxes};
-use super::{Deal, Line, Other, Params, SortKey, Spot, per_jump};
+use super::{Deal, Limits, Line, Other, Params, SortKey, Spot, per_jump};
 use crate::esi::markets::{FIRST_STRUCTURE_ID, MarketOrder, Side};
 use crate::graph::{Graph, UNREACHABLE};
 use crate::market::query::{Ends, Query};
@@ -15,7 +15,7 @@ use crate::market::snapshot::Snapshot;
 use crate::static_data::StaticData;
 use rayon::prelude::*;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// How many pairs are filled at once. Fixed, so the result does not depend on the machine.
 const CHUNK: usize = 64;
@@ -145,7 +145,7 @@ fn search_in_chunks(
         filled += chunk.len();
         let deals: Vec<Vec<Deal>> = chunk
             .par_iter()
-            .map(|pair| index.deals(market, params, pair))
+            .map(|pair| index.deals(market, params, pair, None))
             .collect();
         best.add(deals.into_iter().flatten());
         // No deal still to come scores above the next bound, so those that do are settled.
@@ -193,8 +193,95 @@ pub fn between(
         system: system as u32,
         jumps: distances[system],
     };
-    let items = index.items(market, params, &pair);
+    let items = index.items(market, params, &pair, None);
     index.deal(market, params, &pair, &items, to.location)
+}
+
+/// The deals that `search` would find for each item if it were the only one on the market: the
+/// best `params.depth` hauls of it alone in the hold, merged as the search merges them. Items without
+/// a profitable haul are left out (ADR 0015).
+pub fn alone(
+    market: &Market,
+    query: &Query,
+    ends: &Ends,
+    params: &Params,
+) -> BTreeMap<i32, Vec<Deal>> {
+    let index = Index::new(market, ends, params);
+    let limit = query.max_jumps.unwrap_or(UNREACHABLE - 1);
+    // Every kind needs them, so each source system's are found once.
+    let systems: BTreeSet<usize> = index.sources.iter().map(|source| source.number).collect();
+    let distances: HashMap<usize, Vec<u16>> = systems
+        .into_par_iter()
+        .map(|number| {
+            let found = market
+                .graph
+                .distances(&[number], query.route_security, limit);
+            (number, found)
+        })
+        .collect();
+    let mut offers: Vec<Vec<(usize, &Offer)>> = vec![Vec::new(); index.kinds.len()];
+    for (number, source) in index.sources.iter().enumerate() {
+        for offer in &source.offers {
+            offers[offer.kind].push((number, offer));
+        }
+    }
+    offers
+        .into_par_iter()
+        .enumerate()
+        .filter_map(|(kind, offers)| {
+            let mut pairs = Vec::new();
+            for (source, offer) in offers {
+                let distances = &distances[&index.sources[source].number];
+                let mut sums: HashMap<usize, Sum> = HashMap::new();
+                index.add(&mut sums, offer, distances, &params.limits);
+                pairs.extend(sums.into_iter().filter_map(|(system, sum)| {
+                    bounded(sum, source, system, distances[system], params)
+                }));
+            }
+            pairs.sort_unstable_by(|a, b| {
+                b.bound
+                    .total_cmp(&a.bound)
+                    .then((a.source, a.system).cmp(&(b.source, b.system)))
+            });
+            let mut best = Best::new(params);
+            for (at, pair) in pairs.iter().enumerate() {
+                best.add(index.deals(market, params, pair, Some(kind)).into_iter());
+                let next = pairs
+                    .get(at + 1)
+                    .map_or(f64::NEG_INFINITY, |next| next.bound);
+                if best.settle(next) {
+                    break;
+                }
+            }
+            let deals = best.finish();
+            (!deals.is_empty()).then(|| (index.kinds[kind].type_id, deals))
+        })
+        .collect()
+}
+
+/// The pair of a source and a delivery system with the most its deals can score, when they can be
+/// profitable and meet the minimums.
+fn bounded(sum: Sum, source: usize, system: usize, jumps: u16, params: &Params) -> Option<Pair> {
+    let limits = &params.limits;
+    let profit = sum
+        .profit
+        .min(limits.cargo * sum.per_m3)
+        .min(limits.budget * sum.per_cost)
+        .min(limits.collateral * sum.per_sale)
+        * ROUND_UP;
+    let roi = sum.per_cost * ROUND_UP;
+    let bound = match params.sort {
+        SortKey::ProfitPerJump => per_jump(profit, jumps),
+        SortKey::Profit => profit,
+        SortKey::Roi => roi,
+        SortKey::ProfitPerM3 => sum.per_m3 * ROUND_UP,
+    };
+    (profit >= params.min_profit && roi >= params.min_roi).then_some(Pair {
+        bound,
+        source: source as u32,
+        system: system as u32,
+        jumps,
+    })
 }
 
 struct Index<'a> {
@@ -329,7 +416,6 @@ impl<'a> Index<'a> {
     /// Every pair that can be profitable and meet the minimums, with its bound.
     fn pairs(&self, market: &Market, query: &Query, params: &Params) -> Vec<Pair> {
         let limit = query.max_jumps.unwrap_or(UNREACHABLE - 1);
-        let limits = &params.limits;
         (0..self.sources.len())
             .into_par_iter()
             .flat_map_iter(|source_index| {
@@ -340,59 +426,58 @@ impl<'a> Index<'a> {
                         .distances(&[source.number], query.route_security, limit);
                 let mut sums: HashMap<usize, Sum> = HashMap::new();
                 for offer in &source.offers {
-                    let kind = &self.kinds[offer.kind];
-                    for &Wanted {
-                        system,
-                        bid,
-                        net,
-                        units,
-                    } in &kind.wanted
-                    {
-                        let margin = net - offer.ask;
-                        if margin <= 0.0 {
-                            break;
-                        }
-                        if distances[system] == UNREACHABLE {
-                            continue;
-                        }
-                        let room = (limits.cargo / kind.volume)
-                            .min(limits.budget / offer.ask)
-                            .min(limits.collateral / bid);
-                        let sum = sums.entry(system).or_default();
-                        sum.profit += margin * offer.units.min(units).min(room);
-                        sum.per_m3 = sum.per_m3.max(margin / kind.volume);
-                        sum.per_cost = sum.per_cost.max(margin / offer.ask);
-                        sum.per_sale = sum.per_sale.max(margin / bid);
-                    }
+                    self.add(&mut sums, offer, &distances, &params.limits);
                 }
                 sums.into_iter().filter_map(move |(system, sum)| {
-                    let jumps = distances[system];
-                    let profit = sum
-                        .profit
-                        .min(limits.cargo * sum.per_m3)
-                        .min(limits.budget * sum.per_cost)
-                        .min(limits.collateral * sum.per_sale)
-                        * ROUND_UP;
-                    let roi = sum.per_cost * ROUND_UP;
-                    let bound = match params.sort {
-                        SortKey::ProfitPerJump => per_jump(profit, jumps),
-                        SortKey::Profit => profit,
-                        SortKey::Roi => roi,
-                        SortKey::ProfitPerM3 => sum.per_m3 * ROUND_UP,
-                    };
-                    (profit >= params.min_profit && roi >= params.min_roi).then_some(Pair {
-                        bound,
-                        source: source_index as u32,
-                        system: system as u32,
-                        jumps,
-                    })
+                    bounded(sum, source_index, system, distances[system], params)
                 })
             })
             .collect()
     }
 
+    /// Adds what an offer can earn in each delivery system that it reaches to `sums`.
+    fn add(
+        &self,
+        sums: &mut HashMap<usize, Sum>,
+        offer: &Offer,
+        distances: &[u16],
+        limits: &Limits,
+    ) {
+        let kind = &self.kinds[offer.kind];
+        for &Wanted {
+            system,
+            bid,
+            net,
+            units,
+        } in &kind.wanted
+        {
+            let margin = net - offer.ask;
+            if margin <= 0.0 {
+                break;
+            }
+            if distances[system] == UNREACHABLE {
+                continue;
+            }
+            let room = (limits.cargo / kind.volume)
+                .min(limits.budget / offer.ask)
+                .min(limits.collateral / bid);
+            let sum = sums.entry(system).or_default();
+            sum.profit += margin * offer.units.min(units).min(room);
+            sum.per_m3 = sum.per_m3.max(margin / kind.volume);
+            sum.per_cost = sum.per_cost.max(margin / offer.ask);
+            sum.per_sale = sum.per_sale.max(margin / bid);
+        }
+    }
+
     /// The offers of a pair's source that have buy orders reaching its delivery system, with them.
-    fn items(&self, market: &Market, params: &Params, pair: &Pair) -> Vec<Item<'_>> {
+    /// With `only`, the offer of that kind alone.
+    fn items(
+        &self,
+        market: &Market,
+        params: &Params,
+        pair: &Pair,
+        only: Option<usize>,
+    ) -> Vec<Item<'_>> {
         let source = &self.sources[pair.source as usize];
         let system = pair.system as usize;
         let keep = self.keeps[system];
@@ -403,7 +488,8 @@ impl<'a> Index<'a> {
             .map(|&kind| kind as usize)
             .peekable();
         let mut items: Vec<Item> = Vec::new();
-        for offer in &source.offers {
+        let offers = source.offers.iter();
+        for offer in offers.filter(|offer| only.is_none_or(|kind| kind == offer.kind)) {
             while wanted.next_if(|&kind| kind < offer.kind).is_some() {}
             if wanted.peek() != Some(&offer.kind) {
                 continue;
@@ -424,8 +510,14 @@ impl<'a> Index<'a> {
 
     /// The deals of one pair: one for each place of the delivery system whose buy orders or tax
     /// differ.
-    fn deals(&self, market: &Market, params: &Params, pair: &Pair) -> Vec<Deal> {
-        let items = self.items(market, params, pair);
+    fn deals(
+        &self,
+        market: &Market,
+        params: &Params,
+        pair: &Pair,
+        only: Option<usize>,
+    ) -> Vec<Deal> {
+        let items = self.items(market, params, pair, only);
         self.places(market, params, pair, &items)
             .into_iter()
             .filter_map(|place| self.deal(market, params, pair, &items, place))

@@ -29,7 +29,8 @@ const OPTIONS: &[Spec] = &[
     with(
         "--from",
         "PLACE",
-        "Where to buy: any, a region, or a system. any by default",
+        "Where to buy: any, a region, or a system. region: or system: before a name that is \
+         both. any by default",
     ),
     with(
         "--to",
@@ -51,10 +52,14 @@ const OPTIONS: &[Spec] = &[
         "LEVEL",
         "Lowest security passed through on the way, or any. 0.5 by default",
     ),
-    with("--max-jumps", "N", "The most jumps between the two ends"),
+    with(
+        "--max-jumps",
+        "N",
+        "The most jumps between the two ends. No limit by default",
+    ),
     flag(
         "--structures",
-        "Include player structures. Whether you can dock there is not known",
+        "Include player structures, flagged. Whether you can dock there is not known",
     ),
     with(
         "--cargo",
@@ -79,7 +84,7 @@ const OPTIONS: &[Spec] = &[
     with(
         "--min-roi",
         "PERCENT",
-        "The least profit of a deal, in percent of its cost",
+        "The least profit of a deal, in percent of its cost. None by default",
     ),
     with(
         "--accounting",
@@ -118,24 +123,41 @@ const OPTIONS: &[Spec] = &[
     with(
         "--sort",
         "KEY",
-        "jump, profit, roi, or m3: by profit per jump, profit, return, or profit per m3",
+        "jump, profit, roi, or m3: by profit per jump, profit, return, or profit per m3. jump by \
+         default",
     ),
-    with("--depth", "N", "How many deals to list, 10 by default"),
+    with(
+        "--depth",
+        "N",
+        "How many deals to list, 10 by default, at most 1000",
+    ),
     flag("--report", "Scan, and print the best deals"),
+    flag(
+        "--interest",
+        "With --report: fetch only the items of interest for the hold's size, by item or by \
+         region where that costs fewer tokens",
+    ),
     flag("--scan-stats", "Scan, and print what it found and cost"),
     flag(
         "--update-static",
-        "Download the static data again, about 100 MB",
+        "Download the static data again, about 100 MB. Alone, print what it holds",
     ),
-    flag("--clear-cache", "Delete the cached ESI responses"),
+    flag(
+        "--clear-cache",
+        "Delete the cached ESI responses, and nothing else",
+    ),
     with("--cache-dir", "DIR", "Keep the cached ESI responses in DIR"),
     with(
         "--cache-minutes",
         "N",
-        "Use cached responses up to N minutes past their expiry",
+        "Use cached responses up to N minutes past their expiry, 0 by default",
     ),
     flag("--expire", "Ask ESI even when a cached response is current"),
-    with("--max-inflight", "N", "Requests sent at once, 4 by default"),
+    with(
+        "--max-inflight",
+        "N",
+        "Requests sent at once, 4 by default, at most 64",
+    ),
     flag(
         "--verbose",
         "Log to standard error, and print where files are kept",
@@ -225,6 +247,45 @@ impl Args {
     }
 }
 
+/// The widest line of `--help`, in columns.
+const HELP_WIDTH: usize = 80;
+
+/// What `--help` says before the options, a paragraph each.
+const PREAMBLE: &[&str] = &[
+    "Without --report, --scan-stats, --update-static, --clear-cache, --version, or --help, it \
+     opens the view, where ? lists the keys. The view keeps its settings, and the options given \
+     here go over them.",
+];
+
+/// What `--help` says after the options, a paragraph each. The legend of the flags follows.
+const NOTES: &[&str] = &[
+    "Goods are bought from sell orders and sold into buy orders at once. A cargo is filled \
+     greedily, so it is not guaranteed to be the best mix. The sales tax is that of the Accounting \
+     level, and half of it at Amarr VIII (Oris) - Emperor Family Academy before 2027-05-10, by \
+     CCP's notes and not verified in game.",
+    "The bid filters leave a best bid out of the prices until the ones behind it pass, and never \
+     look at what is bought. Each is off unless set. Orders lasting over 90 days are taken to be \
+     NPC orders that stay, which is not verified in game, and are not filtered. Spread and \
+     imbalance also fetch the destination's sell orders.",
+    "--verbose prints where the static data, the cache, and the settings are kept.",
+];
+
+/// The words of `text` in lines of at most `width` columns. A word wider than that has a line of
+/// its own.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.chars().count() + 1 + word.chars().count() <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    lines
+}
+
 pub fn help() -> String {
     let left = |spec: &Spec| match spec.value {
         Some(value) => format!("{} {value}", spec.name),
@@ -235,28 +296,45 @@ pub fn help() -> String {
         .map(|spec| left(spec).len())
         .max()
         .unwrap_or(0);
+    let paragraph = |text: &str| wrap(text, HELP_WIDTH).join("\n") + "\n\n";
     let mut text = format!(
-        "eve_trader {}\nFinds profitable hauls between EVE Online stations.\n\nOptions:\n",
+        "eve_trader {}\nFinds profitable hauls between EVE Online stations.\n\n\
+         Usage: eve_trader [OPTIONS]\n\n",
         env!("CARGO_PKG_VERSION")
     );
-    for spec in OPTIONS {
-        text.push_str(&format!("  {:width$}  {}\n", left(spec), spec.help));
+    for part in PREAMBLE {
+        text.push_str(&paragraph(part));
     }
-    text.push_str(
-        "\nGoods are bought from sell orders and sold into buy orders at once. A cargo is filled\n\
-         greedily, so it is not guaranteed to be the best mix.\n\n\
-         The bid filters leave a best bid out of the prices until the ones behind it pass, and\n\
-         never look at what is bought. Orders lasting over 90 days are taken to be NPC orders\n\
-         and are not filtered. Spread and imbalance also fetch the destination's sell orders.\n\n\
-         Flags in the list:\n",
-    );
-    text.push_str(&format!("{}\n", crate::deals::flags::LEGEND));
+    text.push_str("Options:\n");
+    // The help of an option goes on in lines under its own column.
+    let indent = 2 + width + 2;
+    for spec in OPTIONS {
+        let lines = wrap(spec.help, HELP_WIDTH - indent);
+        for (index, line) in lines.iter().enumerate() {
+            let start = if index == 0 {
+                left(spec)
+            } else {
+                String::new()
+            };
+            text.push_str(&format!("  {start:width$}  {line}\n"));
+        }
+    }
+    text.push('\n');
+    for part in NOTES {
+        text.push_str(&paragraph(part));
+    }
+    text.push_str("Flags in the list:\n");
+    text.push_str(&paragraph(crate::deals::flags::LEGEND));
+    text.truncate(text.trim_end().len());
+    text.push('\n');
     text
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::options::Field;
+    use std::collections::BTreeSet;
 
     fn parse(args: &[&str]) -> Result<Args, Vec<String>> {
         Args::parse(args.iter().map(|arg| arg.to_string()))
@@ -286,12 +364,153 @@ mod tests {
         }
     }
 
+    /// The option names that `source` writes as a whole string literal, such as `"--report"`.
+    fn literals_in(source: &str) -> BTreeSet<&str> {
+        source
+            .match_indices("\"--")
+            .filter_map(|(at, _)| {
+                let rest = &source[at + 1..];
+                let end =
+                    rest.find(|letter: char| !(letter.is_ascii_lowercase() || letter == '-'))?;
+                rest[end..].starts_with('"').then(|| &rest[..end])
+            })
+            .collect()
+    }
+
     #[test]
-    fn the_help_lists_every_option() {
+    fn the_help_has_every_option_of_the_table_and_each_is_read() {
         let help = help();
+        let table: BTreeSet<&str> = OPTIONS.iter().map(|spec| spec.name).collect();
+        assert_eq!(
+            table.len(),
+            OPTIONS.len(),
+            "an option is in the table twice"
+        );
+        let fields: BTreeSet<&str> = Field::ALL.iter().map(|field| field.option()).collect();
+        let main = literals_in(include_str!("main.rs"));
         for spec in OPTIONS {
-            assert!(help.contains(spec.name), "{}", spec.name);
-            assert!(!spec.help.is_empty());
+            assert!(!spec.help.trim().is_empty(), "{} has no help", spec.name);
+            let lines: Vec<&str> = help.lines().collect();
+            let at = lines.iter().position(|line| {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                let value = spec.value.is_none_or(|value| words.get(1) == Some(&value));
+                words.first() == Some(&spec.name) && value
+            });
+            let indent = " ".repeat(help_column(&help));
+            // The option's line and those that go on under its help column.
+            let shown = at.map(|at| {
+                let rest = lines[at + 1..]
+                    .iter()
+                    .take_while(|line| line.starts_with(&indent));
+                let words = std::iter::once(lines[at]).chain(rest.copied());
+                words
+                    .flat_map(str::split_whitespace)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
+            let expected = spec.help.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                shown.is_some_and(|shown| shown.ends_with(&expected)),
+                "{} has no line of its own in the help",
+                spec.name
+            );
+            assert!(
+                fields.contains(spec.name) || main.contains(spec.name),
+                "{} is in the help, and nothing reads it",
+                spec.name
+            );
         }
+        for name in fields.iter().chain(&main) {
+            assert!(table.contains(name), "{name} is read, and has no help");
+        }
+        for field in Field::ALL {
+            let spec = OPTIONS.iter().find(|spec| spec.name == field.option());
+            assert_eq!(
+                spec.map(|spec| spec.value.is_none()),
+                Some(field.is_flag()),
+                "{field:?}"
+            );
+        }
+    }
+
+    /// The column where the help of the options starts.
+    fn help_column(help: &str) -> usize {
+        let first = help.lines().find(|line| line.starts_with("  --")).unwrap();
+        let name_end = 2 + first[2..].find("  ").unwrap();
+        name_end + first[name_end..].len() - first[name_end..].trim_start().len()
+    }
+
+    #[test]
+    fn the_help_fits_in_80_columns_and_goes_on_under_its_column() {
+        let help = help();
+        let column = help_column(&help);
+        for line in help.lines() {
+            assert!(line.chars().count() <= HELP_WIDTH, "{line}");
+            assert_eq!(line, line.trim_end(), "space at the end");
+            // Words are one space apart, past the gap before the help of an option.
+            let words = match line.starts_with("  --") {
+                true => &line[column..],
+                false => line.trim_start(),
+            };
+            assert!(!words.contains("  "), "{line}");
+        }
+        let options = help
+            .lines()
+            .skip_while(|line| *line != "Options:")
+            .skip(1)
+            .take_while(|line| !line.is_empty());
+        let mut continued = 0;
+        for line in options {
+            let indent = line.len() - line.trim_start().len();
+            if indent == 2 && line.trim_start().starts_with("--") {
+                assert_eq!(&line[column - 2..column], "  ", "{line}");
+                assert_ne!(&line[column..column + 1], " ", "{line}");
+            } else {
+                assert_eq!(indent, column, "{line}");
+                continued += 1;
+            }
+        }
+        assert!(continued > 0, "no help goes on, so no indent was checked");
+        assert_eq!(wrap("a bb ccc", 4), ["a bb", "ccc"]);
+        assert_eq!(wrap("wordier", 3), ["wordier"]);
+    }
+
+    /// Every word of `text` that starts with two dashes and a letter, such as `--cargo`.
+    fn options_in(text: &str) -> BTreeSet<&str> {
+        let is_name = |letter: char| letter.is_ascii_lowercase() || letter == '-';
+        text.match_indices("--")
+            .filter(|(at, _)| !text[..*at].ends_with(is_name))
+            .filter_map(|(at, _)| {
+                let rest = &text[at..];
+                let end = 2 + rest[2..]
+                    .find(|letter: char| !is_name(letter))
+                    .unwrap_or(rest.len() - 2);
+                let name = rest[..end].trim_end_matches('-');
+                rest[2..]
+                    .starts_with(|letter: char| letter.is_ascii_lowercase())
+                    .then_some(name)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_readme_has_a_row_for_every_option_and_names_no_other() {
+        let readme = include_str!("../README.md");
+        let table: BTreeSet<&str> = OPTIONS.iter().map(|spec| spec.name).collect();
+        let rows: Vec<&str> = readme
+            .lines()
+            .filter_map(|line| line.strip_prefix("| `"))
+            .filter_map(|row| row.split(['`', ' ']).next())
+            .filter(|name| name.starts_with("--"))
+            .collect();
+        assert_eq!(rows.len(), table.len(), "{rows:?}");
+        assert_eq!(rows.into_iter().collect::<BTreeSet<_>>(), table);
+        // Commands of other programs, such as the build, have options of their own.
+        let named: BTreeSet<&str> = readme
+            .lines()
+            .filter(|line| !line.starts_with("cargo "))
+            .flat_map(options_in)
+            .collect();
+        assert_eq!(named, table);
     }
 }

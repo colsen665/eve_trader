@@ -1,7 +1,7 @@
 # 4. Instant trades at both ends
 
 - Status: Accepted
-- Date: 2026-11-30
+- Date: 2026-11-30, updated 2026-12-01
 - Chosen by: user
 
 ## Context

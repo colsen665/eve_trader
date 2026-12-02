@@ -1,7 +1,7 @@
 # 12. Bound-and-prune deal search
 
 - Status: Accepted
-- Date: 2026-11-30
+- Date: 2026-11-30, updated 2026-12-01, corrected 2026-12-02
 - Chosen by: plan
 
 ## Context
@@ -17,13 +17,17 @@ for each pair is too slow. The need for pruning is an estimate, not a measuremen
    the best ROI.
 2. Take pairs by falling bound under the active sort key, run the exact fill on their station
    pairs, and keep the top K. Stop when no remaining bound can beat the K-th deal.
-3. Collapse equivalent deals (ADR 0010). Pairs of the same station are left out.
+3. Merge near-identical deals (ADR 0019). Pairs of the same station are left out. Corrected on
+   2026-12-02: this named ADR 0010, whose merging ADR 0019 replaced.
 
 ## Consequences
 - Pruning does not change the result: the top K equals evaluating every pair with the same fill.
   A test on small random universes checks that.
-- Each sort key needs its own bound. Changing the sort, cargo, or limits searches the orders already
-  in memory, with no fetch.
+- Each sort key needs its own bound. Changing the sort, the hold, the budget, the collateral, the
+  minimum profit or ROI, the Accounting level, or the flag toggle searches the orders already in
+  memory, with no fetch. Corrected on 2026-12-02: this said "cargo, or limits", but a change of the
+  maximum jumps, a limit by ADR 0011, scans again, as a change of places, securities, or structures
+  does, and a bid filter that compares with the destination's sell orders fetches those (ADR 0021).
 - Filters on deals, such as hiding flagged ones, apply during the search, so the list stays full.
 
 ## Alternatives
