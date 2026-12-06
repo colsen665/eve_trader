@@ -476,6 +476,115 @@ async fn b_does_nothing_with_no_deal_selected() {
 }
 
 #[tokio::test]
+async fn b_restores_with_no_deal_selected_and_does_nothing_without_places_to_restore() {
+    let mut view = View::with_deals("both_empty").await;
+    view.press(KeyCode::Char('b'));
+    view.idle().await;
+    // A bid filter leaves the list empty, with b's places still set.
+    view.press(KeyCode::Char('v'));
+    view.fill(Field::SkipBids, "1");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(view.app.selected_row().is_none());
+    assert_eq!(places(&view), (Some("S4, S1"), Some("S1, S4")));
+    view.press(KeyCode::Char('b'));
+    assert_eq!(view.app.job, Some(Job::Scan));
+    assert_eq!(places(&view), (Some("S1"), Some("S4")));
+    view.idle().await;
+    assert_eq!(places(&view), (Some("S1"), Some("S4")));
+    assert!(view.app.selected_row().is_none(), "the bid filter stays");
+    // Nothing to restore and no deal: nothing happens.
+    let before = view.requests();
+    view.press(KeyCode::Char('b'));
+    assert_eq!((view.app.job, view.requests()), (None, before));
+    assert_eq!(places(&view), (Some("S1"), Some("S4")));
+}
+
+#[tokio::test]
+async fn a_stopped_b_keeps_what_was_before_it_and_what_was_saved() {
+    let mut view = View::with_deals("both_stopped").await;
+    // The first press, stopped before it runs.
+    view.press(KeyCode::Char('b'));
+    assert_eq!(view.app.job, Some(Job::Scan));
+    view.press(KeyCode::Esc);
+    assert_eq!(view.app.job, None);
+    assert_eq!(places(&view), (Some("S1"), Some("S4")));
+    assert_eq!(view.session.both, None);
+    let saved = view.saved();
+    assert_eq!(
+        (saved.get(Field::From), saved.get(Field::To)),
+        (Some("S1"), Some("S4"))
+    );
+    // It works after that.
+    view.press(KeyCode::Char('b'));
+    view.idle().await;
+    assert_eq!(places(&view), (Some("S4, S1"), Some("S1, S4")));
+    let saved = view.saved();
+    assert_eq!(saved.get(Field::From), Some("S4, S1"));
+    // The second press, which restores, stopped before it runs.
+    view.press(KeyCode::Char('b'));
+    assert_eq!(view.app.job, Some(Job::Scan));
+    view.press(KeyCode::Esc);
+    assert_eq!(view.app.job, None);
+    assert_eq!(places(&view), (Some("S4, S1"), Some("S1, S4")));
+    assert!(
+        view.session.both.is_some(),
+        "the earlier places are not lost"
+    );
+    let saved = view.saved();
+    assert_eq!(
+        (saved.get(Field::From), saved.get(Field::To)),
+        (Some("S4, S1"), Some("S1, S4"))
+    );
+    // So b still restores them.
+    view.press(KeyCode::Char('b'));
+    view.idle().await;
+    assert_eq!(places(&view), (Some("S1"), Some("S4")));
+    let saved = view.saved();
+    assert_eq!(
+        (saved.get(Field::From), saved.get(Field::To)),
+        (Some("S1"), Some("S4"))
+    );
+    assert_eq!(view.session.both, None);
+}
+
+#[tokio::test]
+async fn settings_of_a_scan_that_is_stopped_or_fails_are_not_saved() {
+    // Stopped: the form's scan of other places.
+    let mut view = View::with_deals("save_stopped").await;
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::To, "S2");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Scan));
+    view.press(KeyCode::Esc);
+    assert_eq!(view.saved().get(Field::To), Some("S4"));
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert_eq!(
+        view.saved().get(Field::To),
+        Some("S2"),
+        "saved when the results arrive"
+    );
+    // Failed: nothing is fetched, and no file is made.
+    let mut view = View::new("save_failed").await;
+    view.market.change(|state| state.refused.push("/orders/"));
+    view.fill(Field::From, "S1");
+    view.fill(Field::Cargo, "1000");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(view.app.results.is_none());
+    assert!(!view.dir.join("config").exists());
+    // Where memory answers, the settings are saved at once.
+    let mut view = View::with_deals("save_memory").await;
+    view.press(KeyCode::Char('v'));
+    view.fill(Field::SkipBids, "1");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Search));
+    assert_eq!(view.saved().get(Field::SkipBids), Some("1"));
+    view.idle().await;
+}
+
+#[tokio::test]
 async fn b_that_cannot_be_planned_complains_and_leaves_the_filters() {
     let mut view = View::with_deals("both_plan").await;
     // No place passes a security of 0.2, which no form leaves with a list on screen.

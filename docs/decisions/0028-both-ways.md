@@ -20,19 +20,28 @@ any other change runs a scan, taking what the cache holds (0021).
   `any`, a region, or a system, with `region:` or `system:` before a name that is both. A system
   passes an end when any place of its list holds it, so `any` in a list means any. An empty place
   between commas is a mistake that names the field. A single place behaves as before.
-- `b` in the list, in either pane, with a deal selected, sets From to the deal's source system and
-  then its destination system, and To to the destination system and then the source system, as
-  `Y, X` and `X, Y`, by name, with `system:` where the name is also a region's. Chosen by the user,
-  over swapping From and To, so the trip there and the trip back show in one list.
+- `b` in the list, in either pane, with a deal selected, sets From to the deal's destination system
+  and then its source system, and To to the source system and then the destination system. With X
+  the source and Y the destination, they are `Y, X` and `X, Y`, by name, with `system:` where the
+  name is also a region's. Chosen by the user, over swapping From and To, so the trip there and the
+  trip back show in one list. The order was confirmed by the user on 2026-12-06.
 - The list shows everything the two lists match, deals within one system included (X to X, Y to Y),
   which profit per jump counts as one jump (`src/deals`). Chosen by the user.
-- `b` runs a scan from the cache, as the filters form does when the filters change. Chosen by the
-  user, over answering a narrower query from memory.
+- `b` runs a scan from the cache, as the filters form does when the filters change, and searches
+  memory instead where its places are those in memory, as `f` does. Chosen by the user, over
+  answering a narrower query from memory.
 - `b` again, while From and To are still what `b` set, puts back the From and To from before it.
   They are kept for the session only; a later change of From or To makes the next `b` start from
   the selected deal again. A change of the other filters, or of the sort, between the two presses
   does not. Chosen by the user; the second sentence settled on 2026-12-06, when P9-2 was built.
-- The other filters stay as they are. The settings are saved after `b`, as after the form.
+  With no deal selected, `b` still puts the earlier From and To back when From and To are still what
+  it set, as when a filter has left the list empty; with nothing to put back and no deal it does
+  nothing (the user, 2026-12-06). A scan that is stopped or fails leaves what `b` remembers as it
+  was, so a later `b` still has the earlier places.
+- The other filters stay as they are. The settings are saved after `b`, as after the form: when the
+  scan's results arrive, not before, so that a scan that is stopped or fails leaves the saved
+  settings as they were. Where memory answers, they are saved at once. The same holds for the
+  filters form (the user, 2026-12-06).
 - While a search, a re-check, or `i` runs, `b` is refused as `f`, `u`, and `r` are. With no deal
   selected it does nothing, as `r`. The page has the key too.
 

@@ -21,8 +21,8 @@ pub(in crate::tui) const KEYS: &[(&str, &str)] = &[
     (
         "b",
         "both ways: From becomes the selected deal's destination system and then its source, and To \
-         the source and then the destination, and a scan from the cache lists both trips. b again, \
-         while From and To are still what it set, puts the earlier ones back",
+         the source and then the destination. It scans from the cache, or searches memory as f does. \
+         b again, while From and To are still what it set, puts the earlier ones back",
     ),
     (
         "i",

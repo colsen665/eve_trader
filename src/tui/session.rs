@@ -75,6 +75,13 @@ impl BothWays {
     }
 }
 
+/// What a scan that is running makes current when its results arrive, and not before: it can be
+/// stopped or fail, and then nothing of it is kept.
+struct Pending {
+    /// What `b` remembers then.
+    both: Option<BothWays>,
+}
+
 /// What was fetched, which jobs search and change in turn.
 type Data = Arc<RwLock<Loaded>>;
 
@@ -146,6 +153,9 @@ pub(super) struct Session {
     naming_again: bool,
     /// What the last `b` set and replaced. It is kept for the session only.
     both: Option<BothWays>,
+    /// The scan that is running, with what it changes once its results are on screen. Those results
+    /// are for the settings it was started with, and those are saved then.
+    pending: Option<Pending>,
 }
 
 impl Session {
@@ -177,6 +187,7 @@ impl Session {
             naming: false,
             naming_again: false,
             both: None,
+            pending: None,
         }
     }
 
@@ -194,6 +205,7 @@ impl Session {
     pub fn stop(&mut self) {
         self.run += 1;
         self.incoming = None;
+        self.pending = None;
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -226,6 +238,10 @@ impl Session {
                     // Only now, so the deals on screen never go with orders they are not from.
                     self.data = self.incoming.take().or(self.data.take());
                     app.finished(*results, said);
+                    if let Some(pending) = self.pending.take() {
+                        self.both = pending.both;
+                        self.remember(app);
+                    }
                     // Names can have arrived since it was found.
                     self.rename(app);
                     self.fetch_names(app);
@@ -242,8 +258,14 @@ impl Session {
                     // Its row is from before the re-check, and names can have arrived since.
                     self.rename(app);
                 }
-                Event::Failed(why) => app.stopped(why, true),
-                Event::Unavailable(unavailable) => app.unavailable(&unavailable),
+                Event::Failed(why) => {
+                    self.pending = None;
+                    app.stopped(why, true);
+                }
+                Event::Unavailable(unavailable) => {
+                    self.pending = None;
+                    app.unavailable(&unavailable);
+                }
             }
         }
     }
@@ -321,7 +343,8 @@ impl Session {
         };
         // Only the filters form scans.
         let scan = (form.kind == FormKind::Filters).then_some(Freshness::Cached);
-        if !self.proceed(app, settings, options, plan, scan) {
+        let both = self.both.clone();
+        if !self.proceed(app, settings, options, plan, scan, both) {
             app.complain("There is nothing in memory to search. f asks for filters");
         }
     }
@@ -335,8 +358,8 @@ impl Session {
         };
         match self.prepare(&settings) {
             Ok((options, plan)) => {
-                self.both = both;
-                self.proceed(app, settings, options, plan, Some(Freshness::Cached));
+                let scan = Some(Freshness::Cached);
+                self.proceed(app, settings, options, plan, scan, both);
             }
             Err(Refused::Mistakes(mistakes)) => app.complain(first_mistake(&mistakes)),
             Err(Refused::Plan(why)) => app.complain(why),
@@ -370,9 +393,11 @@ impl Session {
         Ok((options, plan))
     }
 
-    /// Takes the settings in and saves them. The same places as in memory are searched there, and
-    /// other places are scanned, with `scan` as the freshness (ADR 0021). Returns false, having
-    /// started nothing, where they are not in memory and `scan` is `None`.
+    /// Takes the settings in. The same places as in memory are searched there, and the settings
+    /// are saved and `both` is kept at once. Other places are scanned, with `scan` as the freshness
+    /// (ADR 0021), and the settings are saved and `both` is kept when the results arrive, so that a
+    /// scan that is stopped or fails leaves them as they were. Returns false where the places are
+    /// not in memory and `scan` is `None`, having started nothing but saved the settings.
     fn proceed(
         &mut self,
         app: &mut App,
@@ -380,14 +405,25 @@ impl Session {
         options: Options,
         plan: Plan,
         scan: Option<Freshness>,
+        both: Option<BothWays>,
     ) -> bool {
         app.settings = settings;
-        self.remember(app);
         match (self.in_memory(&options), scan) {
             // The same places are asked for, so what is in memory answers.
-            (Some(data), _) => self.search_in(app, data, options),
-            (None, Some(freshness)) => self.scan(app, options, plan, freshness),
-            (None, None) => return false,
+            (Some(data), _) => {
+                self.both = both;
+                self.remember(app);
+                self.search_in(app, data, options);
+            }
+            (None, Some(freshness)) => {
+                self.scan(app, options, plan, freshness);
+                // After the start, which clears what an earlier job left.
+                self.pending = Some(Pending { both });
+            }
+            (None, None) => {
+                self.remember(app);
+                return false;
+            }
         }
         true
     }

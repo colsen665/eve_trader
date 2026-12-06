@@ -37,7 +37,8 @@ pub enum Action {
     /// Send the name of the selected deal's station at one end to the clipboard.
     SendName(End),
     /// Search both ways between the selected deal's systems, or put back the places from before
-    /// (ADR 0028). The session keeps what it replaced.
+    /// (ADR 0028). The session keeps what it replaced, and does nothing with no deal selected
+    /// and nothing to put back.
     Both,
 }
 
@@ -477,7 +478,8 @@ impl App {
             KeyCode::Char('v') => self.open_form(FormKind::Display),
             KeyCode::Char('u') => return Action::Scan,
             KeyCode::Char('r') if self.selected_row().is_some() => return Action::Recheck,
-            KeyCode::Char('b') if self.selected_row().is_some() => return Action::Both,
+            // With no deal selected it still restores the places from before the last `b`.
+            KeyCode::Char('b') => return Action::Both,
             KeyCode::Char('c') if self.selected_row().is_some() => {
                 return Action::SendName(End::From);
             }

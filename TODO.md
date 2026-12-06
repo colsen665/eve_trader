@@ -35,7 +35,7 @@ implements, in `docs/decisions/`.
 | [0025](docs/decisions/0025-station-name-to-the-clipboard.md) | Station name to the clipboard | user for the keys, the text, the stations covered, and names with `(` left as they are; plan for the rest | Accepted |
 | [0026](docs/decisions/0026-stop-when-esi-does-not-answer.md) | Stop when ESI does not answer | user on 2026-12-02 for stopping the whole job, what is said, the jobs covered, the window in which the downtime is named, and a request keeping its turn; plan for the threshold and what counts as an answer | Accepted |
 | [0027](docs/decisions/0027-browser-demo.md) | A browser demo with Ratzilla | user on 2026-12-05 for the demo, taking eve_lpstore's decisions, the scan scope, and the deploy; plan for the rest | Accepted |
-| [0028](docs/decisions/0028-both-ways.md) | Lists of places, and `b` for both ways | user on 2026-12-06 for the key, the lists, what is listed, the toggle, and the cached scan; plan for the rest | Accepted |
+| [0028](docs/decisions/0028-both-ways.md) | Lists of places, and `b` for both ways | user on 2026-12-06 for the key, the lists, what is listed, the toggle, the cached scan, the order of the places, restoring with no deal, and saving when a scan answers; plan for the rest | Accepted |
 
 ## To verify against ESI
 
@@ -1128,6 +1128,16 @@ so the trip back shows beside the trip there (0028). Tasks follow `docs/orchestr
       cached. Quick CI row: 588 tests, 8 of them added, 22 s warm in the task's worktree. The page
       built with `trunk` before the review fixes and not after; it was not opened. Not seen in a
       live view or the page (P9-3).
+      Review across P9-1 and P9-2, 2026-12-06, read-only on Opus: no defect where the lists, `Ends`
+      and the search meet. Fixed after it in "Keep b's places until the scan answers", each
+      chosen by the user: what `b` remembers becomes current only when the scan's results arrive,
+      so a stopped or failed scan after `b` again no longer loses the earlier From and To; the
+      settings are saved when a scan's results arrive rather than before it, for the form as well
+      as `b` (a stopped or failed scan used to leave the saved file holding places the screen did
+      not show, since before this phase); `b` restores with no deal selected; ADR 0028 now gives
+      the order the code has (From `Y, X`, To `X, Y`, X the source). A failed scan after `b` is
+      tested only through the form, since the test's books were all cached. Quick CI row: 591
+      tests. The page built with `trunk` after this fix; it was not opened.
 - [ ] P9-3 Both ways in a live view (0028)
       Depends on: P9-2. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
       Acceptance: what was seen, recorded here.

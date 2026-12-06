@@ -268,7 +268,11 @@ fn keys_ask_for_a_scan_a_recheck_and_the_end() {
     assert_eq!(press(&mut view, "q"), [Action::Quit]);
     let mut none = app(0);
     assert_eq!(press(&mut none, "r"), [], "nothing to re-check");
-    assert_eq!(press(&mut none, "b"), [], "no deal to go both ways from");
+    assert_eq!(
+        press(&mut none, "b"),
+        [Action::Both],
+        "the session restores, or does nothing with no deal"
+    );
     assert_eq!(press(&mut none, "jknN"), []);
     assert_eq!(press(&mut none, "S"), []);
     assert_eq!(none.selected, 0);
