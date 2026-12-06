@@ -1138,7 +1138,7 @@ so the trip back shows beside the trip there (0028). Tasks follow `docs/orchestr
       the order the code has (From `Y, X`, To `X, Y`, X the source). A failed scan after `b` is
       tested only through the form, since the test's books were all cached. Quick CI row: 591
       tests. The page built with `trunk` after this fix; it was not opened.
-- [ ] P9-3 Both ways in a live view (0028)
+- [x] P9-3 Both ways in a live view (0028)
       Depends on: P9-2. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
       Acceptance: what was seen, recorded here.
       Marks: exit; user-run, in the terminal view and in the page: `b` on a deal, the list with both
@@ -1158,4 +1158,6 @@ so the trip back shows beside the trip there (0028). Tasks follow `docs/orchestr
       60k m3, min profit 1M, accounting 5, the bid filter), "2 deals of 3 pairs": Jita to Amarr,
       95.4M profit at 8.67M per jump, and Amarr to Jita, 22.3M at 2.02M per jump, each 11 jumps
       through Ahbazon at 0.4. No deal within one system was listed; inferred, not checked, that the
-      third pair had none above the 1M minimum. Not yet seen: `b` in the page.
+      third pair had none above the 1M minimum. In the page, seen by the user on 2026-12-06: `b`
+      listed both trips once the bid filters (`v`) were eased, `b` again restored From and To,
+      and the footer and the help list `b`. Which build of the page was used is not recorded.
