@@ -35,6 +35,7 @@ implements, in `docs/decisions/`.
 | [0025](docs/decisions/0025-station-name-to-the-clipboard.md) | Station name to the clipboard | user for the keys, the text, the stations covered, and names with `(` left as they are; plan for the rest | Accepted |
 | [0026](docs/decisions/0026-stop-when-esi-does-not-answer.md) | Stop when ESI does not answer | user on 2026-12-02 for stopping the whole job, what is said, the jobs covered, the window in which the downtime is named, and a request keeping its turn; plan for the threshold and what counts as an answer | Accepted |
 | [0027](docs/decisions/0027-browser-demo.md) | A browser demo with Ratzilla | user on 2026-12-05 for the demo, taking eve_lpstore's decisions, the scan scope, and the deploy; plan for the rest | Accepted |
+| [0028](docs/decisions/0028-both-ways.md) | Lists of places, and `b` for both ways | user on 2026-12-06 for the key, the lists, what is listed, the toggle, and the cached scan; plan for the rest | Accepted |
 
 ## To verify against ESI
 
@@ -1076,3 +1077,37 @@ WebDriver.
     seen: the link opening the deployed page.
   - Reported by the user on 2026-12-06: the README's **demo** link on GitHub opened the deployed
     page, and a scan ran there.
+
+### Phase 9: Both ways
+
+Chosen by the user on 2026-12-06: `b` sets From and To to the selected deal's two systems, each way,
+so the trip back shows beside the trip there (0028). Tasks follow `docs/orchestration.md`.
+
+- [ ] P9-1 Lists of places in From and To (0028, 0007)
+      Depends on: none. Areas: `src/market/query.rs` (`Place`, `Query`, `Ends`), `src/options.rs`,
+      `src/cli.rs` (the option table and `--help`), the filters form's hints, `README.md` (options,
+      the form), ADR 0028 if the design moves. Model: Opus/high.
+      Acceptance: tests for reading a list (names, `region:` and `system:`, `any` in a list,
+      spaces, one place as before, an empty place, a mistake that names the place), for `Ends`
+      with a list at each end (the union of places, the systems and regions the plan fetches), and
+      for options read from the command line and from saved text; the README and `--help` tests
+      pass; the Quick CI row.
+      Marks: full CI. Decision: may need one, 0028 pre-assigned.
+      From and To each take a list separated by commas; a system passes an end when any place of
+      its list holds it. `Query` is `Copy` today and is copied through the engine and the view: keep
+      the change to the type small, and say in the report how a list is held and why.
+- [ ] P9-2 `b` for both ways (0028)
+      Depends on: P9-1. Areas: `src/tui/app.rs` (keys), `src/tui/session.rs` (the action and the
+      scan), `src/tui/ui/popups.rs` (help), the footer, `README.md` (keys). Model: Sonnet/medium.
+      Acceptance: view tests that `b` sets From to `Y, X` and To to `X, Y` from the selected deal
+      and scans from the cache; that `b` again restores the earlier From and To; that `b` after
+      another change of the filters starts from the selected deal; that `b` is refused during a
+      search, a re-check, or `i`, and does nothing with no deal selected; that a system named as a
+      region is written with `system:`; that the help and the footer list `b`, in the page too; the
+      Quick CI row.
+      Marks: full CI. Decision: none (0028).
+- [ ] P9-3 Both ways in a live view (0028)
+      Depends on: P9-2. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
+      Acceptance: what was seen, recorded here.
+      Marks: exit; user-run, in the terminal view and in the page: `b` on a deal, the list with both
+      trips, `b` again restoring the filters, and the tokens the scan cost. Decision: none.
