@@ -1146,5 +1146,11 @@ so the trip back shows beside the trip there (0028). Tasks follow `docs/orchestr
       Seen by the user on 2026-12-06 in the terminal view, with the release build of 8e14f18: `b`
       on a deal listed trips both ways, with Amarr and Jita at a 60,000 m3 hold, and few routes
       paid both ways; `b` again restored the earlier From and To; a change of the hold's size
-      between the two presses, then `b`, also restored them, as ADR 0028 says. Not yet seen: the
-      tokens the scan after `b` cost, and anything of `b` in the page.
+      between the two presses, then `b`, also restored them, as ADR 0028 says. The scan after `b`
+      on Jita to Amarr, at the 60,000 m3 hold, showed about 600 pages; its log line, named as that
+      scan by the user, says 1,219 tokens by ESI's count over 611 responses. Inferred from the
+      README's 2 tokens for a body and 1 for an unchanged page: 608 bodies and 3 unchanged, so the
+      cached books had expired and nearly every page was fetched again, about a tenth of the
+      12,000 tokens a window measured on 2026-11-30. Scans whose log line says 0 tokens over 0
+      responses were answered from the cache; which presses they were is not recorded. The count is
+      in the log (`w`), not on screen. Not yet seen: `b` in the page.
