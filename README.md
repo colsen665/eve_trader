@@ -94,8 +94,8 @@ repository: those of `actions/checkout` v7.0.1, `Swatinem/rust-cache` v2.9.3,
 `actions/upload-pages-artifact` v5.0.0, and `actions/deploy-pages` v5.0.1 are the commits of those
 tags, and that of `dtolnay/rust-toolchain` is the head of its `stable` branch, a commit of
 2026-11-15. The binaryen version_131 tarball was downloaded once that day and matched the SHA-256 in
-the workflow. The workflow has not run on GitHub yet, so that it builds and deploys there is
-**unverified**.
+the workflow. On 2026-12-06 the workflow built and deployed the page from `master`, and a run on
+another branch built it without deploying.
 
 A visit fetches `index.html`, the page's script and wasm (about 1.8 MB gzipped, as the text beside
 the view says), and `data/static_data.json` (about 0.4 MB gzipped). Scans then fetch ESI from the
@@ -449,11 +449,11 @@ These are assumptions the results depend on that have not been checked in the ga
   preflights, and that `Last-Modified`, `X-Ratelimit-Used`, and the error-limit headers can be read,
   are **unverified**. So is how ESI answers requests sent with the fetch cache mode `no-store`,
   whether a 304 still comes back for `If-None-Match`, and what it costs.
-- The deployed demo: that the workflow builds and deploys on GitHub, and that the link at the start
-  of this file opens the page, are checked after the first deployment, and are **unverified** until
-  then. So are the workflow's concurrency, its timeouts, and the deployment branch rule's refusal of
-  another branch, which are from GitHub's documentation. The action pins and the binaryen checksum
-  were checked on 2026-12-06 (*The page*).
+- The deployed demo: the workflow's concurrency, its timeouts, and the deployment branch rule's
+  refusal of another branch are from GitHub's documentation and **unverified**. That it builds and
+  deploys from `master`, builds without deploying from another branch, and that the link at the
+  start of this file opens the page were seen on 2026-12-06. The action pins and the binaryen
+  checksum were checked on 2026-12-06 (*The page*).
 
 ## ESI use
 

@@ -779,6 +779,8 @@ Chosen by the user on 2026-12-05: the view in the browser, linked as **demo** in
 paragraph, on eve_lpstore's decisions as they stand (0027). Publishing the repository on GitHub is
 not part of this plan; P8-10 and P8-11 need it. Tasks follow `docs/orchestration.md`.
 
+Done on 2026-12-06. The user published the repository that day as `colsen665/eve_trader`.
+
 Found before any code, on 2026-12-05: `tui` is already in the library (`src/lib.rs`), so
 eve_lpstore's move of the view out of `main.rs` has no counterpart here. `rayon` is used in
 `src/deals/search.rs` and `src/tui/row.rs`; `spawn_blocking` in `src/engine.rs` (`blocking`),
@@ -999,7 +1001,7 @@ WebDriver.
     names (the one `POST`), the peak memory, and a request with `If-None-Match`.
   - Checked with what was seen, chosen by the user on 2026-12-06. What was not reported stays
     unverified, and the README's *Unverified* list is to name it (P8-11).
-- [ ] P8-10 The Pages workflow (0027)
+- [x] P8-10 The Pages workflow (0027)
       Depends on: P8-2, P8-6. Areas: a new `.github/workflows/pages.yml`. Model: Sonnet/medium.
       Acceptance: the workflow parses; its build steps run locally as written and give the site;
       a run on a branch builds without deploying.
@@ -1052,7 +1054,15 @@ WebDriver.
       I6 no Content-Security-Policy, I7 pull requests from forks, which are not built.
     - Unverified until a run on GitHub: the concurrency, the timeouts, and the branch rule's
       refusal, taken from GitHub's documentation.
-- [ ] P8-11 The README's demo link (0027)
+  - Run on GitHub on 2026-12-06. Run 47672005484, `master` at `a6e77b6`: the build took 11 min 12 s
+    and the deploy 11 s, both succeeded; the extraction on the runner wrote 2,565,585 bytes and the
+    data check passed with the counts above. Run 47673401340, the branch `check-branch-build` at
+    `decd9be`, pushed for this check and deleted after it: the build succeeded in 8 min 4 s and the
+    deploy job was skipped; the repository's only deployment is that of `master`. Fetched over
+    HTTPS after the deploy: the page, the script (71,001 bytes), the wasm (3,088,902), and the data
+    answered 200, and `/eve_trader` redirected with 301 to `/eve_trader/`. Still unverified: the
+    concurrency, the timeouts, and the branch rule's refusal, which the branch run did not reach.
+- [x] P8-11 The README's demo link (0027)
       Depends on: P8-9, P8-10. Areas: `README.md`. Model: Sonnet/medium.
       Acceptance: the README's first paragraph links the Pages URL as **demo**; the README says how
       to build the page and what it fetches; the browser's open items are under *Unverified*; the
@@ -1064,3 +1074,5 @@ WebDriver.
     *The page* says how to build the page and what it fetches; *Unverified* names the P8-9 items
     not reported, the CORS and `no-store` items, and the deployed demo. README tests pass. Not yet
     seen: the link opening the deployed page.
+  - Reported by the user on 2026-12-06: the README's **demo** link on GitHub opened the deployed
+    page, and a scan ran there.

@@ -87,11 +87,12 @@ The repository is published (user, 2026-12-06), at https://github.com/colsen665/
   drawing under WebGL2, it is revisited here too.
 - The browser has one thread. The search's `rayon` work and what runs in `spawn_blocking` natively
   runs on the page's thread there, and a long step holds up the drawing.
-- The Pages workflow and the README link are checked after the first deployment. Until then that
-  the workflow runs on GitHub, and that the link opens the page, are not verified, nor are its
-  concurrency, its timeouts, and the deployment branch rule's refusal of another branch, which are
-  from GitHub's documentation. Its build steps were run locally on 2026-12-06 with the static data
-  extracted earlier, and the data check against that file and against damaged copies of it.
+- The Pages workflow ran on GitHub on 2026-12-06: from `master` it built and deployed the page,
+  from another branch it built without deploying, and the README link opened the page (the user).
+  Its concurrency, its timeouts, and the deployment branch rule's refusal of another branch are
+  from GitHub's documentation and not verified. Its build steps were run locally on 2026-12-06
+  with the static data extracted earlier, and the data check against that file and against damaged
+  copies of it.
 - What ESI's CORS rules allow for `If-None-Match` and for `POST /universe/names/` is not verified
   (see `TODO.md`, *To verify against ESI*).
 
