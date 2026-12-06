@@ -29,8 +29,9 @@ any other change runs a scan, taking what the cache holds (0021).
 - `b` runs a scan from the cache, as the filters form does when the filters change. Chosen by the
   user, over answering a narrower query from memory.
 - `b` again, while From and To are still what `b` set, puts back the From and To from before it.
-  They are kept for the session only; a later change of the filters makes the next `b` start from
-  the selected deal again. Chosen by the user.
+  They are kept for the session only; a later change of From or To makes the next `b` start from
+  the selected deal again. A change of the other filters, or of the sort, between the two presses
+  does not. Chosen by the user; the second sentence settled on 2026-12-06, when P9-2 was built.
 - The other filters stay as they are. The settings are saved after `b`, as after the form.
 - While a search, a re-check, or `i` runs, `b` is refused as `f`, `u`, and `r` are. With no deal
   selected it does nothing, as `r`. The page has the key too.

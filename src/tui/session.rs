@@ -10,12 +10,70 @@ use crate::esi::{Budget, ErrorLimit, Freshness, Spent, unix_now};
 use crate::format::{format_number, short};
 use crate::interest::{self, Refresh};
 use crate::market::outage::Unavailable;
-use crate::options::{Options, Settings};
+use crate::market::query::Place;
+use crate::options::{Field, Mistake, Options, Settings};
 use crate::rt::{self, MaybeSend, Task, clock::Instant};
 use crate::saved;
 use crate::text_store::SharedTextStore;
 use std::sync::{Arc, RwLock};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+/// Why settings are not used.
+enum Refused {
+    /// What in them cannot be read.
+    Mistakes(Vec<Mistake>),
+    /// What they ask for cannot be planned.
+    Plan(String),
+}
+
+/// The first mistake of settings, as a line for the footer.
+fn first_mistake(mistakes: &[Mistake]) -> String {
+    mistakes.first().map_or(String::new(), Mistake::with_option)
+}
+
+/// The From and To that `b` set, and those it replaced, as the settings hold them. A second `b`
+/// puts the earlier ones back while the settings still hold what it set (ADR 0028).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BothWays {
+    from: String,
+    to: String,
+    before_from: Option<String>,
+    before_to: Option<String>,
+}
+
+impl BothWays {
+    /// What `b` sets for a deal from `source` to `destination`, written as `Place::text` writes.
+    fn new(settings: &Settings, source: &str, destination: &str) -> Self {
+        Self {
+            from: format!("{destination}, {source}"),
+            to: format!("{source}, {destination}"),
+            before_from: settings.get(Field::From).map(str::to_string),
+            before_to: settings.get(Field::To).map(str::to_string),
+        }
+    }
+
+    /// Whether the settings still have the From and To that `b` set.
+    fn holds(&self, settings: &Settings) -> bool {
+        settings.get(Field::From) == Some(self.from.as_str())
+            && settings.get(Field::To) == Some(self.to.as_str())
+    }
+
+    /// The settings with From and To as `b` sets them.
+    fn applied(&self, settings: &Settings) -> Settings {
+        let mut settings = settings.clone();
+        settings.set(Field::From, Some(&self.from));
+        settings.set(Field::To, Some(&self.to));
+        settings
+    }
+
+    /// The settings with From and To as they were before `b`.
+    fn undone(&self, settings: &Settings) -> Settings {
+        let mut settings = settings.clone();
+        settings.set(Field::From, self.before_from.as_deref());
+        settings.set(Field::To, self.before_to.as_deref());
+        settings
+    }
+}
 
 /// What was fetched, which jobs search and change in turn.
 type Data = Arc<RwLock<Loaded>>;
@@ -86,6 +144,8 @@ pub(super) struct Session {
     /// It goes on beside the jobs, whatever they do.
     naming: bool,
     naming_again: bool,
+    /// What the last `b` set and replaced. It is kept for the session only.
+    both: Option<BothWays>,
 }
 
 impl Session {
@@ -116,6 +176,7 @@ impl Session {
             incoming: None,
             naming: false,
             naming_again: false,
+            both: None,
         }
     }
 
@@ -238,6 +299,7 @@ impl Session {
             Action::Search => self.search(app),
             Action::Recheck => self.recheck(app),
             Action::Interest => self.interest(app),
+            Action::Both => self.both_ways(app),
             Action::Cancel => {
                 self.stop();
                 app.stopped("Stopped".to_string(), false);
@@ -249,31 +311,85 @@ impl Session {
     fn apply(&mut self, app: &mut App) {
         let Some(form) = &mut app.form else { return };
         let settings = form.settings(&app.settings);
-        let options = match Options::parse(&settings, &self.engine.statics, true) {
-            Ok(options) => options,
-            Err(mistakes) => {
-                form.set_mistakes(mistakes);
-                return;
-            }
-        };
-        let plan = match self.plan(&options) {
-            Ok(plan) => plan,
-            Err(why) => {
+        let (options, plan) = match self.prepare(&settings) {
+            Ok(prepared) => prepared,
+            Err(Refused::Mistakes(mistakes)) => return form.set_mistakes(mistakes),
+            Err(Refused::Plan(why)) => {
                 form.note = Some(why);
                 return;
             }
         };
-        let kind = form.kind;
+        // Only the filters form scans.
+        let scan = (form.kind == FormKind::Filters).then_some(Freshness::Cached);
+        if !self.proceed(app, settings, options, plan, scan) {
+            app.complain("There is nothing in memory to search. f asks for filters");
+        }
+    }
+
+    /// `b`: sets From and To to the selected deal's two systems, each way, or puts back those from
+    /// before the last `b` while the settings still hold what it set (ADR 0028). Where the new
+    /// settings cannot be used, the filters stay as they were.
+    fn both_ways(&mut self, app: &mut App) {
+        let Some((settings, both)) = self.both_settings(app) else {
+            return;
+        };
+        match self.prepare(&settings) {
+            Ok((options, plan)) => {
+                self.both = both;
+                self.proceed(app, settings, options, plan, Some(Freshness::Cached));
+            }
+            Err(Refused::Mistakes(mistakes)) => app.complain(first_mistake(&mistakes)),
+            Err(Refused::Plan(why)) => app.complain(why),
+        }
+    }
+
+    /// The settings `b` asks for, with what to remember of them: those with the earlier places put
+    /// back, or those with the selected deal's two systems. `None` where there is nothing to do.
+    fn both_settings(&self, app: &mut App) -> Option<(Settings, Option<BothWays>)> {
+        if let Some(both) = self.both.as_ref().filter(|both| both.holds(&app.settings)) {
+            return Some((both.undone(&app.settings), None));
+        }
+        let statics = &self.engine.statics;
+        let name = |system| Place::System(system).text(statics);
+        let (source, destination) = app
+            .selected_row()
+            .map(|row| (name(row.deal.from.system), name(row.deal.to.system)))?;
+        let (Some(source), Some(destination)) = (source, destination) else {
+            app.complain("A system of the deal has no name to search for");
+            return None;
+        };
+        let both = BothWays::new(&app.settings, &source, &destination);
+        Some((both.applied(&app.settings), Some(both)))
+    }
+
+    /// Reads the settings and plans what they ask for.
+    fn prepare(&self, settings: &Settings) -> Result<(Options, Plan), Refused> {
+        let options =
+            Options::parse(settings, &self.engine.statics, true).map_err(Refused::Mistakes)?;
+        let plan = self.plan(&options).map_err(Refused::Plan)?;
+        Ok((options, plan))
+    }
+
+    /// Takes the settings in and saves them. The same places as in memory are searched there, and
+    /// other places are scanned, with `scan` as the freshness (ADR 0021). Returns false, having
+    /// started nothing, where they are not in memory and `scan` is `None`.
+    fn proceed(
+        &mut self,
+        app: &mut App,
+        settings: Settings,
+        options: Options,
+        plan: Plan,
+        scan: Option<Freshness>,
+    ) -> bool {
         app.settings = settings;
         self.remember(app);
-        match self.in_memory(&options) {
+        match (self.in_memory(&options), scan) {
             // The same places are asked for, so what is in memory answers.
-            Some(data) => self.search_in(app, data, options),
-            None if kind == FormKind::Filters => {
-                self.scan(app, options, plan, Freshness::Cached);
-            }
-            None => app.complain("There is nothing in memory to search. f asks for filters"),
+            (Some(data), _) => self.search_in(app, data, options),
+            (None, Some(freshness)) => self.scan(app, options, plan, freshness),
+            (None, None) => return false,
         }
+        true
     }
 
     fn plan(&self, options: &Options) -> Result<Plan, String> {
@@ -409,13 +525,7 @@ impl Session {
                     None => app.complain("There is nothing in memory to search"),
                 }
             }
-            Err(mistakes) => {
-                app.complain(
-                    mistakes
-                        .first()
-                        .map_or(String::new(), |it| it.with_option()),
-                );
-            }
+            Err(mistakes) => app.complain(first_mistake(&mistakes)),
         }
     }
 

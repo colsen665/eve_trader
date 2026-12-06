@@ -329,8 +329,8 @@ fn footer_keys(app: &App, page: bool) -> &'static str {
         }
         _ => quits(
             page,
-            "f filters v bids s/S sort F flags u scan r check i items e order ? help q quit",
-            "f filters v bids s/S sort F flags u scan r check i items e order ? help",
+            "f filters v bids s/S sort u scan r check i items b both e order ? help q quit",
+            "f filters v bids s/S sort u scan r check i items b both e order ? help",
         ),
     }
 }

@@ -264,9 +264,11 @@ fn keys_ask_for_a_scan_a_recheck_and_the_end() {
     let mut view = app(3);
     assert_eq!(press(&mut view, "u"), [Action::Scan]);
     assert_eq!(press(&mut view, "r"), [Action::Recheck]);
+    assert_eq!(press(&mut view, "b"), [Action::Both]);
     assert_eq!(press(&mut view, "q"), [Action::Quit]);
     let mut none = app(0);
     assert_eq!(press(&mut none, "r"), [], "nothing to re-check");
+    assert_eq!(press(&mut none, "b"), [], "no deal to go both ways from");
     assert_eq!(press(&mut none, "jknN"), []);
     assert_eq!(press(&mut none, "S"), []);
     assert_eq!(none.selected, 0);
@@ -278,7 +280,7 @@ fn a_running_scan_can_only_be_stopped() {
         let mut app = app(3);
         app.started(job, "Scanning".to_string(), 4);
         assert!(app.shows_progress());
-        assert_eq!(press(&mut app, "surfFv/?jS"), []);
+        assert_eq!(press(&mut app, "surfFvb/?jS"), []);
         assert_eq!((app.selected, app.reversed), (0, false));
         assert_eq!(app.on_key(key(KeyCode::Esc)), Action::Cancel);
         assert_eq!(press(&mut app, "q"), [Action::Quit]);
@@ -290,7 +292,7 @@ fn a_running_recheck_lets_the_list_be_read_and_nothing_else_be_started() {
     let mut app = app(3);
     app.started(Job::Recheck, "Re-checking".to_string(), 4);
     assert!(!app.shows_progress());
-    for busy in "surfFv".chars() {
+    for busy in "surfFvb".chars() {
         assert_eq!(press(&mut app, &busy.to_string()), [], "{busy}");
         assert!(app.status.as_ref().unwrap().0.contains("Esc"), "{busy}");
         assert!(app.form.is_none());
@@ -316,7 +318,7 @@ fn i_fetches_the_items_of_interest_and_nothing_else_starts_while_it_runs() {
         app.status,
         Some(("Fetching 5 items of interest".to_string(), false))
     );
-    for busy in "surfFvi".chars() {
+    for busy in "surfFvbi".chars() {
         assert_eq!(press(&mut app, &busy.to_string()), [], "{busy}");
         let said = &app.status.as_ref().unwrap().0;
         assert_eq!(
@@ -734,4 +736,27 @@ fn what_the_view_found_before_its_first_frame_is_in_the_opening_form_and_the_log
     quiet.opening_notes(Vec::new());
     assert_eq!(quiet.form.as_ref().unwrap().note, None);
     assert!(quiet.log.is_empty());
+}
+
+#[test]
+fn b_asks_for_both_ways_from_either_pane_and_is_refused_while_a_job_runs() {
+    let mut view = app(3);
+    assert_eq!(press(&mut view, "b"), [Action::Both]);
+    view.on_key(key(KeyCode::Tab));
+    assert_eq!(view.focus, Pane::Details);
+    assert_eq!(press(&mut view, "b"), [Action::Both]);
+    let said = [
+        (Job::Search, "A search is running"),
+        (Job::Recheck, "A re-check is running. Esc stops it"),
+        (
+            Job::Interest,
+            "The items of interest are being fetched. Esc stops it",
+        ),
+    ];
+    for (job, why) in said {
+        let mut view = app(3);
+        view.started(job, "Running".to_string(), 4);
+        assert_eq!(press(&mut view, "b"), [], "{job:?}");
+        assert_eq!(view.status, Some((why.to_string(), true)), "{job:?}");
+    }
 }

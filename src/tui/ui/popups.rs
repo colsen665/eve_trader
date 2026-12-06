@@ -19,6 +19,12 @@ pub(in crate::tui) const KEYS: &[(&str, &str)] = &[
         "re-check the selected deal: fetch only its items, and show what changed",
     ),
     (
+        "b",
+        "both ways: From becomes the selected deal's destination system and then its source, and To \
+         the source and then the destination, and a scan from the cache lists both trips. b again, \
+         while From and To are still what it set, puts the earlier ones back",
+    ),
+    (
         "i",
         "fetch only the items of interest of the hold, each alone or its whole region where that \
          costs fewer tokens, and search again in memory",

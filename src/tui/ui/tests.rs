@@ -1100,7 +1100,7 @@ fn the_help_has_every_key_and_the_flags() {
 #[test]
 fn the_footer_has_the_status_and_the_keys() {
     let mut app = app(3);
-    let keys = "f filters v bids s/S sort F flags u scan r check i items e order ? help q quit";
+    let keys = "f filters v bids s/S sort u scan r check i items b both e order ? help q quit";
     let shown = text(&app, 80, 24);
     has(&shown, "found");
     has(&shown, keys);
@@ -1775,7 +1775,7 @@ fn footers() -> Vec<(&'static str, App, &'static str, bool)> {
     let opening = App::new(settings("60k"));
     let mut opening_scan = App::new(settings("60k"));
     opening_scan.started(Job::Scan, "Scanning".to_string(), 4);
-    let list = "f filters v bids s/S sort F flags u scan r check i items e order ? help q quit";
+    let list = "f filters v bids s/S sort u scan r check i items b both e order ? help q quit";
     let scroll = "Up, Down, PgUp, PgDn scroll  any other closes";
     vec![
         ("the list", app(3), list, true),
@@ -1882,6 +1882,8 @@ fn the_page_help_leaves_the_quit_row_out_and_the_terminal_help_keeps_it() {
     let in_page = text_in(&help, true, 120, 100);
     has(&in_terminal, "q, Ctrl-C quit");
     has(&in_page, "? this help");
+    has(&in_page, "both ways");
+    has(&in_terminal, "both ways");
     has_not(&in_page, "Ctrl-C");
     has_not(&in_page, "quit");
 }

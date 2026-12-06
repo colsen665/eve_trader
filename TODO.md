@@ -1108,7 +1108,7 @@ so the trip back shows beside the trip there (0028). Tasks follow `docs/orchestr
       7 of them added, 18 s warm in the task's worktree. The page built with `trunk` and was not
       opened. Observed in the local static data: no region or system name has a comma, so a name
       with one is not provided for. Not seen in a live view or the page (P9-3).
-- [ ] P9-2 `b` for both ways (0028)
+- [x] P9-2 `b` for both ways (0028)
       Depends on: P9-1. Areas: `src/tui/app.rs` (keys), `src/tui/session.rs` (the action and the
       scan), `src/tui/ui/popups.rs` (help), the footer, `README.md` (keys). Model: Sonnet/medium.
       Acceptance: view tests that `b` sets From to `Y, X` and To to `X, Y` from the selected deal
@@ -1118,6 +1118,16 @@ so the trip back shows beside the trip there (0028). Tasks follow `docs/orchestr
       region is written with `system:`; that the help and the footer list `b`, in the page too; the
       Quick CI row.
       Marks: full CI. Decision: none (0028).
+      Done 2026-12-06. `Action::Both` in `src/tui/app.rs`; the session keeps what `b` set and
+      replaced (`BothWays` in `src/tui/session.rs`), for the session only. `b` again restores
+      while the From and To text is what `b` wrote; only a change of From or To ends that, chosen
+      by the user on 2026-12-06 and written into ADR 0028. The form and `b` share `prepare` (read,
+      plan) and `proceed` (save, then memory or a scan from the cache). The footer drops `F flags`
+      to fit `b both` in 80 columns, chosen by the user; the help and the README keep `F`.
+      Observed in a session test: the scan after `b` asked only for the two books not already
+      cached. Quick CI row: 588 tests, 8 of them added, 22 s warm in the task's worktree. The page
+      built with `trunk` before the review fixes and not after; it was not opened. Not seen in a
+      live view or the page (P9-3).
 - [ ] P9-3 Both ways in a live view (0028)
       Depends on: P9-2. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
       Acceptance: what was seen, recorded here.

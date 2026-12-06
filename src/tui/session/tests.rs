@@ -2,9 +2,11 @@ use super::*;
 use crate::esi::cache::scratch_dir;
 use crate::esi::markets::Side;
 use crate::esi::test_market::{TAKEN, TestMarket, order, statics};
+use crate::graph::tests::named_world;
 use crate::interest::{Interest, Paid};
 use crate::market::fetch::Progress;
 use crate::options::Field;
+use crate::static_data::StaticData;
 use crate::tui::app::Overlay;
 use crate::tui::keys::KeyCode;
 use crate::tui::test_support::{clipboard, key, letter};
@@ -30,6 +32,10 @@ struct View {
 
 impl View {
     async fn new(name: &str) -> Self {
+        Self::with_statics(name, statics()).await
+    }
+
+    async fn with_statics(name: &str, statics: StaticData) -> Self {
         let dir = scratch_dir(&format!("session_{name}"));
         let market = TestMarket::start().await;
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -40,7 +46,7 @@ impl View {
             retries: 1,
             ..EsiConfig::default()
         });
-        let engine = Arc::new(Engine::new(statics(), Arc::new(client), &dir.join("data")));
+        let engine = Arc::new(Engine::new(statics, Arc::new(client), &dir.join("data")));
         Self {
             app: App::new(Settings::default()),
             session: Session::new(engine, dir.join("config"), sender),
@@ -334,6 +340,183 @@ async fn limits_for_the_same_places_search_in_memory_and_other_places_are_scanne
     assert_eq!(view.app.job, Some(Job::Scan));
     view.idle().await;
     assert_eq!(view.app.selected_row().unwrap().to_system, "S2");
+}
+
+fn places(view: &View) -> (Option<&str>, Option<&str>) {
+    let settings = &view.app.settings;
+    (settings.get(Field::From), settings.get(Field::To))
+}
+
+#[tokio::test]
+async fn b_lists_both_trips_scans_from_the_cache_and_keeps_the_other_filters() {
+    let mut view = View::with_deals("both").await;
+    assert_eq!(places(&view), (Some("S1"), Some("S4")));
+    let row = view.app.selected_row().unwrap();
+    assert_eq!(
+        (row.from_system.as_str(), row.to_system.as_str()),
+        ("S1", "S4")
+    );
+    let before = view.requests();
+    view.press(KeyCode::Char('b'));
+    assert_eq!(
+        view.app.job,
+        Some(Job::Scan),
+        "a scan, not a search in memory"
+    );
+    assert_eq!(places(&view), (Some("S4, S1"), Some("S1, S4")));
+    view.idle().await;
+    let results = view.app.results.as_ref().unwrap();
+    assert_eq!(places(&view), (Some("S4, S1"), Some("S1, S4")));
+    let list = |text| crate::market::query::Places::parse(text, &statics()).unwrap();
+    assert_eq!(results.options.query.from, list("S1, S4"));
+    assert_eq!(results.options.query.to, list("S4, S1"));
+    assert_eq!(view.app.selected_row().unwrap().to_system, "S4");
+    // The other filters stay, and the settings are saved as after the form.
+    assert_eq!(view.app.settings.get(Field::Cargo), Some("1000"));
+    assert_eq!(view.app.settings.get(Field::MinProfit), Some("0"));
+    let saved = view.saved();
+    assert_eq!(saved.get(Field::From), Some("S4, S1"));
+    assert_eq!(saved.get(Field::To), Some("S1, S4"));
+    assert_eq!(saved.get(Field::Cargo), Some("1000"));
+    // The books of the trip there are in the cache from the first scan. The trip back needs two
+    // that were not fetched, and only those are requested.
+    let mut asked = view.market.targets(before);
+    asked.sort();
+    assert_eq!(
+        asked,
+        [
+            "/markets/1/orders/?order_type=buy&page=1",
+            "/markets/2/orders/?order_type=sell&page=1",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn b_again_puts_back_the_places_from_before_it() {
+    let mut view = View::with_deals("both_back").await;
+    view.press(KeyCode::Char('b'));
+    view.idle().await;
+    view.press(KeyCode::Char('b'));
+    assert_eq!(view.app.job, Some(Job::Scan));
+    assert_eq!(places(&view), (Some("S1"), Some("S4")));
+    view.idle().await;
+    assert_eq!(places(&view), (Some("S1"), Some("S4")));
+    let saved = view.saved();
+    assert_eq!(
+        (saved.get(Field::From), saved.get(Field::To)),
+        (Some("S1"), Some("S4"))
+    );
+    assert_eq!(view.session.both, None);
+    // A third press starts from the selected deal again.
+    view.press(KeyCode::Char('b'));
+    view.idle().await;
+    assert_eq!(places(&view), (Some("S4, S1"), Some("S1, S4")));
+}
+
+#[tokio::test]
+async fn b_after_another_change_of_the_places_starts_from_the_selected_deal() {
+    let mut view = View::with_deals("both_changed").await;
+    view.press(KeyCode::Char('b'));
+    view.idle().await;
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::From, "S1");
+    view.fill(Field::To, "S2");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert_eq!(places(&view), (Some("S1"), Some("S2")));
+    assert_eq!(view.app.selected_row().unwrap().to_system, "S2");
+    view.press(KeyCode::Char('b'));
+    assert_eq!(places(&view), (Some("S2, S1"), Some("S1, S2")));
+    view.idle().await;
+    // What the second b puts back is what was there before it, not before the first.
+    view.press(KeyCode::Char('b'));
+    assert_eq!(places(&view), (Some("S1"), Some("S2")));
+    view.idle().await;
+}
+
+#[tokio::test]
+async fn b_is_refused_while_a_search_a_recheck_or_i_runs() {
+    let mut view = View::with_deals("both_busy").await;
+    let before = view.app.settings.clone();
+    for (key, job) in [
+        ('s', Job::Search),
+        ('r', Job::Recheck),
+        ('i', Job::Interest),
+    ] {
+        view.press(KeyCode::Char(key));
+        assert_eq!(view.app.job, Some(job), "{key}");
+        let sorted = view.app.settings.clone();
+        view.press(KeyCode::Char('b'));
+        assert_eq!(view.app.job, Some(job), "{key}");
+        assert!(view.app.status.as_ref().unwrap().1, "{key}");
+        assert_eq!(view.app.settings, sorted, "{key}");
+        assert_eq!(view.session.both, None, "{key}");
+        view.idle().await;
+    }
+    assert_eq!(
+        places(&view),
+        (before.get(Field::From), before.get(Field::To))
+    );
+}
+
+#[tokio::test]
+async fn b_does_nothing_with_no_deal_selected() {
+    let mut view = View::with_deals("both_none").await;
+    view.press(KeyCode::Char('v'));
+    view.fill(Field::SkipBids, "1");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(view.app.selected_row().is_none());
+    let (settings, before) = (view.app.settings.clone(), view.requests());
+    view.press(KeyCode::Char('b'));
+    assert_eq!(view.app.job, None);
+    assert_eq!(view.app.settings, settings);
+    assert_eq!((view.session.both.clone(), view.requests()), (None, before));
+    assert_eq!(view.app.status, None);
+}
+
+#[tokio::test]
+async fn b_that_cannot_be_planned_complains_and_leaves_the_filters() {
+    let mut view = View::with_deals("both_plan").await;
+    // No place passes a security of 0.2, which no form leaves with a list on screen.
+    view.app.settings.set(Field::ToSecurity, Some("0.2"));
+    let settings = view.app.settings.clone();
+    view.press(KeyCode::Char('b'));
+    assert_eq!(view.app.job, None);
+    assert_eq!(view.app.settings, settings);
+    assert_eq!(view.session.both, None);
+    let (said, problem) = view.app.status.clone().unwrap();
+    assert!(problem && said.contains("Widen"), "{said}");
+}
+
+#[tokio::test]
+async fn b_writes_a_system_named_as_a_region_with_system_before_it() {
+    // The test world with system 4, in region 2, named as that region is.
+    let statics = named_world(
+        &[(1, 0.9, 1), (2, 0.9, 1), (3, 0.7, 1), (4, 0.6, 2)],
+        &[(1, 2), (2, 3), (3, 4)],
+        1,
+        &[(4, "R2")],
+    );
+    let mut view = View::with_statics("both_named", statics).await;
+    view.fill(Field::From, "S1");
+    view.fill(Field::To, "system:R2");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    assert_eq!(
+        (row.from_system.as_str(), row.to_system.as_str()),
+        ("S1", "R2")
+    );
+    view.press(KeyCode::Char('b'));
+    assert_eq!(
+        places(&view),
+        (Some("system:R2, S1"), Some("S1, system:R2"))
+    );
+    assert!(view.app.form.is_none() && view.app.job == Some(Job::Scan));
+    view.idle().await;
 }
 
 #[tokio::test]

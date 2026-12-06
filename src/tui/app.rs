@@ -36,6 +36,9 @@ pub enum Action {
     Send,
     /// Send the name of the selected deal's station at one end to the clipboard.
     SendName(End),
+    /// Search both ways between the selected deal's systems, or put back the places from before
+    /// (ADR 0028). The session keeps what it replaced.
+    Both,
 }
 
 /// An end of a deal.
@@ -464,7 +467,7 @@ impl App {
                 self.selected = self.rows().len().saturating_sub(1 + self.selected);
             }
             KeyCode::Esc if self.is_fetching() => return Action::Cancel,
-            KeyCode::Char('f' | 'v' | 'u' | 'r' | 'i') if self.job.is_some() => {
+            KeyCode::Char('f' | 'v' | 'u' | 'r' | 'b' | 'i') if self.job.is_some() => {
                 self.complain(self.busy());
             }
             KeyCode::Char('s' | 'F') if self.is_fetching() => {
@@ -474,6 +477,7 @@ impl App {
             KeyCode::Char('v') => self.open_form(FormKind::Display),
             KeyCode::Char('u') => return Action::Scan,
             KeyCode::Char('r') if self.selected_row().is_some() => return Action::Recheck,
+            KeyCode::Char('b') if self.selected_row().is_some() => return Action::Both,
             KeyCode::Char('c') if self.selected_row().is_some() => {
                 return Action::SendName(End::From);
             }

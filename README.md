@@ -215,6 +215,7 @@ Keys of the list, which `?` also shows:
 | `v` | The display form: the bid filters and how many hauls are listed. It searches what is in memory, and fetches only the destination's sell orders when a filter compares with them |
 | `u` | Scan again with the settings on screen, asking ESI about every page |
 | `r` | Re-check the selected haul: fetch only its items, and show what changed |
+| `b` | Both ways: sets From to the selected haul's destination system and then its source system, and To to the source and then the destination, by name, and scans from the cache. `b` again, while From and To are still what it set, puts the earlier ones back |
 | `i` | Fetch only the items of interest of the hold, by item or by whole region where that costs fewer tokens, and search again in memory |
 | `e` | The selected haul's items as lines to import into the game's multibuy window. There, `c` sends them to the clipboard |
 | `c`, `C` | Send the selected haul's source station name to the clipboard, and with `C` its destination station name |

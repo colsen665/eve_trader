@@ -180,12 +180,24 @@ pub(crate) mod tests {
         gates: &[(i32, i32)],
         stations: i64,
     ) -> StaticData {
+        named_world(systems, gates, stations, &[])
+    }
+
+    /// The same with the systems in `names` called what they say instead of `S` and their ID.
+    pub(crate) fn named_world(
+        systems: &[(i32, f64, i32)],
+        gates: &[(i32, i32)],
+        stations: i64,
+        names: &[(i32, &str)],
+    ) -> StaticData {
+        let name = |id: i32| match names.iter().find(|(named, _)| *named == id) {
+            Some((_, name)) => name.to_string(),
+            None => format!("S{id}"),
+        };
         let station = |id: i32, number: i64| 60_000_000 + i64::from(id) + 1000 * number;
         let systems_json: Vec<_> = systems
             .iter()
-            .map(|(id, security, region)| {
-                serde_json::json!([id, format!("S{id}"), security, region])
-            })
+            .map(|(id, security, region)| serde_json::json!([id, name(*id), security, region]))
             .collect();
         let regions: std::collections::BTreeSet<i32> = systems.iter().map(|s| s.2).collect();
         let regions: Vec<_> = regions
