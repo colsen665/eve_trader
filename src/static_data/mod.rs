@@ -2,6 +2,8 @@
 
 mod error;
 mod file;
+// The browser does not download the archive: the page fetches the extracted file (ADR 0027).
+#[cfg(not(target_arch = "wasm32"))]
 mod sde;
 mod security;
 
@@ -9,7 +11,7 @@ pub use error::StaticDataError;
 pub use security::{SecurityFilter, displayed_security};
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct System {
@@ -54,6 +56,7 @@ impl StaticData {
     }
 
     /// Downloads the export, about 100 MB, and keeps what is used of it under `data`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn download(data: &Path) -> Result<Self, StaticDataError> {
         let file = sde::download().await?;
         file::write(data, &file)?;
@@ -63,7 +66,8 @@ impl StaticData {
     /// Downloads the export, about 100 MB, and writes what is used of it under `dir` as the plain
     /// JSON text that `from_text` reads, without building the static data. Returns the path of the
     /// file.
-    pub async fn extract_to(dir: &Path) -> Result<PathBuf, StaticDataError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn extract_to(dir: &Path) -> Result<std::path::PathBuf, StaticDataError> {
         let file = sde::download().await?;
         file::write(dir, &file)?;
         Ok(file::path(dir))

@@ -55,6 +55,8 @@ pub(super) fn parse(text: &str) -> Result<DataFile, StaticDataError> {
     Ok(file)
 }
 
+/// Native only, as the download is: the page keeps no file.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn write(data: &Path, file: &DataFile) -> Result<(), StaticDataError> {
     let path = path(data);
     let text = serde_json::to_string(file).map_err(|source| StaticDataError::Json {

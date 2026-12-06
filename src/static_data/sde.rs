@@ -1,13 +1,46 @@
 //! CCP's static data export: its record shapes, and extracting what this program keeps of it.
+//! Native only: the page fetches the file that `examples/extract_static_data.rs` writes.
 
 use super::StaticDataError;
 use super::file::{DataFile, TypeRow, VERSION};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use std::io::{BufRead, BufReader, Cursor};
+use std::io::{BufRead, BufReader, Cursor, Read};
+use std::time::Duration;
 
 const ARCHIVE_URL: &str =
     "https://developers.eveonline.com/static-data/eve-online-static-data-latest-jsonl.zip";
+
+/// Bounds on the download and on what is read from the archive. Each is several times what the
+/// export had, so they stop a server or an archive that is not the export as it was, not an export
+/// that has grown.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Limits {
+    /// To make the connection.
+    connect: Duration,
+    /// With no byte arriving. This is reqwest's read timeout: it starts again at every read of the
+    /// body, so a slow link still finishes the archive however long that takes, and it bounds the
+    /// wait from the request to the response's headers (read in reqwest 0.12.28's source).
+    stall: Duration,
+    /// The archive, which is held in memory whole.
+    body: u64,
+    /// One file of the archive, unpacked.
+    entry: u64,
+    /// One line of a file, its line ending included.
+    line: u64,
+}
+
+pub(super) const LIMITS: Limits = Limits {
+    connect: Duration::from_secs(30),
+    stall: Duration::from_secs(60),
+    // CCP gives the archive as about 100 MB, so about five times that.
+    body: 512 << 20,
+    // The largest file was about 156 MB unpacked, so about six times that.
+    entry: 1 << 30,
+    // No line length was measured. A line is one record, and the largest records, types with their
+    // names and descriptions in each language, are inferred to be well under 1 MB.
+    line: 16 << 20,
+};
 
 const REGIONS: &str = "mapRegions.jsonl";
 const SYSTEMS: &str = "mapSolarSystems.jsonl";
@@ -74,43 +107,82 @@ struct Type {
 
 /// Downloads the whole archive, about 100 MB, and extracts what is kept.
 pub(super) async fn download() -> Result<DataFile, StaticDataError> {
-    let bytes = reqwest::Client::builder()
-        .user_agent(crate::esi::USER_AGENT)
-        .build()?
-        .get(ARCHIVE_URL)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+    let bytes = fetch(&client(&LIMITS, true)?, ARCHIVE_URL, &LIMITS).await?;
     crate::rt::spawn_blocking(move || extract(&bytes))
         .await
         .expect("extracting does not panic")
 }
 
+/// The client for the download. `https_only` refuses a plain `http://` address, the first one or
+/// one that a redirect leads to (read in reqwest 0.12.28's redirect policy). Only tests turn it
+/// off, since the local test server has no TLS.
+fn client(limits: &Limits, https_only: bool) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(crate::esi::USER_AGENT)
+        .https_only(https_only)
+        .connect_timeout(limits.connect)
+        .read_timeout(limits.stall)
+        .build()
+}
+
+/// The body at `url`, refused once it is over `limits.body`: at once when its `Content-Length`
+/// says so, and otherwise as it arrives.
+async fn fetch(
+    client: &reqwest::Client,
+    url: &str,
+    limits: &Limits,
+) -> Result<Vec<u8>, StaticDataError> {
+    const WHAT: &str = "the static data archive";
+    let mut response = client.get(url).send().await?.error_for_status()?;
+    let length = response.content_length();
+    if let Some(length) = length
+        && length > limits.body
+    {
+        return Err(StaticDataError::TooLarge {
+            what: format!("{WHAT}, {length} bytes by its Content-Length,"),
+            limit: limits.body,
+        });
+    }
+    let mut body = Vec::with_capacity(length.unwrap_or(0) as usize);
+    while let Some(chunk) = response.chunk().await? {
+        if (body.len() + chunk.len()) as u64 > limits.body {
+            return Err(StaticDataError::TooLarge {
+                what: WHAT.to_string(),
+                limit: limits.body,
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 pub(super) fn extract(archive: &[u8]) -> Result<DataFile, StaticDataError> {
+    extract_within(archive, &LIMITS)
+}
+
+fn extract_within(archive: &[u8], limits: &Limits) -> Result<DataFile, StaticDataError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(archive))?;
     let mut data = DataFile {
         version: VERSION,
         ..DataFile::default()
     };
-    records(&mut archive, REGIONS, |region: Region| {
+    records(&mut archive, limits, REGIONS, |region: Region| {
         data.regions.push((region.id, region.name.en))
     })?;
-    records(&mut archive, SYSTEMS, |system: System| {
+    records(&mut archive, limits, SYSTEMS, |system: System| {
         data.systems
             .push((system.id, system.name.en, system.security, system.region));
     })?;
-    records(&mut archive, STARGATES, |gate: Stargate| {
+    records(&mut archive, limits, STARGATES, |gate: Stargate| {
         data.gates.push((gate.system, gate.destination.system));
     })?;
-    records(&mut archive, STATIONS, |station: Station| {
+    records(&mut archive, limits, STATIONS, |station: Station| {
         data.stations.push((station.id, station.system));
     })?;
     // The packaged volume is the one that is hauled: a Rifter is 27,289 m³ assembled and 2,500 m³
     // packaged. The export leaves the volume out when it is 0, as it is for some crates. Types
     // without a market group are kept, since some of them have orders (ADR 0018).
-    records(&mut archive, TYPES, |item: Type| {
+    records(&mut archive, limits, TYPES, |item: Type| {
         if item.published {
             data.types.push(TypeRow {
                 id: item.id,
@@ -122,33 +194,75 @@ pub(super) fn extract(archive: &[u8]) -> Result<DataFile, StaticDataError> {
     Ok(data)
 }
 
-/// Calls `take` with every record of one JSONL file. The file is read line by line, since the
-/// largest is about 156 MB.
+/// Calls `take` with every record of one JSONL file of the archive. A file whose unpacked size, as
+/// the archive's directory gives it, is over `limits.entry` is refused before it is read.
 fn records<T: DeserializeOwned>(
     archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    limits: &Limits,
     file: &'static str,
-    mut take: impl FnMut(T),
+    take: impl FnMut(T),
 ) -> Result<(), StaticDataError> {
     let entry = archive
         .by_name(file)
         .map_err(|source| StaticDataError::ArchiveFile { file, source })?;
-    for (index, line) in BufReader::new(entry).lines().enumerate() {
-        let line = line.map_err(|source| StaticDataError::ArchiveFile {
-            file,
-            source: source.into(),
-        })?;
-        if line.trim().is_empty() {
+    if entry.size() > limits.entry {
+        return Err(StaticDataError::TooLarge {
+            what: format!(
+                "{file} in the static data archive, {} bytes unpacked by its directory,",
+                entry.size()
+            ),
+            limit: limits.entry,
+        });
+    }
+    lines(entry, limits, file, take)
+}
+
+/// Calls `take` with every record of `text`, one per line. The text is read line by line, since
+/// the largest file is about 156 MB, and the bytes are counted as they are read, since the size in
+/// the archive's directory need not be the one that unpacks.
+fn lines<T: DeserializeOwned>(
+    text: impl Read,
+    limits: &Limits,
+    file: &'static str,
+    mut take: impl FnMut(T),
+) -> Result<(), StaticDataError> {
+    let too_large = |what: String, limit| StaticDataError::TooLarge { what, limit };
+    // One byte over each limit is read, so that what is over it is seen rather than cut.
+    let mut text = BufReader::new(text.take(limits.entry + 1));
+    let (mut line, mut number, mut read) = (Vec::new(), 0, 0);
+    loop {
+        line.clear();
+        let count = (&mut text)
+            .take(limits.line + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(|source| StaticDataError::ArchiveFile {
+                file,
+                source: source.into(),
+            })? as u64;
+        if count == 0 {
+            return Ok(());
+        }
+        number += 1;
+        read += count;
+        if read > limits.entry {
+            let what = format!("{file} in the static data archive");
+            return Err(too_large(what, limits.entry));
+        }
+        if count > limits.line {
+            let what = format!("line {number} of {file} in the static data archive");
+            return Err(too_large(what, limits.line));
+        }
+        if line.trim_ascii().is_empty() {
             continue;
         }
         take(
-            serde_json::from_str(&line).map_err(|source| StaticDataError::Record {
+            serde_json::from_slice(&line).map_err(|source| StaticDataError::Record {
                 file,
-                line: index + 1,
+                line: number,
                 source,
             })?,
         );
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -222,6 +336,144 @@ pub(super) mod tests {
         assert!(
             error.contains("types.jsonl") && error.contains("line 1"),
             "{error}"
+        );
+    }
+
+    use crate::esi::test_server::{Reply, Server};
+
+    /// `LIMITS` with a body of 100 bytes and a stall of 200 ms.
+    const SMALL: Limits = Limits {
+        stall: Duration::from_millis(200),
+        body: 100,
+        ..LIMITS
+    };
+
+    async fn fetch_from(server: &Server, limits: &Limits) -> Result<Vec<u8>, StaticDataError> {
+        fetch(&client(limits, false).unwrap(), &server.base, limits).await
+    }
+
+    #[tokio::test]
+    async fn a_plain_http_address_is_refused_before_it_is_asked() {
+        let server = Server::start(|_| Reply::new(200, "archive")).await;
+        let error = fetch(&client(&LIMITS, true).unwrap(), &server.base, &LIMITS)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("URL scheme is not allowed"), "{error}");
+        assert!(server.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_body_at_the_limit_arrives_whole_with_a_length_or_without() {
+        let server = Server::start(|request| {
+            let reply = Reply::new(200, "x".repeat(100));
+            if request.index == 0 {
+                reply
+            } else {
+                reply.without_length()
+            }
+        })
+        .await;
+        for _ in 0..2 {
+            assert_eq!(fetch_from(&server, &SMALL).await.unwrap().len(), 100);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_limit_is_refused_by_its_length() {
+        let server = Server::start(|_| Reply::new(200, "x".repeat(101))).await;
+        let error = fetch_from(&server, &SMALL).await.unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "the static data archive, 101 bytes by its Content-Length, is over the limit of 100 bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_without_a_length_is_counted_as_it_arrives() {
+        let server = Server::start(|_| Reply::new(200, "x".repeat(101)).without_length()).await;
+        let error = fetch_from(&server, &SMALL).await.unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "the static data archive is over the limit of 100 bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_sends_nothing_is_given_up_on() {
+        let server =
+            Server::start(|_| Reply::new(200, "archive").delay(Duration::from_secs(10))).await;
+        let started = std::time::Instant::now();
+        let error = fetch_from(&server, &SMALL).await.unwrap_err();
+        assert!(
+            matches!(&error, StaticDataError::Download(error) if error.is_timeout()),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_file_over_the_limit_is_refused_by_its_size_in_the_directory() {
+        // The other files are under 200 bytes each.
+        let line = format!(
+            "{}\n",
+            r#"{"_key":34,"name":{"en":"Tritanium"},"published":true}"#
+        );
+        let types = line.repeat(10);
+        let limits = Limits {
+            entry: 250,
+            ..LIMITS
+        };
+        let error = extract_within(&archive(&types), &limits)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "types.jsonl in the static data archive, {} bytes unpacked by its directory, is \
+                 over the limit of 250 bytes",
+                types.len()
+            )
+        );
+        let fewer = extract_within(&archive(&line.repeat(4)), &limits).unwrap();
+        assert_eq!(fewer.types.len(), 4);
+    }
+
+    /// The records of `text` as JSON values, read as `types.jsonl` within `limits`.
+    fn read(text: &str, limits: &Limits) -> Result<Vec<serde_json::Value>, StaticDataError> {
+        let mut values = Vec::new();
+        lines(text.as_bytes(), limits, TYPES, |value| values.push(value))?;
+        Ok(values)
+    }
+
+    #[test]
+    fn a_file_longer_than_the_limit_is_refused_as_it_is_read() {
+        let limits = Limits {
+            entry: 12,
+            ..LIMITS
+        };
+        assert_eq!(read("[1]\n[2]\n[3]\n", &limits).unwrap().len(), 3);
+        let error = read("[1]\n[2]\n[3]\n[4]\n", &limits)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "types.jsonl in the static data archive is over the limit of 12 bytes"
+        );
+    }
+
+    #[test]
+    fn a_line_over_the_limit_is_refused_with_its_number() {
+        let limits = Limits { line: 20, ..LIMITS };
+        // 20 bytes with the line ending, then 20 without one at the end.
+        let at_limit = format!("[1]\n[{}]\n[{}]", "1".repeat(17), "2".repeat(18));
+        assert_eq!(read(&at_limit, &limits).unwrap().len(), 3);
+        let error = read(&format!("[1]\n\n[{}]\n", "1".repeat(18)), &limits)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "line 3 of types.jsonl in the static data archive is over the limit of 20 bytes"
         );
     }
 }

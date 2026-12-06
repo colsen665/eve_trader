@@ -42,6 +42,8 @@ pub(crate) struct Reply {
     pub delay: Duration,
     /// Closes the connection without answering.
     pub hang_up: bool,
+    /// Sends no `content-length`, so the body ends where the connection closes.
+    pub no_length: bool,
 }
 
 impl Reply {
@@ -52,6 +54,7 @@ impl Reply {
             body: body.into(),
             delay: Duration::ZERO,
             hang_up: false,
+            no_length: false,
         }
     }
 
@@ -68,6 +71,11 @@ impl Reply {
 
     pub fn delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
+        self
+    }
+
+    pub fn without_length(mut self) -> Self {
+        self.no_length = true;
         self
     }
 
@@ -116,7 +124,7 @@ impl Server {
                     }
                     let mut text =
                         format!("HTTP/1.1 {} Test\r\nconnection: close\r\n", reply.status);
-                    if reply.status != 304 {
+                    if reply.status != 304 && !reply.no_length {
                         text.push_str(&format!("content-length: {}\r\n", reply.body.len()));
                     }
                     for (name, value) in &reply.headers {

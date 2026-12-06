@@ -1023,6 +1023,35 @@ WebDriver.
   - Repository settings, set by the orchestrator with `gh api` on 2026-12-06 and read back: Pages
     with GitHub Actions as its source, and the `github-pages` environment, which GitHub created,
     allowing deployments from `master` only.
+  - Security review of the workflow on 2026-12-06, reviewer on Fable at `high`: no high findings.
+    Fixed in two commits:
+    - M1: the `github-pages` environment's branch rule is the one control a pushed branch cannot
+      change; README and ADR 0027 name it and Pages' source as required settings (set as above).
+    - L1: the workflow-level concurrency cancelled a running `master` deploy on a newer push; now
+      `cancel-in-progress` holds off `master` only, and the deploy job keeps its group.
+    - L2: `defaults: run: shell: bash`, so steps run with `pipefail`.
+    - L3: `timeout-minutes` 45 for the build and 10 for the deploy. A step after the extraction
+      fails when `static_data.json` is outside 1,000,000 to 16,000,000 bytes, is not JSON, or has
+      fewer than 50 regions, 4,000 systems, 7,000 gates, 2,500 stations, or 10,000 types; the file
+      of 2026-12-06 has 2,565,585 bytes, 114, 8,490, 13,982, 5,211, and 27,515. Run locally on that
+      file (passes) and on a truncated, a shorter, and a 9,000-type copy (each fails).
+    - L3, code: the archive download is HTTPS only, redirects included (read in reqwest 0.12.28's
+      source, not tested); connect timeout 30 s; a stall timeout of 60 s and no total limit; at
+      most 512 MiB of archive, by `Content-Length` and counted; 1 GiB per file unpacked, by the
+      archive's directory and counted; 16 MiB per line, a bound not measured against the archive.
+      The errors name what was over. The download is built natively only. 8 tests, 573 in all;
+      mutations disabling `https_only` and stretching the stall timeout were each caught.
+    - L4: checked by the orchestrator on 2026-12-06: the pins of checkout v7.0.1, rust-cache
+      v2.9.3, upload-pages-artifact v5.0.0 and deploy-pages v5.0.1 are their tags' commits,
+      rust-toolchain's is the head of its `stable` branch, and the binaryen version_131 tarball
+      matched the workflow's SHA-256.
+    - I2: binaryen is fetched with `curl --proto '=https' --tlsv1.2 --retry 3`.
+    - I8: the profile's threat model covers forks, other branches, and the deployed page.
+    - Not fixed: I1 the floating runner image and toolchain, I3 repository Actions settings, I4
+      the cache's small benefit, I5 the breadth of `~/Library/Application$` in `.betterleaks.toml`,
+      I6 no Content-Security-Policy, I7 pull requests from forks, which are not built.
+    - Unverified until a run on GitHub: the concurrency, the timeouts, and the branch rule's
+      refusal, taken from GitHub's documentation.
 - [ ] P8-11 The README's demo link (0027)
       Depends on: P8-9, P8-10. Areas: `README.md`. Model: Sonnet/medium.
       Acceptance: the README's first paragraph links the Pages URL as **demo**; the README says how

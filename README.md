@@ -509,7 +509,12 @@ The program reads the public, unauthenticated market routes of ESI, CCP's API fo
   `User-Agent` (ADR 0027); that ESI's CORS preflight allows that header is
   **unverified**, and listed in `TODO.md` under *To verify against ESI*.
 - **Static data.** The export is downloaded from CCP at
-  <https://developers.eveonline.com/static-data/eve-online-static-data-latest-jsonl.zip>.
+  <https://developers.eveonline.com/static-data/eve-online-static-data-latest-jsonl.zip>, over HTTPS
+  only, redirects included. The download gives up when no connection is made in 30 s or when nothing
+  arrives for 60 s; with no limit on its total time, a slow link still finishes it. It refuses an
+  archive over 512 MiB, by its `Content-Length` or as it arrives, a file in it over 1 GiB unpacked,
+  and a line over 16 MiB, and the error says which was over its limit. CCP gives the archive as
+  about 100 MB, and its largest file was about 156 MB unpacked; no line length was measured.
 
 ## Licence
 
