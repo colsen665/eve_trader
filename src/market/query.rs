@@ -380,6 +380,10 @@ mod tests {
             assert!(mistake.contains("an empty place"), "{text:?}: {mistake}");
             assert!(mistake.contains(text.trim()), "{text:?}: {mistake}");
         }
+        assert_eq!(
+            Places::parse(" , ", &statics).unwrap_err(),
+            "',' has an empty place: a comma goes between two places"
+        );
     }
 
     #[test]

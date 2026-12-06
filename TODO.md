@@ -1138,6 +1138,19 @@ so the trip back shows beside the trip there (0028). Tasks follow `docs/orchestr
       the order the code has (From `Y, X`, To `X, Y`, X the source). A failed scan after `b` is
       tested only through the form, since the test's books were all cached. Quick CI row: 591
       tests. The page built with `trunk` after this fix; it was not opened.
+      Mutations of the phase's new code, 2026-12-06, run by an agent on Sonnet at its usual effort
+      (high): 80 that compiled, in the lists of places, `Ends::find`, the options, `b`'s state, its
+      restore, what is pending until a scan answers, saving, the key, the help and both footers.
+      65 were caught at once. 11 survived as real gaps and are now each caught by a failing test,
+      added in "Test the places b and the lists keep and say" (598 tests): the quoted text of an
+      empty place, `holds` with `||`, the complaint for a system with no name (inferred
+      unreachable in a real run, since the deal's systems come from the same static data), the
+      first mistake after `b` and its text, `b` answered from memory keeping its state and saving,
+      a form with nothing in memory still saving and saying so, a stop clearing what was pending,
+      and `b both` in the page's footer. 4 survived as equivalent: an item trimmed twice, and
+      `Failed`, `Unavailable` and a `Found` that leave what is pending in place, since every job
+      starts through `start`, which clears it (inferred from the code). One did not compile as
+      first written and was counted once rewritten.
 - [x] P9-3 Both ways in a live view (0028)
       Depends on: P9-2. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
       Acceptance: what was seen, recorded here.

@@ -1098,6 +1098,12 @@ fn the_help_has_every_key_and_the_flags() {
 }
 
 #[test]
+fn the_footer_of_the_page_lists_b_as_the_terminal_does() {
+    let keys = footer_keys(&app(3), true);
+    assert!(keys.contains("i items b both e order"), "{keys}");
+}
+
+#[test]
 fn the_footer_has_the_status_and_the_keys() {
     let mut app = app(3);
     let keys = "f filters v bids s/S sort u scan r check i items b both e order ? help q quit";

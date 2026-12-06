@@ -599,6 +599,116 @@ async fn b_that_cannot_be_planned_complains_and_leaves_the_filters() {
 }
 
 #[tokio::test]
+async fn b_after_a_change_of_one_place_starts_from_the_selected_deal() {
+    let mut view = View::with_deals("both_one_place").await;
+    view.press(KeyCode::Char('b'));
+    view.idle().await;
+    // Only To changes: From still has what b wrote.
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::To, "S2");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert_eq!(places(&view), (Some("S4, S1"), Some("S2")));
+    let row = view.app.selected_row().unwrap();
+    let (from, to) = (row.from_system.clone(), row.to_system.clone());
+    view.press(KeyCode::Char('b'));
+    assert_eq!(
+        places(&view),
+        (
+            Some(format!("{to}, {from}").as_str()),
+            Some(format!("{from}, {to}").as_str())
+        )
+    );
+    view.idle().await;
+}
+
+#[tokio::test]
+async fn b_in_memory_remembers_and_saves_at_once() {
+    let mut view = View::with_deals("both_memory").await;
+    // The places that b writes, in the other order, so that they are in memory.
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::From, "S1, S4");
+    view.fill(Field::To, "S4, S1");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    let before = view.requests();
+    view.press(KeyCode::Char('b'));
+    assert_eq!(view.app.job, Some(Job::Search), "memory answers");
+    assert!(view.session.both.is_some());
+    assert_eq!(
+        view.saved().get(Field::From),
+        view.app.settings.get(Field::From)
+    );
+    view.idle().await;
+    assert_eq!(view.requests(), before);
+    // So b again puts back the places from before it.
+    view.press(KeyCode::Char('b'));
+    assert_eq!(places(&view), (Some("S1, S4"), Some("S4, S1")));
+    view.idle().await;
+    assert_eq!(view.session.both, None);
+}
+
+#[tokio::test]
+async fn a_stopped_b_leaves_nothing_for_the_next_job_to_keep() {
+    let mut view = View::with_deals("both_stopped_next").await;
+    view.press(KeyCode::Char('b'));
+    view.press(KeyCode::Esc);
+    view.press(KeyCode::Char('u'));
+    assert_eq!(view.app.job, Some(Job::Scan));
+    view.idle().await;
+    assert_eq!(view.session.both, None, "what the stopped b was to keep");
+    assert_eq!(view.saved().get(Field::From), Some("S1"));
+    assert_eq!(view.saved().get(Field::To), Some("S4"));
+}
+
+#[tokio::test]
+async fn b_with_settings_that_cannot_be_read_says_the_first_mistake_and_changes_nothing() {
+    let mut view = View::with_deals("both_mistake").await;
+    view.app.settings.set(Field::Cargo, Some("lots"));
+    view.app.settings.set(Field::Budget, Some("much"));
+    let settings = view.app.settings.clone();
+    let mistakes = Options::parse(&settings, &statics(), true).unwrap_err();
+    assert!(mistakes.len() >= 2, "{mistakes:?}");
+    view.press(KeyCode::Char('b'));
+    assert_eq!(view.app.job, None);
+    assert_eq!(view.app.settings, settings);
+    assert_eq!(view.session.both, None);
+    let (said, problem) = view.app.status.clone().unwrap();
+    assert!(problem);
+    assert_eq!(said, mistakes[0].with_option());
+}
+
+#[tokio::test]
+async fn b_for_a_deal_with_a_system_that_has_no_name_complains_and_changes_nothing() {
+    let mut view = View::with_deals("both_unnamed").await;
+    let index = view.app.selected_index().unwrap();
+    view.app.results.as_mut().unwrap().rows[index]
+        .deal
+        .from
+        .system = 999;
+    let settings = view.app.settings.clone();
+    view.press(KeyCode::Char('b'));
+    assert_eq!(view.app.job, None);
+    assert_eq!(view.app.settings, settings);
+    assert_eq!(view.session.both, None);
+    let (said, problem) = view.app.status.clone().unwrap();
+    assert!(problem && said.contains("has no name"), "{said}");
+}
+
+#[tokio::test]
+async fn a_form_without_a_list_in_memory_saves_and_says_there_is_none() {
+    let mut view = View::with_deals("form_no_memory").await;
+    view.session.data = None;
+    view.press(KeyCode::Char('v'));
+    view.fill(Field::SkipBids, "1");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, None);
+    let (said, problem) = view.app.status.clone().unwrap();
+    assert!(problem && said.contains("nothing in memory"), "{said}");
+    assert_eq!(view.saved().get(Field::SkipBids), Some("1"));
+}
+
+#[tokio::test]
 async fn b_writes_a_system_named_as_a_region_with_system_before_it() {
     // The test world with system 4, in region 2, named as that region is.
     let statics = named_world(
