@@ -3,7 +3,11 @@
 eve_trader finds hauls between EVE Online stations that make a profit at the prices on the market
 now. It downloads the market orders of whole regions from ESI, fills a given cargo hold with goods
 bought at one station and sold at another, and ranks the hauls by net profit per jump. It runs as a
-full-screen view in the terminal, or prints a report.
+full-screen view in the terminal, or prints a report. The same view runs in the browser as a
+[**demo**](https://colsen665.github.io/eve_trader/). Its first visit fetches the page, about 1.8 MB
+gzipped, and the static data, about 0.4 MB gzipped. Its scans fetch ESI's market data from the
+visitor's browser, under the visitor's own token budget, and the browser keeps the responses for
+later visits.
 
 Goods are bought from sell orders at the source and sold into buy orders at the destination, both at
 once. No order is placed, so a haul's figures hold for the orders as they were fetched, and change
@@ -76,6 +80,12 @@ The workflow has not run on GitHub yet, so that it builds and deploys there is *
 are its pinned action commits and the binaryen checksum, which were taken from the sibling project
 eve_lpstore's workflow and not checked again here.
 
+A visit fetches `index.html`, the page's script and wasm (about 1.8 MB gzipped, as the text beside
+the view says), and `data/static_data.json` (about 0.4 MB gzipped). Scans then fetch ESI from the
+visitor's browser, with no server of this project between them. With nothing saved the form opens on
+The Forge to Domain with a 60k hold; a scan of any to any with every security filter open fetched
+1,617 pages, for 3,255 tokens and 375 MB of JSON, measured on 2026-11-30.
+
 The page draws the view with Ratzilla's WebGL2 backend. It takes its keys from the window rather
 than the canvas, and keeps from the browser the keys the view uses, such as Tab and `/`. The page has
 no quit: Esc and `q` do nothing where the terminal view quits on them, such as the opening form,
@@ -112,8 +122,9 @@ with the panic's text and says that a reload starts it again; the text is also i
 `c`, `C`, and `c` in the order window give their text to the browser's clipboard, which by its
 specification allows it only while a key is pressed (not observed), and may refuse it. The window
 and the footer say "Sent ... to the clipboard; the browser may refuse it", and a refusal is said in
-the next frame. A page that is not a secure context has no clipboard, and says so. The page has not been run in a browser yet, so neither the
-clipboard nor the stores of the page are checked.
+the next frame. A page that is not a secure context has no clipboard, and says so. The user reported
+on 2026-12-06 that the page works and that a scan ran in it, at a local `trunk serve` in release
+mode; the checks the page still lacks are under *Unverified*.
 
 ### Checks
 
@@ -409,6 +420,21 @@ These are assumptions the results depend on that have not been checked in the ga
   refetch lines were seen live on 2026-12-02.
 - What ESI answers during the daily downtime, beyond the 502 and 504 seen once on 2026-12-02, and
   whether those errors count toward ESI's error limit: **unverified**.
+- The page in a browser, checked only in part: on 2026-12-06 the user reported, at a local `trunk
+  serve` in release mode, that the page works and that a scan ran. Not reported, so **unverified**:
+  every key in the help, `u` and `r`, a reload served from the cache with revalidation, the
+  clipboard (`c`, `C`, and `e` then `c`), the station names (the one `POST`), the peak memory and
+  the time of the default scan. The fallbacks of the page's stores (a private window, no Cache API)
+  and the page's `select!` and `rt::JoinSet` that stop a job when ESI does not answer are by code
+  only.
+- What ESI's CORS rules allow a page: `X-User-Agent` passing the preflight and the page count being
+  readable are inferred from that scan. That `If-None-Match` and `POST /universe/names/` pass their
+  preflights, and that `Last-Modified`, `X-Ratelimit-Used`, and the error-limit headers can be read,
+  are **unverified**. So is how ESI answers requests sent with the fetch cache mode `no-store`,
+  whether a 304 still comes back for `If-None-Match`, and what it costs.
+- The deployed demo: that the workflow builds and deploys on GitHub, and that the link at the start
+  of this file opens the page, are checked after the first deployment, once Pages is enabled with
+  GitHub Actions as its source, and are **unverified** until then.
 
 ## ESI use
 

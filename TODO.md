@@ -1029,3 +1029,9 @@ WebDriver.
       to build the page and what it fetches; the browser's open items are under *Unverified*; the
       README tests pass; the link opens the deployed page.
       Marks: exit; needs the Pages URL from the user. Decision: none.
+  - Written on 2026-12-06: the README's first paragraph links
+    https://colsen665.github.io/eve_trader/ as **demo**, the address GitHub gave when Pages was
+    enabled, with what the first visit fetches and that the token budget is the visitor's own.
+    *The page* says how to build the page and what it fetches; *Unverified* names the P8-9 items
+    not reported, the CORS and `no-store` items, and the deployed demo. README tests pass. Not yet
+    seen: the link opening the deployed page.
