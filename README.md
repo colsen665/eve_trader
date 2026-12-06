@@ -69,16 +69,33 @@ mode it looks for them on `PATH` only, not in its cache.
 `.github/workflows/pages.yml` builds the page on every push to a branch and deploys it on a push to
 `master`, to <https://colsen665.github.io/eve_trader/>. It installs trunk 0.22.2 with `cargo install`,
 locked to trunk's own dependencies, and `wasm-bindgen-cli` the same way at the version `Cargo.lock`
-names. `wasm-opt` (binaryen version_131) comes from its release tarball, against a SHA-256 kept in
-the workflow, so trunk runs offline and downloads nothing. The workflow then runs
-`extract_static_data` to write `web/data/static_data.json`, and builds with `trunk build` in release
-mode, locked to `Cargo.lock` and offline, with the public URL `/<repository name>/`, as in the last
-command above, so the page's assets and its fetch of `data/static_data.json` resolve under the
-project page's path. Only the deploy job has the permissions `pages: write` and `id-token: write`.
-The deployment needs Pages enabled in the repository's settings with GitHub Actions as its source.
-The workflow has not run on GitHub yet, so that it builds and deploys there is **unverified**, and so
-are its pinned action commits and the binaryen checksum, which were taken from the sibling project
-eve_lpstore's workflow and not checked again here.
+names. `wasm-opt` (binaryen version_131) comes from its release tarball, fetched over HTTPS only and
+checked against a SHA-256 kept in the workflow, so trunk runs offline and downloads nothing. The
+workflow then runs `extract_static_data` to write `web/data/static_data.json`, and fails the build
+when that file is under 1,000,000 or over 16,000,000 bytes, is not JSON, or has fewer than 50
+regions, 4,000 systems, 7,000 gate records, 2,500 stations, or 10,000 types. On 2026-12-06 it had
+2,565,585 bytes, 114 regions, 8,490 systems, 13,982 gate records, 5,211 stations, and 27,515 types.
+It then builds with `trunk build` in release mode, locked to `Cargo.lock` and offline, with the
+public URL `/<repository name>/`, as in the last command above, so the page's assets and its fetch of
+`data/static_data.json` resolve under the project page's path. Every step runs in bash with
+`pipefail`. A newer push to a branch other than `master` cancels that branch's run in progress; on
+`master` a run in progress is not cancelled, so a deploy that has started finishes. The build job
+stops after 45 minutes and the deploy job after 10. Only the deploy job has the permissions
+`pages: write` and `id-token: write`.
+
+The deployment needs two settings of the repository, which no pushed branch can change: Pages with
+GitHub Actions as its source, and the `github-pages` environment with a deployment branch rule that
+allows `master` alone. The rule is what keeps a push to another branch from deploying, since such a
+push can also change the workflow file, its `if:` on the deploy job, and its permissions. Both
+settings were set on 2026-12-06.
+
+The five actions are pinned by commit. On 2026-12-06 each pin was checked against the action's
+repository: those of `actions/checkout` v7.0.1, `Swatinem/rust-cache` v2.9.3,
+`actions/upload-pages-artifact` v5.0.0, and `actions/deploy-pages` v5.0.1 are the commits of those
+tags, and that of `dtolnay/rust-toolchain` is the head of its `stable` branch, a commit of
+2026-11-15. The binaryen version_131 tarball was downloaded once that day and matched the SHA-256 in
+the workflow. The workflow has not run on GitHub yet, so that it builds and deploys there is
+**unverified**.
 
 A visit fetches `index.html`, the page's script and wasm (about 1.8 MB gzipped, as the text beside
 the view says), and `data/static_data.json` (about 0.4 MB gzipped). Scans then fetch ESI from the
@@ -433,8 +450,10 @@ These are assumptions the results depend on that have not been checked in the ga
   are **unverified**. So is how ESI answers requests sent with the fetch cache mode `no-store`,
   whether a 304 still comes back for `If-None-Match`, and what it costs.
 - The deployed demo: that the workflow builds and deploys on GitHub, and that the link at the start
-  of this file opens the page, are checked after the first deployment, once Pages is enabled with
-  GitHub Actions as its source, and are **unverified** until then.
+  of this file opens the page, are checked after the first deployment, and are **unverified** until
+  then. So are the workflow's concurrency, its timeouts, and the deployment branch rule's refusal of
+  another branch, which are from GitHub's documentation. The action pins and the binaryen checksum
+  were checked on 2026-12-06 (*The page*).
 
 ## ESI use
 

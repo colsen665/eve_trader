@@ -9,19 +9,27 @@ on:
 permissions:
   contents: read
 
-# A newer push to a branch replaces its build in progress. The deploy job has its own group, so two
-# deploys never run at once and a deploy that has started is not cancelled.
+# A newer push to a branch other than master cancels that branch's run in progress. On master a run
+# in progress is not cancelled, so neither is a deploy that has started: a newer push waits for it.
+# By GitHub's documentation a group keeps one waiting run, and a newer one replaces it before it
+# starts. The deploy job has its own group too, so two deploys never run at once.
 concurrency:
   group: pages-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+# Named, bash runs each step as `bash --noprofile --norc -eo pipefail {0}`, by GitHub's
+# documentation. The default shell has no pipefail, so a failed `cargo metadata` piped into python3
+# below would go unnoticed.
+defaults:
+  run:
+    shell: bash
 
 env:
   CARGO_TERM_COLOR: always
   # The trunk release the page is built with, pinned so a new trunk cannot change the site unseen.
   TRUNK_VERSION: 0.22.2
-  # The wasm-opt trunk 0.22.2 uses by default, and the SHA-256 of its release tarball. Taken from
-  # the sibling project eve_lpstore's workflow, which checked it against the downloaded file on
-  # 2026-12-05; not downloaded again here.
+  # The wasm-opt trunk 0.22.2 uses by default, and the SHA-256 of its release tarball. The tarball
+  # was downloaded once on 2026-12-06 and matched it.
   BINARYEN_VERSION: version_131
   BINARYEN_SHA256: b5bf1f0eaf17c63ee588ff7a5954dc8f6ce2c26989051c66f24dfe9ece3e46db
 
@@ -29,11 +37,15 @@ jobs:
   build:
     name: Build the site
     runs-on: ubuntu-latest
+    # Not measured on GitHub. A build from nothing installs trunk and wasm-bindgen-cli, builds the
+    # example and the page in release mode, and downloads the archive; 45 minutes leaves a wide
+    # margin over that and stops a hung step long before GitHub's default of 360.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable, 2026-12-05
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # head of its stable branch, of 2026-11-15
         with:
           toolchain: stable
           targets: wasm32-unknown-unknown
@@ -57,13 +69,38 @@ jobs:
           if [ "$(wasm-bindgen --version 2>/dev/null)" != "wasm-bindgen $version" ]; then
             cargo install --locked wasm-bindgen-cli --version "$version"
           fi
-          curl -fsSL -o "$RUNNER_TEMP/binaryen.tar.gz" \
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$RUNNER_TEMP/binaryen.tar.gz" \
             "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN_VERSION/binaryen-$BINARYEN_VERSION-x86_64-linux.tar.gz"
           echo "$BINARYEN_SHA256  $RUNNER_TEMP/binaryen.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/binaryen-$BINARYEN_VERSION/bin" >> "$GITHUB_PATH"
       # The file the page reads at start, extracted from the current static data archive.
       - run: cargo run --locked --release --example extract_static_data -- web/data
+      # The file is deployed as it is, so one that is cut short or nearly empty stops the build here.
+      # On 2026-12-06 it had 2,565,585 bytes, 114 regions, 8,490 systems, 13,982 gate records (both
+      # directions), 5,211 stations, and 27,515 types. The bounds are about 0.4 and 6 times the size,
+      # and between a third and a half of each count.
+      - name: Check the static data
+        run: |
+          python3 -I - web/data/static_data.json <<'EOF'
+          import json, os, sys
+          path = sys.argv[1]
+          size = os.path.getsize(path)
+          if not 1_000_000 <= size <= 16_000_000:
+              sys.exit(f"{path}: {size:,} bytes, outside 1,000,000 to 16,000,000")
+          try:
+              with open(path, encoding="utf-8") as file:
+                  data = json.load(file)
+          except ValueError as error:
+              sys.exit(f"{path}: not JSON: {error}")
+          least = {"regions": 50, "systems": 4000, "gates": 7000, "stations": 2500, "types": 10000}
+          for key, low in least.items():
+              found = data.get(key) if isinstance(data, dict) else None
+              count = len(found) if isinstance(found, list) else 0
+              if count < low:
+                  sys.exit(f"{path}: {count:,} {key}, fewer than {low:,}")
+          print(f"{path}: {size:,} bytes,", ", ".join(f"{len(data[key]):,} {key}" for key in least))
+          EOF
       # --offline reaches cargo too, so the dependencies are fetched first.
       - run: cargo fetch --locked
       # A project site is served under /<repository>/, and trunk writes absolute asset paths. The
@@ -85,6 +122,7 @@ jobs:
     needs: build
     if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     concurrency:
       group: pages-deploy
       cancel-in-progress: false

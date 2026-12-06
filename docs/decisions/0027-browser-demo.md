@@ -65,18 +65,33 @@ The repository is published (user, 2026-12-06), at https://github.com/colsen665/
   pins each third-party action by commit, and gives only the deploy job `pages: write` and
   `id-token: write`. It builds with the public URL `/<repository name>/`, which is where a project
   page is served, and the page's fetch of `data/static_data.json` is relative to its own address, so
-  it follows. The actions' commits and the binaryen checksum are eve_lpstore's, not checked again
-  here.
+  it follows. The actions' commits and the binaryen checksum came from eve_lpstore. On 2026-12-06
+  each pin was checked against the action's repository: checkout v7.0.1, rust-cache v2.9.3,
+  upload-pages-artifact v5.0.0, and deploy-pages v5.0.1 are the commits of those tags, and
+  dtolnay/rust-toolchain's is the head of its `stable` branch, a commit of 2026-11-15. The binaryen
+  version_131 tarball was downloaded once that day and matched the SHA-256.
+- After the security review of 2026-12-06 the workflow also runs its steps in bash with `pipefail`;
+  cancels a run in progress for a newer push to its branch, except on `master`, so a deploy that has
+  started finishes; stops the build job after 45 minutes and the deploy job after 10; fetches
+  binaryen with `curl --proto '=https' --tlsv1.2 --retry 3`; and fails the build when the extracted
+  `static_data.json` is outside 1,000,000 to 16,000,000 bytes, is not JSON, or has fewer than 50
+  regions, 4,000 systems, 7,000 gate records, 2,500 stations, or 10,000 types (on 2026-12-06: 114,
+  8,490, 13,982, 5,211, and 27,515, in 2,565,585 bytes).
+- Two settings of the repository are required, since a pushed branch can change the workflow file
+  but not them: Pages with GitHub Actions as its source, and the `github-pages` environment with a
+  deployment branch rule that allows `master` alone. The rule keeps a push to another branch from
+  deploying, even with an edited workflow. Both were set on 2026-12-06.
 
 ## Consequences
 - If eve_lpstore's browser check finds a problem with one of these choices, such as gaps in the box
   drawing under WebGL2, it is revisited here too.
 - The browser has one thread. The search's `rayon` work and what runs in `spawn_blocking` natively
   runs on the page's thread there, and a long step holds up the drawing.
-- The Pages workflow and the README link are checked after the first deployment, which needs the
-  user to enable Pages in the repository's settings with GitHub Actions as the source. Until then
-  that the workflow runs on GitHub, and that the link opens the page, are not verified. Its build
-  steps were run locally on 2026-12-06 with the static data extracted earlier.
+- The Pages workflow and the README link are checked after the first deployment. Until then that
+  the workflow runs on GitHub, and that the link opens the page, are not verified, nor are its
+  concurrency, its timeouts, and the deployment branch rule's refusal of another branch, which are
+  from GitHub's documentation. Its build steps were run locally on 2026-12-06 with the static data
+  extracted earlier, and the data check against that file and against damaged copies of it.
 - What ESI's CORS rules allow for `If-None-Match` and for `POST /universe/names/` is not verified
   (see `TODO.md`, *To verify against ESI*).
 
