@@ -1,0 +1,206 @@
+//! Where the program keeps its small saved texts: the settings, the items of interest, and the
+//! station names (ADR 0021).
+//!
+//! Each is a JSON text under a name. Natively the name is a file in a directory ([`FileStore`]); in
+//! the browser it is a key in `localStorage` ([`LocalStorage`], ADR 0027). [`TextStore`] is the
+//! part of either that they need, so reading and writing them is written once over it, and tested
+//! against [`MemoryTextStore`] without a browser. The names are the same on both: `settings.json`,
+//! `interest.json`, and `station_names.json`.
+
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::io;
+use std::sync::{Arc, Mutex};
+
+/// A place that keeps a text under a name.
+pub trait TextStore: Debug + Send + Sync {
+    /// The text under `name`, or `None` when nothing is kept there.
+    fn get(&self, name: &str) -> io::Result<Option<String>>;
+
+    /// Replaces the text under `name`, or says why it could not. A write that fails leaves the
+    /// text that was there.
+    fn set(&self, name: &str, text: &str) -> io::Result<()>;
+}
+
+/// A store that can be given to the engine and the session.
+pub type SharedTextStore = Arc<dyn TextStore>;
+
+/// A [`TextStore`] in memory. It stands in for `localStorage` in tests, and keeps the texts for the
+/// visit when the browser's storage cannot be used.
+#[derive(Debug, Default)]
+pub struct MemoryTextStore {
+    texts: Mutex<HashMap<String, String>>,
+    /// The most bytes one text may have. A longer one is refused, as a full `localStorage` does.
+    quota: Option<usize>,
+}
+
+impl MemoryTextStore {
+    /// A store that refuses a text of more than `quota` bytes.
+    pub fn with_quota(quota: usize) -> Self {
+        Self {
+            quota: Some(quota),
+            ..Self::default()
+        }
+    }
+}
+
+impl TextStore for MemoryTextStore {
+    fn get(&self, name: &str) -> io::Result<Option<String>> {
+        Ok(self.texts.lock().unwrap().get(name).cloned())
+    }
+
+    fn set(&self, name: &str, text: &str) -> io::Result<()> {
+        if self.quota.is_some_and(|quota| text.len() > quota) {
+            return Err(io::Error::other("the storage is full"));
+        }
+        self.texts
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), text.to_string());
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use files::FileStore;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod files {
+    use super::TextStore;
+    use std::io;
+    use std::path::PathBuf;
+
+    /// The texts as files in a directory, which is made when the first is written. A text is
+    /// written to a temporary file and renamed, so a stopped run never leaves half of one.
+    #[derive(Debug, Clone)]
+    pub struct FileStore {
+        dir: PathBuf,
+    }
+
+    impl FileStore {
+        pub fn new(dir: impl Into<PathBuf>) -> Self {
+            Self { dir: dir.into() }
+        }
+    }
+
+    impl TextStore for FileStore {
+        fn get(&self, name: &str) -> io::Result<Option<String>> {
+            match std::fs::read_to_string(self.dir.join(name)) {
+                Ok(text) => Ok(Some(text)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+
+        fn set(&self, name: &str, text: &str) -> io::Result<()> {
+            let path = self.dir.join(name);
+            std::fs::create_dir_all(&self.dir)?;
+            let temp = path.with_extension(format!("{}.tmp", crate::rt::process_id()));
+            std::fs::write(&temp, text)?;
+            std::fs::rename(&temp, &path).inspect_err(|_| {
+                let _ = std::fs::remove_file(&temp);
+            })
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use browser::LocalStorage;
+
+#[cfg(target_arch = "wasm32")]
+mod browser {
+    use super::TextStore;
+    use std::io;
+    use wasm_bindgen::JsValue;
+    use web_sys::Storage;
+
+    /// The page's `localStorage`: one value per name, kept between visits for the page's origin.
+    /// It holds no handle, so it is looked up for each call.
+    #[derive(Debug, Clone, Copy)]
+    pub struct LocalStorage;
+
+    impl LocalStorage {
+        /// The storage, or why the page has none: [`io::ErrorKind::Unsupported`] where the
+        /// browser offers none, [`io::ErrorKind::Other`] where it refuses access, as it does when
+        /// the page's cookies and site data are blocked. The page can fall back to a
+        /// [`MemoryTextStore`](super::MemoryTextStore).
+        pub fn open() -> io::Result<Self> {
+            storage().map(|_| Self)
+        }
+    }
+
+    fn storage() -> io::Result<Storage> {
+        let window = web_sys::window()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "there is no window"))?;
+        match window.local_storage() {
+            Ok(Some(storage)) => Ok(storage),
+            Ok(None) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the browser has no localStorage",
+            )),
+            Err(value) => Err(js_error("open localStorage", &value)),
+        }
+    }
+
+    /// The browser's message for a thrown value, such as a `QuotaExceededError`.
+    fn js_error(doing: &str, value: &JsValue) -> io::Error {
+        let message = js_sys::Reflect::get(value, &"message".into())
+            .ok()
+            .and_then(|message| message.as_string())
+            .or_else(|| value.as_string())
+            .unwrap_or_else(|| format!("{value:?}"));
+        io::Error::other(format!("could not {doing}: {message}"))
+    }
+
+    impl TextStore for LocalStorage {
+        fn get(&self, name: &str) -> io::Result<Option<String>> {
+            storage()?
+                .get_item(name)
+                .map_err(|value| js_error("read localStorage", &value))
+        }
+
+        fn set(&self, name: &str, text: &str) -> io::Result<()> {
+            storage()?
+                .set_item(name, text)
+                .map_err(|value| js_error("write localStorage", &value))
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::esi::cache::scratch_dir;
+
+    #[test]
+    fn a_memory_store_gives_back_what_was_set_by_name() {
+        let store = MemoryTextStore::default();
+        assert_eq!(store.get("a.json").unwrap(), None);
+        store.set("a.json", "1").unwrap();
+        store.set("b.json", "2").unwrap();
+        store.set("a.json", "3").unwrap();
+        assert_eq!(store.get("a.json").unwrap().as_deref(), Some("3"));
+        assert_eq!(store.get("b.json").unwrap().as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn a_text_over_the_quota_is_refused_and_the_old_one_stays() {
+        let store = MemoryTextStore::with_quota(4);
+        store.set("a.json", "1234").unwrap();
+        let error = store.set("a.json", "12345").unwrap_err();
+        assert!(error.to_string().contains("full"), "{error}");
+        assert_eq!(store.get("a.json").unwrap().as_deref(), Some("1234"));
+    }
+
+    #[test]
+    fn files_are_written_whole_and_a_missing_one_is_none() {
+        let dir = scratch_dir("text_store_files");
+        let store = FileStore::new(dir.join("nested"));
+        assert_eq!(store.get("a.json").unwrap(), None);
+        store.set("a.json", "{}").unwrap();
+        assert_eq!(store.get("a.json").unwrap().as_deref(), Some("{}"));
+        let files = std::fs::read_dir(dir.join("nested")).unwrap().count();
+        assert_eq!(files, 1, "no temporary file is left");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

@@ -9,7 +9,7 @@ pub use error::StaticDataError;
 pub use security::{SecurityFilter, displayed_security};
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct System {
@@ -47,11 +47,26 @@ impl StaticData {
         file::read(data).map(Self::from_file)
     }
 
+    /// Static data from the text of the kept file, as `load` reads it. A damaged text and one from
+    /// a build with another layout are refused.
+    pub fn from_text(text: &str) -> Result<Self, StaticDataError> {
+        file::parse(text).map(Self::from_file)
+    }
+
     /// Downloads the export, about 100 MB, and keeps what is used of it under `data`.
     pub async fn download(data: &Path) -> Result<Self, StaticDataError> {
         let file = sde::download().await?;
         file::write(data, &file)?;
         Ok(Self::from_file(file))
+    }
+
+    /// Downloads the export, about 100 MB, and writes what is used of it under `dir` as the plain
+    /// JSON text that `from_text` reads, without building the static data. Returns the path of the
+    /// file.
+    pub async fn extract_to(dir: &Path) -> Result<PathBuf, StaticDataError> {
+        let file = sde::download().await?;
+        file::write(dir, &file)?;
+        Ok(file::path(dir))
     }
 
     /// Static data in the layout of the kept file, for tests.
@@ -179,7 +194,8 @@ pub struct Counts {
     pub items: usize,
 }
 
-#[cfg(test)]
+// Native only: files.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::esi::cache::scratch_dir;
@@ -209,6 +225,59 @@ mod tests {
         let dir = scratch_dir("static_round_trip");
         file::write(&dir, &sample()).unwrap();
         assert_eq!(file::read(&dir), Some(sample()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_text_gives_the_static_data_that_load_gives() {
+        let dir = scratch_dir("static_from_text");
+        file::write(&dir, &sample()).unwrap();
+        let text = std::fs::read_to_string(file::path(&dir)).unwrap();
+        let loaded = StaticData::load(&dir).unwrap();
+        let from_text = StaticData::from_text(&text).unwrap();
+        assert_eq!(from_text.regions, loaded.regions);
+        assert_eq!(from_text.systems, loaded.systems);
+        assert_eq!(from_text.station_systems, loaded.station_systems);
+        assert_eq!(from_text.items, loaded.items);
+        assert!(!from_text.items.is_empty() && !from_text.systems.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_damaged_text_and_another_version_are_refused() {
+        assert!(matches!(
+            StaticData::from_text("{"),
+            Err(StaticDataError::Text(_))
+        ));
+        assert!(matches!(
+            StaticData::from_text(""),
+            Err(StaticDataError::Text(_))
+        ));
+        let older = file::DataFile {
+            version: file::VERSION - 1,
+            ..sample()
+        };
+        let text = serde_json::to_string(&older).unwrap();
+        let error = StaticData::from_text(&text).unwrap_err();
+        assert!(
+            matches!(error, StaticDataError::Version { found, expected }
+                if found == file::VERSION - 1 && expected == file::VERSION),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn what_is_extracted_to_a_directory_loads_through_the_text() {
+        let dir = scratch_dir("static_extract");
+        let extracted = sde::extract(&sde::tests::archive(TRITANIUM)).unwrap();
+        file::write(&dir, &extracted).unwrap();
+        let path = file::path(&dir);
+        assert_eq!(path.file_name().unwrap(), "static_data.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, serde_json::to_string(&extracted).unwrap());
+        let data = StaticData::from_text(&text).unwrap();
+        assert_eq!(data.system_by_name("Jita"), Some(30000142));
+        assert_eq!(data.item(34).unwrap().volume, 0.01);
         let _ = std::fs::remove_dir_all(dir);
     }
 

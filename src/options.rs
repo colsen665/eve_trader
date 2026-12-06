@@ -126,6 +126,23 @@ impl Settings {
         )
     }
 
+    /// The settings the page opens with where none are saved (ADR 0027): The Forge to Domain, a
+    /// small scan. Where `statics` lacks either place, the defaults. The native view opens on the
+    /// defaults and does not call this.
+    // Natively only the tests call it.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn page_default(statics: &StaticData) -> Self {
+        let mut settings = Self::default();
+        settings.set(Field::From, Some("The Forge"));
+        settings.set(Field::To, Some("Domain"));
+        // A hold, so Enter on the opening form scans (user, 2026-12-06).
+        settings.set(Field::Cargo, Some("60k"));
+        match Options::parse(&settings, statics, false) {
+            Ok(_) => settings,
+            Err(_) => Self::default(),
+        }
+    }
+
     pub fn get(&self, field: Field) -> Option<&str> {
         self.0.get(&field).map(String::as_str)
     }
@@ -494,6 +511,33 @@ mod tests {
             let expected = if field.is_flag() { "" } else { "1" };
             assert_eq!(settings.get(field), Some(expected), "{field:?}");
         }
+    }
+
+    #[test]
+    fn the_page_opens_on_the_forge_to_domain_where_the_data_has_them() {
+        let named = |first: &str, second: &str| {
+            StaticData::from_json(&serde_json::json!({
+                "version": 2,
+                "regions": [[10000002, first], [10000043, second]],
+                "systems": [[1, "S1", 0.9, 10000002], [2, "S2", 0.9, 10000043]],
+                "gates": [[1, 2], [2, 1]],
+                "stations": [[60_000_001, 1], [60_000_002, 2]],
+                "types": [{"id": 1, "name": "T1", "volume": 1.0}],
+            }))
+        };
+        let settings = Settings::page_default(&named("The Forge", "Domain"));
+        assert_eq!(settings.get(Field::From), Some("The Forge"));
+        assert_eq!(settings.get(Field::To), Some("Domain"));
+        assert_eq!(settings.get(Field::Cargo), Some("60k"));
+        for field in Field::ALL {
+            if !matches!(field, Field::From | Field::To | Field::Cargo) {
+                assert!(!settings.has(field), "{field:?} is left at its default");
+            }
+        }
+        // The defaults of a native view are not these.
+        assert_eq!(Settings::default().get(Field::From), None);
+        let other = named("Heimatar", "Metropolis");
+        assert_eq!(Settings::page_default(&other), Settings::default());
     }
 
     #[test]

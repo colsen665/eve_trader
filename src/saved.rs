@@ -2,8 +2,10 @@
 
 use crate::options::{Field, Mistake, Options, Settings};
 use crate::static_data::StaticData;
+use crate::text_store::TextStore;
 use std::io;
-use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
 
 const FILE: &str = "settings.json";
 
@@ -19,22 +21,24 @@ fn key(field: Field) -> &'static str {
     field.option().trim_start_matches('-')
 }
 
-fn path(config: &Path) -> PathBuf {
-    config.join(FILE)
+/// The settings kept in the file under `config`, as [`load_from`] reads them.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load(config: &Path, statics: &StaticData) -> Saved {
+    load_from(&crate::text_store::FileStore::new(config), statics)
 }
 
-/// The settings kept under `config`. A file that cannot be read gives the defaults, and a setting
-/// that cannot be used gives its default, each with a note. A key the file lacks, or has that is
-/// not known, is neither: an older or a newer version may have written it.
-pub fn load(config: &Path, statics: &StaticData) -> Saved {
-    let path = path(config);
+/// The settings kept in `store`. A text that cannot be read gives the defaults, and a setting that
+/// cannot be used gives its default, each with a note. A key the text lacks, or has that is not
+/// known, is neither: an older or a newer version may have written it. Where nothing is kept, the
+/// result is [`Saved::default`], with no note.
+pub fn load_from(store: &dyn TextStore, statics: &StaticData) -> Saved {
     let ignored = |reason: String| Saved {
         settings: Settings::default(),
         note: Some(format!("The saved settings are not used: {reason}")),
     };
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Saved::default(),
+    let text = match store.get(FILE) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Saved::default(),
         Err(error) => return ignored(error.to_string()),
     };
     let values: serde_json::Map<String, serde_json::Value> = match serde_json::from_str(&text) {
@@ -62,9 +66,15 @@ pub fn load(config: &Path, statics: &StaticData) -> Saved {
     Saved { settings, note }
 }
 
-/// Keeps `settings` under `config`. They are written to a temporary file and renamed, so a stopped
-/// run never leaves half of one.
+/// Keeps `settings` in the file under `config`, as [`save_to`] does. They are written to a
+/// temporary file and renamed, so a stopped run never leaves half of one.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn save(config: &Path, settings: &Settings) -> io::Result<()> {
+    save_to(&crate::text_store::FileStore::new(config), settings)
+}
+
+/// Keeps `settings` in `store`, or says why it could not.
+pub fn save_to(store: &dyn TextStore, settings: &Settings) -> io::Result<()> {
     let values: serde_json::Map<String, serde_json::Value> = Field::ALL
         .into_iter()
         .filter_map(|field| {
@@ -76,20 +86,21 @@ pub fn save(config: &Path, settings: &Settings) -> io::Result<()> {
             Some((key(field).to_string(), value))
         })
         .collect();
-    let path = path(config);
-    std::fs::create_dir_all(config)?;
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&temp, serde_json::to_string_pretty(&values)?)?;
-    std::fs::rename(&temp, &path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temp);
-    })
+    store.set(FILE, &serde_json::to_string_pretty(&values)?)
 }
 
-#[cfg(test)]
+// Native only: files.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::esi::cache::scratch_dir;
     use crate::graph::tests::world;
+    use crate::text_store::MemoryTextStore;
+    use std::path::PathBuf;
+
+    fn path(config: &Path) -> PathBuf {
+        config.join(FILE)
+    }
 
     fn statics() -> StaticData {
         world(&[(1, 0.9, 1)], &[])
@@ -209,5 +220,63 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         assert!(load(&dir, &statics()).note.is_some());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every field set, so a field the file leaves out shows.
+    fn full() -> Settings {
+        let mut settings = Settings::default();
+        for field in Field::ALL {
+            match field.is_flag() {
+                true => settings.set_flag(field, true),
+                false => settings.set(field, Some("S1")),
+            }
+        }
+        settings
+    }
+
+    #[test]
+    fn settings_in_a_text_store_read_back_under_the_file_name() {
+        let store = MemoryTextStore::default();
+        assert_eq!(load_from(&store, &statics()), Saved::default());
+        let mut settings = Settings::default();
+        settings.set(Field::From, Some("S1"));
+        settings.set(Field::Cargo, Some("60k"));
+        settings.set_flag(Field::HideFlagged, true);
+        save_to(&store, &settings).unwrap();
+        let text = store.get("settings.json").unwrap().unwrap();
+        assert!(text.contains("\"hide-flagged\": true"), "{text}");
+        let read = load_from(&store, &statics());
+        assert_eq!((read.settings, read.note), (settings.clone(), None));
+        settings.set(Field::Cargo, None);
+        save_to(&store, &settings).unwrap();
+        assert_eq!(load_from(&store, &statics()).settings, settings);
+    }
+
+    #[test]
+    fn a_damaged_text_in_a_store_gives_the_defaults_and_a_note() {
+        let store = MemoryTextStore::default();
+        for text in ["", "{", "[]", "4", "{\"from\": \"S1\""] {
+            store.set("settings.json", text).unwrap();
+            let saved = load_from(&store, &statics());
+            assert_eq!(saved.settings, Settings::default(), "{text}");
+            assert!(saved.note.unwrap().contains("not used"), "{text}");
+        }
+        store
+            .set("settings.json", r#"{"from": "Nowhere", "to": "S1"}"#)
+            .unwrap();
+        let saved = load_from(&store, &statics());
+        assert_eq!(saved.settings.get(Field::To), Some("S1"));
+        assert!(saved.note.unwrap().contains("Nowhere"));
+    }
+
+    #[test]
+    fn a_store_that_refuses_the_write_is_an_error_and_keeps_what_it_had() {
+        let mut settings = Settings::default();
+        settings.set(Field::From, Some("S1"));
+        let store = MemoryTextStore::with_quota(60);
+        save_to(&store, &settings).unwrap();
+        let error = save_to(&store, &full()).unwrap_err();
+        assert!(error.to_string().contains("full"), "{error}");
+        assert_eq!(load_from(&store, &statics()).settings, settings);
     }
 }

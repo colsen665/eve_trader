@@ -23,6 +23,12 @@ pub enum StaticDataError {
         source: serde_json::Error,
     },
 
+    #[error("the static data text is damaged: {0}")]
+    Text(serde_json::Error),
+
+    #[error("the static data text is version {found}, and this build reads version {expected}")]
+    Version { found: u32, expected: u32 },
+
     #[error("{}: {source}", path.display())]
     Io {
         path: PathBuf,

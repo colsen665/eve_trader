@@ -37,6 +37,13 @@ async fn the_user_agent_names_the_program_and_no_one() {
     assert_eq!(agent, &format!("eve_trader/{}", env!("CARGO_PKG_VERSION")));
 }
 
+#[test]
+fn the_browser_sends_the_user_agent_as_x_user_agent() {
+    assert_eq!(user_agent_header(false), USER_AGENT_HEADER);
+    assert_eq!(user_agent_header(false).as_str(), "user-agent");
+    assert_eq!(user_agent_header(true).as_str(), "x-user-agent");
+}
+
 #[tokio::test]
 async fn a_429_with_retry_after_holds_and_then_retries() {
     let server = Server::start(|request| match request.index {
@@ -279,6 +286,72 @@ async fn revalidate_asks_even_when_current() {
     }
     assert_eq!(server.requests().len(), 2);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+fn stored_client(base: &str, store: &cache::SharedStore) -> Arc<EsiClient> {
+    Arc::new(EsiClient::new(EsiConfig {
+        base_url: base.to_string(),
+        cache_store: Some(store.clone()),
+        ..EsiConfig::default()
+    }))
+}
+
+#[tokio::test]
+async fn a_given_store_answers_and_is_revalidated_with_its_etag() {
+    let server = Server::start(|request| match request.headers.get("if-none-match") {
+        None => Reply::new(200, "[1,2]")
+            .header("etag", "\"v1\"")
+            .header("date", DATE)
+            .header("expires", DATE)
+            .header("last-modified", DATE)
+            .header("x-pages", 9),
+        Some(etag) => {
+            assert_eq!(etag, "\"v1\"");
+            Reply::new(304, "")
+                .header("date", DATE)
+                .header("expires", SOON)
+        }
+    })
+    .await;
+    let store: cache::SharedStore = Arc::new(cache::MemoryStore::new());
+    let first: Page<i32> = stored_client(&server.base, &store)
+        .page("p/", &[], 1, Freshness::Cached)
+        .await
+        .unwrap();
+    // A second client over the same store, as the next scan of a page would be.
+    let client = stored_client(&server.base, &store);
+    assert_eq!(client.cached_pages("p/", &[]).await, Some(9));
+    let second: Page<i32> = client.page("p/", &[], 1, Freshness::Cached).await.unwrap();
+    assert_eq!(first, second, "body, page count, and time of the first");
+    assert_eq!(client.stats().not_modified, 1);
+    let _: Page<i32> = client.page("p/", &[], 1, Freshness::Cached).await.unwrap();
+    assert_eq!(client.stats().cache_hits, 1, "the 304 renewed the expiry");
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_given_store_takes_the_place_of_the_directory() {
+    let dir = scratch_dir("esi_store_over_dir");
+    let server = Server::start(|_| {
+        Reply::new(200, "[1]")
+            .header("date", DATE)
+            .header("expires", SOON)
+    })
+    .await;
+    let store: cache::SharedStore = Arc::new(cache::MemoryStore::new());
+    let client = Arc::new(EsiClient::new(EsiConfig {
+        base_url: server.base.clone(),
+        cache_store: Some(store.clone()),
+        cache_dir: Some(dir.clone()),
+        ..EsiConfig::default()
+    }));
+    get(&client).await.unwrap();
+    assert!(!dir.exists(), "nothing written to the directory");
+    assert_eq!(
+        get(&stored_client(&server.base, &store)).await.unwrap(),
+        [1]
+    );
+    assert_eq!(server.requests().len(), 1);
 }
 
 #[tokio::test]

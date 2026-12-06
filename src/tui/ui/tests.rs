@@ -10,9 +10,9 @@ use crate::market::fetch::Progress;
 use crate::options::Options;
 use crate::tui::app::Action;
 use crate::tui::form::Form;
+use crate::tui::keys::{KeyCode, KeyEvent};
 use crate::tui::row::{Checked, Without};
 use crate::tui::test_support::{NOW, app, checked, control, key, letter, line, row, settings};
-use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -56,6 +56,7 @@ fn screen_with(
         orders_budget,
         orders_error_limit,
         now: NOW,
+        page: false,
     };
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     let mut layout = Layout::default();
@@ -356,6 +357,7 @@ fn the_selected_deal_is_on_screen_and_marked() {
         orders_budget: None,
         orders_error_limit: ErrorLimit::Unanswered,
         now: NOW,
+        page: false,
     };
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     app.selected = 1;
@@ -1577,6 +1579,7 @@ fn listed(app: &App, width: u16, height: u16) -> Vec<(String, Style)> {
         orders_budget: None,
         orders_error_limit: ErrorLimit::Unanswered,
         now: NOW,
+        page: false,
     };
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
@@ -1725,4 +1728,160 @@ fn the_help_names_the_keys_the_list_handles_and_no_others() {
             "{event:?}, in the help: {in_help}"
         );
     }
+}
+
+/// The screen as text as the page draws it (`page`) or the terminal does.
+fn text_in(app: &App, page: bool, width: u16, height: u16) -> String {
+    let statics = StaticData::default();
+    let info = Info {
+        statics: &statics,
+        stats: &stats(),
+        orders_budget: None,
+        orders_error_limit: ErrorLimit::Unanswered,
+        now: NOW,
+        page,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| {
+            draw(frame, app, &info);
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let rows: Vec<String> = (0..height)
+        .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+        .collect();
+    rows.join("\n")
+}
+
+/// The last two rows of a screen, which are the footer.
+fn footer_of(text: &str) -> String {
+    text.lines().rev().take(2).collect::<Vec<_>>().join("\n")
+}
+
+/// Every state the footer has a line for, with the line the terminal shows, and whether that line
+/// names a quit.
+fn footers() -> Vec<(&'static str, App, &'static str, bool)> {
+    let with = |change: &dyn Fn(&mut App)| {
+        let mut view = app(3);
+        change(&mut view);
+        view
+    };
+    let pressed = |key: char| with(&|view| _ = view.on_key(letter(key)));
+    let mut order = app(1);
+    many_items(first_row(&mut order), 3);
+    order.on_key(letter('e'));
+    assert!(matches!(order.overlay, Overlay::Order(_)));
+    let opening = App::new(settings("60k"));
+    let mut opening_scan = App::new(settings("60k"));
+    opening_scan.started(Job::Scan, "Scanning".to_string(), 4);
+    let list = "f filters v bids s/S sort F flags u scan r check i items e order ? help q quit";
+    let scroll = "Up, Down, PgUp, PgDn scroll  any other closes";
+    vec![
+        ("the list", app(3), list, true),
+        (
+            "the opening form",
+            opening,
+            "Tab, Up, Down move  Enter runs  Ctrl-U clears  Esc or Ctrl-C quits",
+            true,
+        ),
+        (
+            "a scan from the opening form",
+            opening_scan,
+            "Esc stops  q quits",
+            true,
+        ),
+        (
+            "a scan",
+            with(&|view| view.started(Job::Scan, "Scanning".to_string(), 4)),
+            "Esc stops  q quits",
+            true,
+        ),
+        (
+            "an extension",
+            with(&|view| view.started(Job::Extend, "Extending".to_string(), 4)),
+            "Esc stops  q quits",
+            true,
+        ),
+        (
+            "a re-check",
+            with(&|view| view.started(Job::Recheck, "Re-checking".to_string(), 4)),
+            "Esc stops the re-check  q quits",
+            true,
+        ),
+        (
+            "a fetch of the items of interest",
+            with(&|view| view.started(Job::Interest, "Fetching".to_string(), 4)),
+            "Esc stops the fetch  q quits",
+            true,
+        ),
+        (
+            "the filters over results",
+            pressed('f'),
+            "Tab, Up, Down move  Enter runs  Ctrl-U clears  Esc closes",
+            false,
+        ),
+        (
+            "the display form",
+            pressed('v'),
+            "Tab, Up, Down move  Enter searches  Ctrl-U clears  Esc closes",
+            false,
+        ),
+        (
+            "the find prompt",
+            pressed('/'),
+            "Enter looks  Esc closes  Ctrl-U clears",
+            false,
+        ),
+        ("the help", pressed('?'), scroll, false),
+        ("the warnings", pressed('w'), scroll, false),
+        (
+            "the order",
+            order,
+            "c sends the lines, without prices  Up, Down, PgUp, PgDn scroll  any other closes",
+            false,
+        ),
+    ]
+}
+
+#[test]
+fn every_footer_line_of_the_page_leaves_quitting_out_and_the_terminal_keeps_it() {
+    let states = footers();
+    assert_eq!(states.iter().filter(|state| state.3).count(), 7);
+    for (name, view, native, quits) in states {
+        let on_page = footer_keys(&view, true);
+        assert_eq!(footer_keys(&view, false), native, "{name}, in the terminal");
+        assert_eq!(native.contains("quit"), quits, "{name}: the table");
+        assert!(
+            !on_page.contains("quit") && !on_page.contains("Ctrl-C"),
+            "{name}, in the page: {on_page}"
+        );
+        // Where the terminal's line has no quit, the page's is the same line.
+        if !quits {
+            assert_eq!(on_page, native, "{name}");
+        }
+        // Drawn.
+        let in_page = footer_of(&text_in(&view, true, 100, 30));
+        let in_terminal = footer_of(&text_in(&view, false, 100, 30));
+        assert!(in_page.contains(on_page), "{name}: {in_page}");
+        assert!(!in_page.contains("quit"), "{name}: {in_page}");
+        assert!(in_terminal.contains(native), "{name}: {in_terminal}");
+    }
+}
+
+#[test]
+fn the_page_help_leaves_the_quit_row_out_and_the_terminal_help_keeps_it() {
+    assert_eq!(popups::listed(false).count(), popups::KEYS.len());
+    assert_eq!(popups::listed(true).count(), popups::KEYS.len() - 1);
+    assert!(popups::listed(false).any(|row| *row == ("q, Ctrl-C", "quit")));
+    assert!(popups::listed(true).all(|(keys, _)| !keys.contains("Ctrl-C")));
+    // Drawn, tall enough for every row.
+    let mut help = app(3);
+    help.on_key(letter('?'));
+    let in_terminal = text_in(&help, false, 120, 100);
+    let in_page = text_in(&help, true, 120, 100);
+    has(&in_terminal, "q, Ctrl-C quit");
+    has(&in_page, "? this help");
+    has_not(&in_page, "Ctrl-C");
+    has_not(&in_page, "quit");
 }

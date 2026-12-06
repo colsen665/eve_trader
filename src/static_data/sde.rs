@@ -83,7 +83,7 @@ pub(super) async fn download() -> Result<DataFile, StaticDataError> {
         .error_for_status()?
         .bytes()
         .await?;
-    tokio::task::spawn_blocking(move || extract(&bytes))
+    crate::rt::spawn_blocking(move || extract(&bytes))
         .await
         .expect("extracting does not panic")
 }

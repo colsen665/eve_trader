@@ -62,7 +62,8 @@ and what is on screen can have been found with other settings than were typed la
   or fetches nothing leaves the deals, their orders, and their settings as they were. So does a job
   that stops since ESI answers none of its first pages (ADR 0026).
 - Settings are kept in `settings.json` in the configuration directory when they are used: both forms,
-  the sort, and the flag toggle. What is given on the command line goes over them.
+  the sort, and the flag toggle. What is given on the command line goes over them. The page keeps
+  them in `localStorage` under the same name (ADR 0027).
 
 ## Consequences
 - The report and the view share one way from settings to deals, so their figures agree.

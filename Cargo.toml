@@ -7,18 +7,54 @@ license = "MIT OR Apache-2.0"
 keywords = ["eve-online", "esi", "trading", "market", "tui"]
 categories = ["command-line-utilities", "games"]
 
+[workspace]
+# The page that runs the view in the browser, built for wasm32 with trunk (README.md, "The page").
+# It is not a default member, so `cargo build` and `cargo test` at the root build this package
+# alone, as before the workspace.
+members = [".", "web"]
+default-members = ["."]
+
 [dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
 chrono = { version = "0.4", features = ["serde"] }
 url = "2"
 rand = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
+# On wasm32, where no thread can be started, rayon-core runs its pool on the calling thread alone,
+# so the parallel iterators run one after another on the page's thread there.
 rayon = "1"
+directories = "6"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+tokio = { version = "1", features = ["full"] }
+# The terminal the view runs in. crossterm does not build for wasm32, so there the view takes its
+# keys from `tui::keys`, and the page draws it (ADR 0027).
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["osc52"] }
-directories = "6"
+
+# The browser build (ADR 0027): reqwest sends through the page's fetch, and the browser
+# decompresses, so there is no `gzip`. tokio keeps the primitives that need no runtime, and
+# `select!`. Spawning, timers, and the clock come from the browser, through `src/rt.rs`.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tokio = { version = "1", default-features = false, features = ["sync", "macros"] }
+getrandom = { version = "0.2", features = ["js"] }
+# Without the terminal backends, which need crossterm or another terminal library.
+ratatui = { version = "0.30", default-features = false }
+wasm-bindgen-futures = "0.4"
+gloo-timers = { version = "0.3", features = ["futures"] }
+web-time = "1"
+# The Cache API, where the page keeps ESI responses between visits (src/esi/browser_store.rs),
+# `localStorage` for the settings, station names, and items of interest (src/text_store.rs), and
+# `navigator.clipboard` (src/tui/clipboard.rs).
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Cache", "CacheStorage", "Headers", "Navigator", "Request", "Response", "ResponseInit", "Storage", "Window"] }
+
+# The store-agnostic cache tests, run against the Cache API in a browser (README.md, "Checks").
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"

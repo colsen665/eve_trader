@@ -1,11 +1,11 @@
 //! ESI's two limits: the token budget of each rate-limit group, and the older error limit. Both
 //! hold back requests that have not been sent yet.
 
+use crate::rt::time::Instant;
 use reqwest::header::HeaderMap;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::time::Instant;
 
 /// What the responses to one route said they cost, by `X-Ratelimit-Used`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -98,7 +98,7 @@ impl Limits {
 
     pub(super) async fn wait_for_hold(&self) {
         while let Some(until) = self.held_until() {
-            tokio::time::sleep_until(until).await;
+            crate::rt::time::sleep_until(until).await;
         }
     }
 
@@ -157,7 +157,7 @@ impl Limits {
             });
             (turn, line)
         };
-        tokio::time::sleep_until(turn).await;
+        crate::rt::time::sleep_until(turn).await;
         line
     }
 
@@ -302,7 +302,8 @@ fn parse_limit(text: &str) -> Option<(u32, Duration)> {
     Some((tokens, Duration::from_secs(seconds)))
 }
 
-#[cfg(test)]
+// Native only: tokio's runtime.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

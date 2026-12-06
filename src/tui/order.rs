@@ -2,9 +2,8 @@
 //! clipboard.
 
 use super::app::App;
+use super::clipboard;
 use super::row::{Row, State};
-use crossterm::clipboard::CopyToClipboard;
-use crossterm::execute;
 use std::io::Write;
 
 /// An item's name, never cut. A control character would break the line it is on, or be obeyed by
@@ -32,7 +31,7 @@ pub fn refusal(row: &Row) -> Option<&'static str> {
 }
 
 /// Sends the lines of the selected deal to the clipboard, through the terminal that `out` writes
-/// to. The terminal answers nothing, so whether they arrive is not known.
+/// to, or in the browser through the page's clipboard. Neither says at once whether they arrive.
 pub fn send(out: &mut impl Write, app: &mut App) {
     let Some(row) = app.selected_row() else {
         return;
@@ -41,18 +40,13 @@ pub fn send(out: &mut impl Write, app: &mut App) {
         1 => "1 line".to_string(),
         count => format!("{count} lines"),
     };
-    let (said, problem) = match execute!(out, CopyToClipboard::to_clipboard_from(text(row))) {
-        Ok(()) => (
-            format!("Sent {lines} to the clipboard through the terminal, which may block it"),
-            false,
-        ),
-        Err(error) => (
-            format!("The terminal could not be written to: {error}"),
-            true,
-        ),
+    let (said, problem) = match clipboard::copy(out, text(row)) {
+        Ok(()) => (clipboard::sent_lines(&lines, clipboard::IN_BROWSER), false),
+        Err(why) => (why, true),
     };
     app.said_of_order(said, problem);
 }
 
-#[cfg(test)]
+// Native only: crossterm's backend.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

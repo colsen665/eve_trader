@@ -3,9 +3,9 @@
 
 use crate::esi::{EsiClient, EsiError};
 use crate::static_data::StaticData;
+use crate::text_store::SharedTextStore;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const FILE: &str = "station_names.json";
@@ -43,20 +43,27 @@ struct Named {
 
 #[derive(Debug, Default)]
 pub struct StationNames {
-    path: Option<PathBuf>,
+    store: Option<SharedTextStore>,
     names: BTreeMap<i64, String>,
 }
 
 impl StationNames {
-    /// The names kept under `data`. A missing or damaged file is empty, and is fetched again.
-    pub fn load(data: &Path) -> Self {
-        let path = data.join(FILE);
-        let names = std::fs::read_to_string(&path)
+    /// The names kept in the file under `data`, as [`load_from`](Self::load_from) reads them.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn load(data: &std::path::Path) -> Self {
+        Self::load_from(std::sync::Arc::new(crate::text_store::FileStore::new(data)))
+    }
+
+    /// The names kept in `store`. A missing or damaged text is empty, and is fetched again.
+    pub fn load_from(store: SharedTextStore) -> Self {
+        let names = store
+            .get(FILE)
             .ok()
+            .flatten()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
         Self {
-            path: Some(path),
+            store: Some(store),
             names,
         }
     }
@@ -76,17 +83,11 @@ impl StationNames {
 
     /// A failure is ignored: the names are in memory, and the next run fetches them again.
     fn save(&self) {
-        let Some(path) = &self.path else { return };
+        let Some(store) = &self.store else { return };
         let Ok(text) = serde_json::to_string(&self.names) else {
             return;
         };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-        if std::fs::write(&temp, text).is_ok() {
-            let _ = std::fs::rename(temp, path);
-        }
+        let _ = store.set(FILE, &text);
     }
 
     /// Whether the name of a place is known. That of a structure never is.
@@ -113,12 +114,15 @@ impl StationNames {
     }
 }
 
-#[cfg(test)]
+// Native only: tokio's runtime, the local test server, and files.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::esi::EsiConfig;
     use crate::esi::cache::scratch_dir;
     use crate::esi::test_server::{Reply, Server};
+    use std::path::Path;
+    use std::sync::Arc;
 
     /// Jita with one station, read the way the program reads it.
     fn statics(dir: &Path) -> StaticData {
@@ -184,5 +188,37 @@ mod tests {
         );
         assert_eq!(names.label(1, 5, &statics), "system 5 (station 1)");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn names_in_a_text_store_read_back_under_the_file_name() {
+        use crate::text_store::{MemoryTextStore, TextStore};
+        let store = Arc::new(MemoryTextStore::default());
+        let mut names = StationNames::load_from(store.clone());
+        assert!(!names.knows(60003760));
+        names.names.insert(60003760, "Jita IV - Moon 4".to_string());
+        names.save();
+        let text = store.get("station_names.json").unwrap().unwrap();
+        assert_eq!(text, r#"{"60003760":"Jita IV - Moon 4"}"#);
+        assert!(StationNames::load_from(store.clone()).knows(60003760));
+        // A damaged text is empty, and is fetched again.
+        for text in ["", "{", "[]", r#"{"a": "b"}"#] {
+            store.set("station_names.json", text).unwrap();
+            assert!(
+                !StationNames::load_from(store.clone()).knows(60003760),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_store_costs_the_names_a_save_and_nothing_else() {
+        use crate::text_store::{MemoryTextStore, TextStore};
+        let store = Arc::new(MemoryTextStore::with_quota(10));
+        let mut names = StationNames::load_from(store.clone());
+        names.names.insert(60003760, "Jita IV - Moon 4".to_string());
+        names.save();
+        assert_eq!(store.get("station_names.json").unwrap(), None);
+        assert!(names.knows(60003760), "the names stay in memory");
     }
 }

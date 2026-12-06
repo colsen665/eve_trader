@@ -38,6 +38,14 @@ window imports pasted lines of an item and an amount, separated by a tab. It ign
 - In the footer `e order` takes the place of `Tab pane`, which stays in the help: both do not fit in 80
   columns.
 
+## In the browser (0027)
+In the page `c` gives the same lines, to the byte, to `navigator.clipboard.writeText` while the key press is
+handled, since browsers allow the call only then. The window says "Sent 3 lines to the clipboard; the
+browser may refuse it" instead of naming the terminal. The browser answers later with a promise: a refusal
+that comes back replaces the window's text with the browser's reason, in red, in the next frame, and a page
+with no clipboard (one that is not a secure context) is told at once. That the clipboard receives the lines
+in the browsers is **unverified** until the page is checked in them.
+
 ## Consequences
 - In tmux, the clipboard is reached only with `set -s set-clipboard on`. With its default, `external`,
   tmux 3.8 drops the sequence of a program inside it. The sequence wrapped in tmux's pass-through needs

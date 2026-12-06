@@ -12,8 +12,10 @@ pub mod names;
 pub mod options;
 pub mod paths;
 pub mod report;
+pub mod rt;
 pub mod saved;
 pub mod static_data;
+pub mod text_store;
 pub mod tui;
 
 pub use esi::error::EsiError;

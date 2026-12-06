@@ -8,8 +8,13 @@ mod progress;
 mod table;
 mod text;
 
-#[cfg(test)]
+// Native only: crossterm's key codes.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+
+/// The help's keys, which the browser's key layer is tested against (`tui::keys`).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) use popups::KEYS as HELP_KEYS;
 
 use super::app::{App, Job, Layout, Overlay, Pane};
 use super::form::FormKind;
@@ -42,7 +47,13 @@ pub(super) struct Info<'a> {
     pub orders_error_limit: ErrorLimit,
     /// In unix seconds.
     pub now: i64,
+    /// Whether this is the browser page, which has no quit (ADR 0027): its help and footer leave
+    /// quitting out. The views give [`IN_PAGE`]; tests give either.
+    pub page: bool,
 }
+
+/// Whether this build is the browser page, computed once for [`Info::page`].
+pub(super) const IN_PAGE: bool = cfg!(target_arch = "wasm32");
 
 /// A row of text in one style.
 type Styled = (String, Style);
@@ -68,10 +79,10 @@ pub(super) fn draw(frame: &mut Frame, app: &App, info: &Info) -> Layout {
     } else if let Some(results) = &app.results {
         layout = results_screen(frame, body, app, results, info);
     }
-    draw_footer(frame, footer, app);
+    draw_footer(frame, footer, app, info.page);
     match &app.overlay {
         Overlay::None | Overlay::Find(_) => {}
-        Overlay::Help => layout.popup = popups::help(frame, body, app.popup_scroll),
+        Overlay::Help => layout.popup = popups::help(frame, body, app.popup_scroll, info.page),
         Overlay::Warnings => layout.popup = popups::warnings(frame, body, app),
         Overlay::Order(_) => layout.popup = order::draw(frame, body, app, info.now),
     }
@@ -251,7 +262,16 @@ fn security(tenths: i32) -> String {
     format!("{:.1}", f64::from(tenths) / 10.0)
 }
 
-fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
+/// What the footer says: `native`, or in the page (`page`) `on_page`, which has no quit
+/// (ADR 0027).
+fn quits(page: bool, native: &'static str, on_page: &'static str) -> &'static str {
+    match page {
+        true => on_page,
+        false => native,
+    }
+}
+
+fn draw_footer(frame: &mut Frame, area: Rect, app: &App, page: bool) {
     let width = usize::from(area.width);
     let status = match (&app.overlay, app.job, &app.status) {
         (Overlay::Find(text), _, _) => {
@@ -265,7 +285,19 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         (_, _, Some((text, false))) => (text.clone(), Style::new().cyan()),
         (_, _, None) => (String::new(), Style::new()),
     };
-    let keys = match (&app.overlay, &app.form, app.job) {
+    paragraph(
+        frame,
+        area,
+        vec![
+            (cut(&status.0, width), status.1),
+            (cut(footer_keys(app, page), width), Style::new().dark_gray()),
+        ],
+    );
+}
+
+/// The keys the footer names for what the view is doing. In the page (`page`) none of them quits.
+fn footer_keys(app: &App, page: bool) -> &'static str {
+    match (&app.overlay, &app.form, app.job) {
         (Overlay::Find(_), _, _) => "Enter looks  Esc closes  Ctrl-U clears",
         (Overlay::Help | Overlay::Warnings, _, _) => {
             "Up, Down, PgUp, PgDn scroll  any other closes"
@@ -273,11 +305,13 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
         (Overlay::Order(_), _, _) => {
             "c sends the lines, without prices  Up, Down, PgUp, PgDn scroll  any other closes"
         }
-        (_, _, Some(Job::Scan | Job::Extend)) => "Esc stops  q quits",
+        (_, _, Some(Job::Scan | Job::Extend)) => quits(page, "Esc stops  q quits", "Esc stops"),
         (_, Some(form), _) => match (form.kind, app.results.is_some()) {
-            (FormKind::Filters, false) => {
-                "Tab, Up, Down move  Enter runs  Ctrl-U clears  Esc or Ctrl-C quits"
-            }
+            (FormKind::Filters, false) => quits(
+                page,
+                "Tab, Up, Down move  Enter runs  Ctrl-U clears  Esc or Ctrl-C quits",
+                "Tab, Up, Down move  Enter runs  Ctrl-U clears",
+            ),
             (FormKind::Filters, true) => {
                 "Tab, Up, Down move  Enter runs  Ctrl-U clears  Esc closes"
             }
@@ -285,16 +319,18 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
                 "Tab, Up, Down move  Enter searches  Ctrl-U clears  Esc closes"
             }
         },
-        (_, None, Some(Job::Recheck)) => "Esc stops the re-check  q quits",
-        (_, None, Some(Job::Interest)) => "Esc stops the fetch  q quits",
-        _ => "f filters v bids s/S sort F flags u scan r check i items e order ? help q quit",
-    };
-    paragraph(
-        frame,
-        area,
-        vec![
-            (cut(&status.0, width), status.1),
-            (cut(keys, width), Style::new().dark_gray()),
-        ],
-    );
+        (_, None, Some(Job::Recheck)) => quits(
+            page,
+            "Esc stops the re-check  q quits",
+            "Esc stops the re-check",
+        ),
+        (_, None, Some(Job::Interest)) => {
+            quits(page, "Esc stops the fetch  q quits", "Esc stops the fetch")
+        }
+        _ => quits(
+            page,
+            "f filters v bids s/S sort F flags u scan r check i items e order ? help q quit",
+            "f filters v bids s/S sort F flags u scan r check i items e order ? help",
+        ),
+    }
 }

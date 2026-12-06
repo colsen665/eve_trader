@@ -59,6 +59,12 @@ Chosen by the plan:
   same estimate. Now the first 2 do so at about 75 s, while the other first pages wait. A 420 and a
   429 still give up their turn, since the hold of every request answers them (ADR 0003).
 - What is stopped is dropped with every request it has in flight, and nothing it fetched is used.
+  Natively, dropping tokio's `JoinSet` aborts its tasks, and with them the requests they hold. On
+  `wasm32` the `rt::JoinSet` (ADR 0027) stops the tasks it has not joined when it is dropped, in
+  cascade through the sets of those tasks, as tokio's does; that rests on reqwest's wasm fetch
+  aborting when it is dropped, read in reqwest 0.12.28's source. A native test on a `LocalSet`
+  holds the cascade. That a stop ends the fetches and frees the turns in a page is not observed:
+  no browser has run the page.
 - In the view, the footer says "Stopped: ESI looks unavailable." and then "Nothing was changed. See w",
   or that the daily downtime starts at 11:00 UTC. The log (`w`) has all of it: how many first requests
   failed, the downtime and the time where it applies, and that the job was stopped and nothing was

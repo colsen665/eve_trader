@@ -39,8 +39,20 @@ pub(super) fn path(data: &Path) -> PathBuf {
 /// a build with another layout.
 pub(super) fn read(data: &Path) -> Option<DataFile> {
     let text = std::fs::read_to_string(path(data)).ok()?;
-    let file: DataFile = serde_json::from_str(&text).ok()?;
-    (file.version == VERSION).then_some(file)
+    parse(&text).ok()
+}
+
+/// The file's content from its text, refused when it is damaged or from a build with another
+/// layout.
+pub(super) fn parse(text: &str) -> Result<DataFile, StaticDataError> {
+    let file: DataFile = serde_json::from_str(text).map_err(StaticDataError::Text)?;
+    if file.version != VERSION {
+        return Err(StaticDataError::Version {
+            found: file.version,
+            expected: VERSION,
+        });
+    }
+    Ok(file)
 }
 
 pub(super) fn write(data: &Path, file: &DataFile) -> Result<(), StaticDataError> {
@@ -54,7 +66,7 @@ pub(super) fn write(data: &Path, file: &DataFile) -> Result<(), StaticDataError>
         source,
     };
     std::fs::create_dir_all(data).map_err(io)?;
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let temp = path.with_extension(format!("{}.tmp", crate::rt::process_id()));
     std::fs::write(&temp, text).map_err(io)?;
     std::fs::rename(&temp, &path).map_err(io)
 }

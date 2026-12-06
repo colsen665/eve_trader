@@ -152,6 +152,7 @@ fn draw(terminal: &mut Screen, app: &App) {
         orders_budget: None,
         orders_error_limit: ErrorLimit::Unanswered,
         now: NOW,
+        page: false,
     };
     let draw = |frame: &mut ratatui::Frame| {
         ui::draw(frame, app, &info);

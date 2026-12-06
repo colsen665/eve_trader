@@ -2,6 +2,7 @@
 //! the clock.
 
 use super::form::{Form, FormKind};
+use super::keys::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use super::order;
 use super::row::{Results, Row};
 use crate::deals::SortKey;
@@ -9,7 +10,6 @@ use crate::engine::Step;
 use crate::market::fetch::Progress;
 use crate::market::outage::Unavailable;
 use crate::options::{Field, Settings};
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::VecDeque;
 
 /// How many log lines are kept.
@@ -287,6 +287,30 @@ impl App {
     /// What came of sending the lines of the order on screen.
     pub fn said_of_order(&mut self, text: String, problem: bool) {
         self.overlay = Overlay::Order(Some((text, problem)));
+    }
+
+    /// Says what the view found before its first frame, such as the saved settings that are not
+    /// used and the stores that fell back to memory. The log keeps each line, and the opening form
+    /// shows them joined, since the log cannot be opened from it (`w` types in a field). Typing in
+    /// a field clears the form's note, and the log keeps them.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub fn opening_notes(&mut self, lines: Vec<String>) {
+        if let Some(form) = &mut self.form {
+            form.note = (!lines.is_empty()).then(|| lines.join(". "));
+        }
+        for line in lines {
+            self.push_log(line);
+        }
+    }
+
+    /// The browser rejected a clipboard write that the view had said it sent. It is said where the
+    /// send was said: in the order window when that is open, else in the footer.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub fn clipboard_refused(&mut self, why: String) {
+        match self.overlay {
+            Overlay::Order(_) => self.said_of_order(why, true),
+            _ => self.status = Some((why, true)),
+        }
     }
 
     /// What was running was stopped or failed. The settings are again those of what is on screen,
@@ -598,5 +622,6 @@ fn next_sort(settings: &Settings) -> SortKey {
     SortKey::ALL[(at.unwrap_or(0) + 1) % SortKey::ALL.len()]
 }
 
-#[cfg(test)]
+// Native only: crossterm's key types.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

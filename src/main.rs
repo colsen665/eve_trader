@@ -66,7 +66,7 @@ async fn run(args: Args) -> Result<(), String> {
     }
     let cache = Cache::new(&paths.cache);
     if args.has("--clear-cache") {
-        let count = cache.clear().map_err(|error| error.to_string())?;
+        let count = cache.clear().await.map_err(|error| error.to_string())?;
         println!("Deleted {count} cached responses");
         return Ok(());
     }
@@ -76,7 +76,7 @@ async fn run(args: Args) -> Result<(), String> {
     if opens_view && !std::io::stdout().is_terminal() {
         return Err("the view needs a terminal. Use --report to print the deals".to_string());
     }
-    cache.prune();
+    let _ = cache.prune().await;
 
     let loaded = if args.has("--update-static") {
         None

@@ -11,13 +11,11 @@ use crate::format::{format_number, short};
 use crate::interest::{self, Refresh};
 use crate::market::outage::Unavailable;
 use crate::options::{Options, Settings};
+use crate::rt::{self, MaybeSend, Task, clock::Instant};
 use crate::saved;
-use std::path::PathBuf;
+use crate::text_store::SharedTextStore;
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
-use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use tokio::task::JoinHandle;
 
 /// What was fetched, which jobs search and change in turn.
 type Data = Arc<RwLock<Loaded>>;
@@ -75,12 +73,11 @@ impl Reporter {
 
 pub(super) struct Session {
     pub engine: Arc<Engine>,
-    handle: Handle,
     /// Where settings are kept.
-    config: PathBuf,
+    settings: SharedTextStore,
     sender: UnboundedSender<Message>,
     run: u64,
-    task: Option<JoinHandle<()>>,
+    task: Option<Task>,
     /// What the deals on screen were found in.
     data: Option<Data>,
     /// What a scan fetched whose deals are not on screen yet.
@@ -92,11 +89,26 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub fn new(engine: Arc<Engine>, config: PathBuf, sender: UnboundedSender<Message>) -> Self {
+    /// A session that keeps settings in the file under the directory `config`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new(
+        engine: Arc<Engine>,
+        config: std::path::PathBuf,
+        sender: UnboundedSender<Message>,
+    ) -> Self {
+        let store = Arc::new(crate::text_store::FileStore::new(config));
+        Self::with_store(engine, store, sender)
+    }
+
+    /// A session that keeps settings in `settings`.
+    pub fn with_store(
+        engine: Arc<Engine>,
+        settings: SharedTextStore,
+        sender: UnboundedSender<Message>,
+    ) -> Self {
         Self {
             engine,
-            handle: Handle::current(),
-            config,
+            settings,
             sender,
             run: 0,
             task: None,
@@ -127,13 +139,16 @@ impl Session {
     }
 
     /// Starts a job in place of the one that is running.
-    fn start<F: Future<Output = ()> + Send + 'static>(&mut self, job: impl FnOnce(Reporter) -> F) {
+    fn start<F>(&mut self, job: impl FnOnce(Reporter) -> F)
+    where
+        F: Future<Output = ()> + MaybeSend + 'static,
+    {
         self.stop();
         let reporter = Reporter {
             run: self.run,
             sender: self.sender.clone(),
         };
-        self.task = Some(self.handle.spawn(job(reporter)));
+        self.task = Some(rt::spawn(job(reporter)));
     }
 
     /// Passes on what jobs reported.
@@ -190,13 +205,14 @@ impl Session {
         }
         self.naming = true;
         let (engine, sender) = (self.engine.clone(), self.sender.clone());
-        self.handle.spawn(async move {
+        // It runs on beside the jobs, so it is not stopped with them.
+        drop(rt::spawn(async move {
             let failed = engine.fetch_names(&deals).await.err();
             let _ = sender.send(Message {
                 run: None,
                 event: Event::Named(failed.map(|error| error.to_string())),
             });
-        });
+        }));
     }
 
     /// Only names change, in whatever list is on screen by now.
@@ -273,7 +289,7 @@ impl Session {
 
     /// Keeps the settings for next time. A failure costs only that.
     fn remember(&self, app: &mut App) {
-        if let Err(error) = saved::save(&self.config, &app.settings) {
+        if let Err(error) = saved::save_to(&*self.settings, &app.settings) {
             app.push_log(format!("The settings could not be saved: {error}"));
         }
     }
@@ -647,5 +663,6 @@ fn plural(count: usize, noun: &str) -> String {
     }
 }
 
-#[cfg(test)]
+// Native only: tokio's runtime and files.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

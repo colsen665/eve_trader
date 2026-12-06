@@ -3,10 +3,12 @@
 
 use crate::esi::markets::Side;
 use crate::format::format_number;
+use crate::text_store::SharedTextStore;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
 
 pub const FILE: &str = "interest.json";
 
@@ -95,7 +97,7 @@ struct Stored {
 /// The items of interest of every class.
 #[derive(Debug, Default)]
 pub struct Interest {
-    path: Option<PathBuf>,
+    store: Option<SharedTextStore>,
     classes: BTreeMap<i32, Vec<Item>>,
     /// Why the file was not used, when it was not.
     pub note: Option<String>,
@@ -104,19 +106,24 @@ pub struct Interest {
 }
 
 impl Interest {
-    /// The items kept under `data`. A file that is missing gives none, and one that cannot be read
-    /// or is of another version gives none and a note.
+    /// The items kept in the file under `data`, as [`load_from`](Self::load_from) reads them.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load(data: &Path) -> Self {
-        let path = data.join(FILE);
+        Self::load_from(std::sync::Arc::new(crate::text_store::FileStore::new(data)))
+    }
+
+    /// The items kept in `store`. A text that is missing gives none, and one that cannot be read
+    /// or is of another version gives none and a note.
+    pub fn load_from(store: SharedTextStore) -> Self {
         let mut interest = Self {
-            path: Some(path.clone()),
+            store: Some(store.clone()),
             writable: true,
             ..Self::default()
         };
         let ignored = |reason: String| format!("The items of interest are not used: {reason}");
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return interest,
+        let text = match store.get(FILE) {
+            Ok(Some(text)) => text,
+            Ok(None) => return interest,
             Err(error) => {
                 interest.note = Some(ignored(format!("{FILE} cannot be read, {error}")));
                 interest.writable = false;
@@ -151,27 +158,19 @@ impl Interest {
         interest
     }
 
-    /// Keeps the items under the directory they were loaded from. Returns whether it wrote: a file
-    /// of a newer version, or one that could not be read, is left as it is. It is written to a
+    /// Keeps the items in the store they were loaded from. Returns whether it wrote: a text of a
+    /// newer version, or one that could not be read, is left as it is. A file is written to a
     /// temporary file and renamed, so a stopped run never leaves half of one.
     pub fn save(&self) -> io::Result<bool> {
-        let Some(path) = self.path.as_ref().filter(|_| self.writable) else {
+        let Some(store) = self.store.as_ref().filter(|_| self.writable) else {
             return Ok(false);
         };
         let stored = Stored {
             version: VERSION,
             classes: self.classes.clone(),
         };
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&temp, serde_json::to_string_pretty(&stored)?)?;
-        std::fs::rename(&temp, path)
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(&temp);
-            })
-            .map(|()| true)
+        store.set(FILE, &serde_json::to_string_pretty(&stored)?)?;
+        Ok(true)
     }
 
     /// Takes in what a scan found, for one class. A pair the scan covered is replaced by what it
@@ -332,5 +331,6 @@ pub fn plan(
     refresh
 }
 
-#[cfg(test)]
+// Native only: files.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

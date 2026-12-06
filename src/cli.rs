@@ -508,7 +508,7 @@ mod tests {
         // Commands of other programs, such as the build, have options of their own.
         let named: BTreeSet<&str> = readme
             .lines()
-            .filter(|line| !line.starts_with("cargo "))
+            .filter(|line| !line.starts_with("cargo ") && !line.starts_with("trunk "))
             .flat_map(options_in)
             .collect();
         assert_eq!(named, table);

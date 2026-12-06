@@ -1,7 +1,7 @@
 use super::*;
+use crate::tui::keys::KeyEventState;
 use crate::tui::row::State;
 use crate::tui::test_support::{app, checked, control, key, letter, results, row, settings};
-use crossterm::event::KeyEventState;
 
 fn press(app: &mut App, letters: &str) -> Vec<Action> {
     letters
@@ -697,4 +697,41 @@ fn c_is_still_a_letter_ctrl_c_and_the_send_of_the_order_window() {
         assert_eq!(press(&mut view, "cC"), []);
         assert_eq!(view.on_key(control('c')), Action::Quit);
     }
+}
+
+#[test]
+fn a_refused_clipboard_write_is_said_where_the_send_was_said() {
+    let mut view = app(1);
+    view.clipboard_refused("Not copied".to_string());
+    assert_eq!(view.status, Some(("Not copied".to_string(), true)));
+    view.status = None;
+    press(&mut view, "e");
+    view.clipboard_refused("Not copied".to_string());
+    let said = Overlay::Order(Some(("Not copied".to_string(), true)));
+    assert_eq!((&view.overlay, &view.status), (&said, &None));
+}
+
+#[test]
+fn what_the_view_found_before_its_first_frame_is_in_the_opening_form_and_the_log() {
+    let mut view = App::new(settings("60k"));
+    view.opening_notes(vec![
+        "The saved settings are not used: damaged".to_string(),
+        "ESI responses are kept for this visit only: no Cache API".to_string(),
+    ]);
+    let note = view.form.as_ref().unwrap().note.clone().unwrap();
+    assert_eq!(
+        note,
+        "The saved settings are not used: damaged. \
+         ESI responses are kept for this visit only: no Cache API"
+    );
+    assert_eq!(view.log.len(), 2, "the log has each line");
+    // A key typed in a field clears the note of the form; the log keeps the lines.
+    press(&mut view, "a");
+    assert_eq!(view.form.as_ref().unwrap().note, None);
+    assert_eq!(view.log.len(), 2);
+    // Nothing found, nothing said.
+    let mut quiet = App::new(settings("60k"));
+    quiet.opening_notes(Vec::new());
+    assert_eq!(quiet.form.as_ref().unwrap().note, None);
+    assert!(quiet.log.is_empty());
 }

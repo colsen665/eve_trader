@@ -34,6 +34,7 @@ implements, in `docs/decisions/`.
 | [0024](docs/decisions/0024-stations-without-orders-of-their-own.md) | Stations without orders of their own | plan, confirmed by the user | Accepted |
 | [0025](docs/decisions/0025-station-name-to-the-clipboard.md) | Station name to the clipboard | user for the keys, the text, the stations covered, and names with `(` left as they are; plan for the rest | Accepted |
 | [0026](docs/decisions/0026-stop-when-esi-does-not-answer.md) | Stop when ESI does not answer | user on 2026-12-02 for stopping the whole job, what is said, the jobs covered, the window in which the downtime is named, and a request keeping its turn; plan for the threshold and what counts as an answer | Accepted |
+| [0027](docs/decisions/0027-browser-demo.md) | A browser demo with Ratzilla | user on 2026-12-05 for the demo, taking eve_lpstore's decisions, the scan scope, and the deploy; plan for the rest | Accepted |
 
 ## To verify against ESI
 
@@ -61,6 +62,19 @@ depends on.
     whether the answers before 11:05:41 were the same; and how long other downtimes last. This one
     lasted at most about 8 minutes, so the window of 11:00 to 11:30 UTC in which the program names the
     downtime is not a measured length.
+- [ ] What ESI's CORS rules allow a page (0027): the `If-None-Match` request header, used to
+      revalidate (0016), and `POST /universe/names/` with a JSON body (0009), each of which needs a
+      preflight; and whether `Last-Modified`, `X-Pages`, `X-Ratelimit-Used`, and the error-limit
+      headers can be read. eve_lpstore's plan records, on 2026-12-05, that ESI answers with
+      `access-control-allow-origin: *`, that its preflight allows `x-user-agent` and
+      `x-compatibility-date`, and that it exposes `X-Pages`, `Retry-After`, `Etag`, and the
+      error-limit and rate-limit headers. Not checked here. Checked in the browser by P8-9
+      Partly, on 2026-12-06: a scan ran in the page, so, by inference, `X-User-Agent` passes the
+      preflight and the page count can be read. `If-None-Match`, the `POST`, and the other headers
+      are not checked.
+- [ ] How ESI answers the page's requests with the fetch cache mode `no-store` (0027), which by
+      the Fetch standard adds `Cache-Control: no-cache` and `Pragma: no-cache` to them, as recalled
+      and not checked here: whether a 304 still comes back for `If-None-Match`, and what it costs
 
 ## To verify in game
 
@@ -758,3 +772,244 @@ the plan's, and is listed in each ADR.
     is held by a test at 11:00:00, 11:05:41, and 11:29:59, and not at 10:59:59 and 11:30:00.
   - Not run against ESI: any of this. The live items of phases 4 and 5 and the item under *To verify
     against ESI* stay open.
+
+### Phase 8: A browser demo
+
+Chosen by the user on 2026-12-05: the view in the browser, linked as **demo** in the README's first
+paragraph, on eve_lpstore's decisions as they stand (0027). Publishing the repository on GitHub is
+not part of this plan; P8-10 and P8-11 need it. Tasks follow `docs/orchestration.md`.
+
+Found before any code, on 2026-12-05: `tui` is already in the library (`src/lib.rs`), so
+eve_lpstore's move of the view out of `main.rs` has no counterpart here. `rayon` is used in
+`src/deals/search.rs` and `src/tui/row.rs`; `spawn_blocking` in `src/engine.rs` (`blocking`),
+`src/esi/cache.rs`, `src/static_data/sde.rs`, and `src/tui/mod.rs`; tokio's `Handle` in
+`src/tui/session.rs`; flate2 in `src/esi/cache.rs`. The kept `static_data.json` is 2,565,582
+bytes, 413,177 after `gzip -9`; `interest.json` 212,545 and `station_names.json` 103,860, in one
+user's data directory. The browser tests need `wasm-bindgen-test-runner`, a browser, and a
+WebDriver.
+
+- [x] P8-1 The library builds for `wasm32` (0027)
+      Depends on: none. Areas: `Cargo.toml`, a new `src/rt.rs`, `src/engine.rs`, `src/esi/`,
+      `src/market/fetch.rs`, `src/static_data/sde.rs`, `src/deals/search.rs`, `src/tui/row.rs`,
+      `src/lib.rs`, `docs/orchestration.md`, `README.md`. Model: Opus/high.
+      Acceptance: `cargo test` passes natively with no test removed; `cargo build --lib --target
+      wasm32-unknown-unknown` and clippy for that target are clean; a native test names the
+      user-agent header for each target. The profile's quick CI and the README's check commands
+      gain the two `wasm32` commands.
+      Marks: full CI. Decision: none.
+      Dependencies split by target as in 0027. `JoinSet`, `spawn_blocking`, `sleep`, `Instant`, and
+      `SystemTime` go through `src/rt.rs`, adapted from eve_lpstore's; on `wasm32` the blocking work
+      runs inline. Whether `rayon` builds and runs on one thread there is found by building, and
+      its parallel iterators go behind `cfg` if not. reqwest's `gzip` feature is native only, since
+      the browser decompresses. `User-Agent` is sent as `X-User-Agent` on `wasm32`. `tui`, which
+      needs crossterm, is left out of the `wasm32` build until P8-5.
+  - 510 tests, 1 new: the user agent goes in `X-User-Agent` on `wasm32`. The `wasm32` build and its
+    clippy are clean; they took 17.5 s and 6 s from a cold `target/`, and about 1 s warm.
+  - `src/rt.rs`, public: `JoinSet`, `spawn_blocking` (inline on `wasm32`), `MaybeSend`,
+    `rt::time::{Instant, sleep, sleep_until}`, `rt::clock::{Instant, SystemTime, UNIX_EPOCH}`.
+  - Correction to ADR 0027: tokio keeps `macros` on `wasm32` as well, for the `select!` of ADR
+    0026's job stop; without it the library did not build. That `select!` runs in a page is
+    inferred.
+  - Observed by building: getrandom 0.2 needs `js`; chrono, directories, zip, flate2, and rayon
+    build. rayon, in a separate crate run under node, ran its sort, sum, collect, and flat map on
+    one thread with correct results. Inferred from the source: rayon-core falls back to one thread
+    when it cannot start one; `directories` gives no paths on `wasm32`; `std::fs` fails and
+    `SystemTime::now()` and `std::process::id()` panic there, so the page runs without a file cache
+    until P8-3 and P8-4. The request timeout is now set per request, since reqwest's browser client
+    builder has none.
+- [x] P8-2 Static data from text, extracted by a Cargo example (0027)
+      Depends on: none. Areas: `src/static_data/`, a new `examples/extract_static_data.rs`,
+      `README.md`. Model: Sonnet/medium.
+      Acceptance: a public constructor from the text of `static_data.json` gives the same
+      `StaticData` as `load`; a test extracts the in-memory archive of `sde.rs`'s tests and loads
+      the result through that constructor. Not run against the real archive by an agent.
+      Marks: none. Decision: none.
+      `examples/extract_static_data.rs <out-dir>` downloads the archive, runs the existing
+      extraction, and writes `static_data.json`, which the page fetches gzipped, about 0.4 MB.
+  - `StaticData::from_text(&str) -> Result<StaticData, StaticDataError>`, through the same parse as
+    `load`, refusing a damaged text (`Text`) or another layout version (`Version`); and
+    `StaticData::extract_to(dir)`, which the example runs. 512 tests, 3 of them new.
+  - Not run against the real archive. The 0.4 MB is the kept file of one user's data directory
+    after `gzip -9`, 413,177 bytes, not the example's output.
+  - Run against the real archive on 2026-12-06, into `web/data/`: 23 s in a release build,
+    `static_data.json` of 2,565,585 bytes, 413,179 after `gzip -9`. `trunk serve --release` served
+    the page and the file locally, both answering 200; not yet opened in a browser.
+- [x] P8-3 The ESI cache behind a store trait (0016, 0027)
+      Depends on: P8-1. Areas: `src/esi/cache.rs`, `src/esi/mod.rs`. Model: Opus/high.
+      Acceptance: the existing cache tests pass unchanged through the file store; an in-memory store
+      passes the same tests of reading, writing, ETag, `Last-Modified`, page count, pruning after 7
+      days, and clearing.
+      Marks: full CI. Decision: none.
+  - `esi::cache::CacheStore` keeps bytes by key, with `read`, `write`, `prune(limit)`, and `clear`,
+    as boxed futures, `Send` natively only. `Cache` does the gzip and the 7-day rule over it.
+    `FileStore` (native only) keeps today's files; `MemoryStore` builds on both targets.
+    `EsiConfig::cache_store` takes a store, in place of `cache_dir`, which is native only.
+    `engine::blocking` is bounded by `rt::MaybeSend`, since on `wasm32` the client and the engine
+    are not `Send`.
+  - 525 tests, 12 new: 5 store-agnostic checks run against both stores, and 2 of the client over
+    a given store. The existing file tests are unchanged but for an `.await` on `clear`.
+  - Observed: `cargo check --lib --tests --target wasm32-unknown-unknown` fails in native-only test
+    modules, so `wasm-bindgen-test` cannot build until those are gated (P8-4).
+- [x] P8-4 The Cache API store (0016, 0027)
+      Depends on: P8-3. Areas: a new `src/esi/browser_store.rs`, `Cargo.toml`. Model: Opus/medium.
+      Acceptance: the store-agnostic tests of P8-3, run with `wasm-bindgen-test` in a browser or in
+      Deno if the tools are there; otherwise P8-9 covers it, and the task says which.
+      Marks: full CI; needs `wasm-bindgen-cli` installed by the user to run the tests. Decision:
+      none.
+  - `esi::CacheApiStore::open(name)` on `wasm32`: entries under
+    `https://cache.invalid/eve_trader/esi?key=..`, the time of writing in an `x-written` response
+    header, in milliseconds. `open` fails with `Unsupported` without the Cache API, outside a
+    secure context, and with `Other` when the browser refuses; the page then falls back to
+    `MemoryStore` (P8-7).
+  - 535 tests, 4 new, native, of the entry URL and the time value. The 5 store-agnostic checks
+    are built under `wasm-bindgen-test` against `CacheApiStore` and `MemoryStore`: 10 browser
+    tests, compiled and clippy-clean, not run, since `wasm-bindgen-test-runner`, a browser, and a
+    WebDriver are missing. Native-only test modules are gated off `wasm32`.
+  - Not observed: that a read sees a whole write or none, which rests on the Cache API's
+    specification of `put`; and how long `prune` takes, at one `match` per entry, over the
+    1,600 or so entries of a wide scan.
+- [x] P8-5 The view without crossterm and tokio's runtime (0027)
+      Depends on: P8-1. Areas: a new `src/tui/keys.rs`, `src/tui/app.rs`, `src/tui/session.rs`,
+      `src/tui/mod.rs`, `src/tui/` modules that name crossterm's types, `src/lib.rs`.
+      Model: Opus/high.
+      Acceptance: every existing test passes natively with no behaviour change; `tui` builds for
+      `wasm32` without crossterm; the key types are crossterm's natively.
+      Marks: full CI. Decision: none.
+      `tui::keys` as in 0027. `Session` spawns through `src/rt.rs` rather than tokio's `Handle`.
+      The terminal setup, the panic hook, and Ctrl-C stay native.
+  - `tui::keys` re-exports crossterm's key types natively and defines them on `wasm32`.
+    `rt::spawn` returns an `rt::Task` whose `abort` stops it at its next await: tokio natively,
+    `spawn_local` raced with a stop signal on `wasm32`. `tui::clipboard::copy` is the clipboard's
+    one call, with a stand-in on `wasm32` that says the clipboard is not available yet (P8-7). The
+    terminal loop moved unchanged to `src/tui/terminal.rs`, native only. ratatui builds for
+    `wasm32` with no features; crossterm is not in that build, by `cargo tree`.
+  - 519 tests by themselves, 6 new, of the spawn and the stop; 531 with P8-3. The stop in a page is
+    not observed.
+  - On `wasm32` `tui` allows dead code until P8-6's loop uses it: 114 warnings without.
+  - Correction at integration: P8-3 and P8-5 each built for `wasm32`, and together did not, since
+    the rows of `src/tui/row.rs` were made by rayon over an engine that is not `Sync` there after
+    P8-3. They are made one after another on `wasm32`.
+- [x] P8-6 The page: a `web/` crate and Ratzilla's loop (0027)
+      Depends on: P8-2, P8-5. Areas: a new `web/` workspace crate (`Cargo.toml`, `index.html`, its
+      entry point), `Cargo.toml` (workspace), `src/tui/mod.rs`. Model: Opus/high.
+      Acceptance: a native test maps every key the view's help lists through the layer from
+      Ratzilla's key events; the render tests pass unchanged; `trunk build` in `web/` writes a site
+      that loads the static data, with an in-memory cache store until P8-4.
+      Marks: full CI. Decision: none; updates 0027 if WebGL2 cannot be used.
+      The page fetches `static_data.json`, builds the engine with the browser store, and runs the
+      loop on Ratzilla's key callback and draw loop, with WebGL2.
+  - `tui::web::View` (library, `wasm32`) and the `web/` crate, `eve_trader_web`, a workspace member
+    outside the default members. Keys come from a window `keydown` listener, which can stop the
+    browser's own action, rather than Ratzilla's callback, which listens on the focused canvas
+    only, as eve_lpstore found. The page fetches `data/static_data.json` relative to its address.
+    `rt::process_id` gives 0 on `wasm32`, where `std::process::id()` panics.
+  - 539 tests, 4 new, of the key layer against every key in the help. Release site by `trunk`:
+    wasm 3,073,864 bytes, 1,771,406 after `gzip -9` as measured by the task; JS 65,777 and 11,243.
+  - Correction to the brief: trunk 0.22.2's `--offline` looks for its tools on `PATH` only, not in
+    its cache. Without `--offline` trunk uses its cache and downloaded nothing.
+    `wasm-bindgen` is pinned to 0.2.129, the version trunk has cached, and at integration
+    `wasm-bindgen-test` to 0.3.79, the release that goes with it.
+  - The web crate turns on ratatui's `std`, since Ratzilla's `layout-cache` needs it on `wasm32`
+    (the release link failed without it).
+  - Observed under node, in a throwaway build of the library, not in a browser: the clock,
+    `process_id`, a failed save of the settings as an error, the items of interest kept in memory,
+    `View::new`, drawing, and keys, without a panic. Not covered: WebGL2, the listener, the fetch,
+    and a job on `spawn_local`. Inferred: a resized window keeps the canvas's first size.
+  - Correction at integration: the view's test helpers and the key tests are gated off `wasm32`,
+    where the runner does not run `#[test]`; with P8-4's gating, the helpers were unused there.
+  - Correction on 2026-12-06: this entry was written at integration and not saved to the file, so
+    P8-6 stayed unchecked until the review of the run found it.
+- [x] P8-7 Saved files and the clipboard in the browser (0021, 0023, 0025, 0027)
+      Depends on: P8-6. Areas: `src/saved.rs`, `src/interest.rs`, `src/names.rs`, `src/tui/order.rs`,
+      `src/tui/station.rs`, `src/tui/app.rs`. Model: Sonnet/medium.
+      Acceptance: round trips of the settings, the items of interest, and the station names against
+      an in-memory stand-in for `localStorage`; the text sent by `c` and `C` in the list and `c` in
+      the order window is the same as natively, to the byte.
+      Marks: none. Decision: none; updates 0023 and 0025 for the browser.
+      The three files go to `localStorage` under the same names. OSC 52 becomes
+      `navigator.clipboard.writeText`, from the key press. The window's text stays "sent to the
+      clipboard", which the browser may also refuse.
+  - `text_store::TextStore` (`get` and `set` by name): files natively, as before, `LocalStorage` on
+    `wasm32`, and `MemoryTextStore` with a quota for tests. `saved`, `interest`, and `names` load
+    from a store; `Engine::with_store` and `Session::with_store` take one. The page opens
+    `LocalStorage` and `CacheApiStore::open("eve_trader_esi")`, each falling back to memory with a
+    line in the log, and prunes the response cache once after the first draw.
+  - The clipboard in the page: `writeText` called from the key press through `js_sys::Reflect`,
+    since web-sys has `Clipboard` only behind `web_sys_unstable_apis`. The message says "Sent ... to
+    the clipboard; the browser may refuse it" at once, and a later refusal replaces it in red in the
+    next frame. The text is the same as natively, held by a test that decodes the OSC 52 payload.
+  - 556 tests by themselves, 17 new; 558 with P8-8. ADRs 0023 and 0025 have a section on the
+    browser.
+  - At integration with P8-8: where no settings are kept, or none usable, the page opens on
+    `Settings::page_default`. Inferred: settings saved equal to the native defaults open on the
+    page's default too.
+  - For P8-9: settings kept across a reload; `settings.json`, `interest.json`, and
+    `station_names.json` in `localStorage`; the cache `eve_trader_esi`; the fallback lines in a
+    private window; the late refusal of the clipboard.
+- [x] P8-8 The demo's opening form and what a scan costs (0027)
+      Depends on: P8-6. Areas: `web/`, `src/tui/form.rs`, `src/saved.rs`. Model: Sonnet/medium.
+      Acceptance: with nothing saved, the web build's form is The Forge to Domain, and the native
+      form is unchanged; the page's text beside the view states what the first visit fetches and,
+      as measured in phase 2, what a scan of any to any costs: 1,617 pages, 3,255 tokens, 375 MB
+      of JSON.
+      Marks: none. Decision: none.
+  - `Settings::page_default(statics)`: The Forge to Domain and, chosen by the user on 2026-12-06,
+    a hold of 60k, so Enter on the opening form scans; the native defaults where the static data
+    lacks either place. The text beside the view says what the first visit loads and the
+    any-to-any figures of phase 2, with no links.
+  - The page has no quit (user, 2026-12-05): `keys::page_action` drops Ctrl-C, which stays the
+    browser's, and turns a quit into nothing, in every state of the view, not only the opening
+    form, since the help and footer no longer name it there. Esc still stops a job and closes the
+    form. In the list, `q` still clears the status line before its quit is dropped.
+  - 541 tests, 2 new. The site after `gzip -9`: wasm 1,768,966 bytes, JS 11,240, HTML 1,385, so
+    about 1.78 MB, against "about 1.8 MB" in the page's text. The 0.4 MB of static data is not
+    measured from the example's output.
+- [x] Review of P8-1 to P8-8 across tasks, on 2026-12-06, by a reader of the whole diff
+  - Fixed: a panic left the page's last frame with no message; it now shows a banner with the panic
+    and says a reload starts the page again. The fallback notes of the stores were in the log only,
+    which the opening form cannot open; they are now in the form's note as well. The static data
+    fetch had no limit; it ends after 60 s, the body included. The page's help and footer were
+    chosen by `cfg`, so no test reached them; `ui::IN_PAGE` now chooses them, and tests hold both.
+    561 tests, 3 new. Not observed in a browser: the banner, the time limit, and the notes at
+    80x24, where about 6 rows are left for them.
+  - Fixed: in the page, a stopped job, or one stopped by the check of ADR 0026, left its book and
+    page tasks running, spending the visitor's tokens and holding the client's turns, since the
+    `wasm32` `JoinSet` started its tasks with no way to stop them. It now stops every task it has
+    not joined when it is dropped, in cascade through the sets of those tasks. Read in reqwest
+    0.12.28's source: dropping a fetch aborts it. 4 new tests, native, on a `LocalSet`.
+  - Fixed: the page's ESI requests could be answered from the browser's HTTP cache, with an old
+    `X-Ratelimit-Used` counted as spent; they now use the fetch cache mode `no-store`. 565 tests
+    with both fixes. Not observed in a browser: that a stop ends the fetches and frees the turns.
+  - Documents brought in line: the profile's check time, measured on 2026-12-06 at 10 s warm and
+    89 s from an empty `target/`, 565 tests; ADRs 0021, 0026, and 0027 for the page; the README's
+    secure context, which only the Cache API needs, and `X-User-Agent`; and what of the browser's
+    behaviour the README takes from documentation rather than observation.
+- [x] P8-9 The demo checked in a browser (0027)
+      Depends on: P8-4, P8-7, P8-8. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
+      Acceptance: the checks under Marks, with what was seen recorded here.
+      Marks: user-run, in a desktop browser on the built page: the box drawing and the flags, every
+      key in the help, a scan of the default, `u` and `r`, a reload served from the cache with
+      revalidation, `c`, `C`, and `e` then `c` pasted into the game, the station names, the peak
+      memory and the time of the default scan, and the CORS item under *To verify against ESI*.
+      Decision: none.
+  - Reported by the user on 2026-12-06, at a local `trunk serve --release` of the tree before this
+    record, with the extracted static data: the page works, and a scan ran. Inferred from that:
+    ESI's CORS rules let the page send `X-User-Agent` and read the page count, since a scan needs
+    both. Not reported: the keys, `u`, `r`, a reload from the cache, the clipboard, the station
+    names (the one `POST`), the peak memory, and a request with `If-None-Match`.
+  - Checked with what was seen, chosen by the user on 2026-12-06. What was not reported stays
+    unverified, and the README's *Unverified* list is to name it (P8-11).
+- [ ] P8-10 The Pages workflow (0027)
+      Depends on: P8-2, P8-6. Areas: a new `.github/workflows/pages.yml`. Model: Sonnet/medium.
+      Acceptance: the workflow parses; its build steps run locally as written and give the site;
+      a run on a branch builds without deploying.
+      Marks: security review; needs the repository published and GitHub Pages enabled, both by
+      the user. Decision: none.
+      Builds with `trunk`, runs the extraction example, and deploys on a push to `master`, with only
+      the permissions the deploy job needs.
+- [ ] P8-11 The README's demo link (0027)
+      Depends on: P8-9, P8-10. Areas: `README.md`. Model: Sonnet/medium.
+      Acceptance: the README's first paragraph links the Pages URL as **demo**; the README says how
+      to build the page and what it fetches; the browser's open items are under *Unverified*; the
+      README tests pass; the link opens the deployed page.
+      Marks: exit; needs the Pages URL from the user. Decision: none.

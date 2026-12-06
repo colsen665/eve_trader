@@ -12,6 +12,8 @@ profit per jump.
   changes behaviour or design gets a new or updated ADR and its row in `TODO.md`, in the same commit.
 - An assumption listed in `TODO.md` under *To verify in game* stays marked as unverified wherever it
   is documented until it is checked.
+- Orchestration profile: docs/orchestration.md (multi-task runs with agents).
+- A new or changed plan task meets the task specification in docs/orchestration.md (fields T1–T9).
 
 ## Open questions
 

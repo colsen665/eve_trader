@@ -7,6 +7,7 @@ use crate::market::query::Query;
 use crate::names::StationNames;
 use crate::options::{Options, Settings};
 use crate::report::warnings;
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 use std::collections::BTreeSet;
 
@@ -290,9 +291,13 @@ impl Results {
     ) -> Self {
         let found = engine.search(loaded, &options.params, now);
         let types = engine.interest_types(options.params.limits.cargo);
-        let rows = found
-            .deals
-            .into_par_iter()
+        // On wasm32 the engine is not `Sync` (its cache store is the page's), and rayon has one
+        // thread there anyway, so the rows are made one after another.
+        #[cfg(not(target_arch = "wasm32"))]
+        let deals = found.deals.into_par_iter();
+        #[cfg(target_arch = "wasm32")]
+        let deals = found.deals.into_iter();
+        let rows = deals
             .map(|deal| {
                 let mut row = Row::new(deal, &loaded.query, engine, names);
                 row.mark(&types);
@@ -329,7 +334,8 @@ impl Results {
     }
 }
 
-#[cfg(test)]
+// Native only: tokio's runtime and files.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::EsiConfig;

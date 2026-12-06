@@ -53,6 +53,13 @@ clipboard with OSC 52 (0023). Station names are fetched beside the jobs and may 
 - While a re-check or `i` runs, the footer adds its progress after what was said, as it does after a
   match of `/`.
 
+## In the browser (0027)
+In the page `c` and `C` give the same name to `navigator.clipboard.writeText`, as the order window does
+(0023). The footer says "Sent the source station's name to the clipboard; the browser may refuse it", with
+"destination" for `C`, and a refusal that the browser reports afterwards replaces it, in red, in the next
+frame. The name of a structure is not known in the page either, since no login is made there. That the
+clipboard receives the name in the browsers is **unverified**.
+
 ## Alternatives
 - Sending a name with `(` only up to before it: the search then lists other stations beside it, and
   the whole name may be found once the game's search takes `(`.

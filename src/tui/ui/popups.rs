@@ -4,7 +4,7 @@ use super::*;
 use crate::deals::flags::LEGEND;
 
 /// The keys of the list and their help. A test holds them to the keys the view handles.
-pub(super) const KEYS: &[(&str, &str)] = &[
+pub(in crate::tui) const KEYS: &[(&str, &str)] = &[
     (
         "f",
         "filters: what is fetched and carried. The same places are searched in memory",
@@ -51,8 +51,18 @@ pub(super) const KEYS: &[(&str, &str)] = &[
     ("PgUp, PgDn", "move a page"),
     ("Home, End", "go to the first or the last row of the pane"),
     ("?", "this help"),
-    ("q, Ctrl-C", "quit"),
+    // The page has no quit (ADR 0027): `listed` leaves this row out there.
+    (QUIT, "quit"),
 ];
+
+/// The help's key column for the quit row.
+const QUIT: &str = "q, Ctrl-C";
+
+/// The rows of the help: in the page (`page`), which has no quit (ADR 0027), without the quit row.
+pub(super) fn listed(page: bool) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    KEYS.iter()
+        .filter(move |(keys, _)| !(page && *keys == QUIT))
+}
 
 const MARKS: &str = "Before a deal, after a re-check: = nothing changed, ~ nothing changed in the items that could \
      be re-checked and some could not, * it changed, - it no longer meets the minimums, f it is still profitable and your filters leave it out, x it is gone, ! nothing could be fetched. f and x \
@@ -65,10 +75,10 @@ const INTEREST: &str = "An item marked i in the details is of interest: one of t
      alone in the hold, in the scans so far of holds between the same two powers of 2 in m3, such as 32,768 to \
      65,535. A scan scores them again where it fetched, and scores halve every 7 days. Only a scan finds new ones.";
 
-pub(super) fn help(frame: &mut Frame, area: Rect, scroll: usize) -> (usize, usize) {
+pub(super) fn help(frame: &mut Frame, area: Rect, scroll: usize, page: bool) -> (usize, usize) {
     let width = usize::from(area.width) - 2;
     let mut lines: Vec<Styled> = Vec::new();
-    for (key, text) in KEYS {
+    for (key, text) in listed(page) {
         let rows = wrap(text, width - 16, 0).into_iter().enumerate();
         lines.extend(rows.map(|(index, row)| {
             let key = if index == 0 { key } else { "" };

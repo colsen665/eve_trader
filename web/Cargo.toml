@@ -1,0 +1,24 @@
+[package]
+name = "eve_trader_web"
+version = "0.0.0"
+edition = "2024"
+description = "The eve_trader view as a web page, built for wasm32 with trunk."
+license = "MIT OR Apache-2.0"
+publish = false
+
+# The page builds for wasm32 only. A native build of this package is a stub that says so, which
+# keeps `cargo build --workspace` working without these dependencies.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+eve_trader = { path = ".." }
+ratzilla = "0.3.1"
+# For its `std` feature only. Ratzilla turns on ratatui's `layout-cache`, which without `std` keeps
+# the cache behind `critical-section`, and nothing in the page provides that: the link failed with
+# `_critical_section_1_0_acquire` undefined. The library leaves ratatui's features off on wasm32.
+ratatui = { version = "0.30", default-features = false, features = ["std"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Document", "Element", "Event", "EventTarget", "HtmlElement", "KeyboardEvent", "Location", "Node", "Window", "console"] }
+# The static data is fetched through the page's fetch, as the library fetches ESI.
+reqwest = { version = "0.12", default-features = false }
+url = "2"
+console_error_panic_hook = "0.1"

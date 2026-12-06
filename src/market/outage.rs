@@ -133,7 +133,8 @@ impl fmt::Display for Unavailable {
     }
 }
 
-#[cfg(test)]
+// Native only: tokio's runtime.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use std::time::Duration;

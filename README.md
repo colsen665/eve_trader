@@ -27,6 +27,119 @@ keeps what it needs of it: regions, systems, stargates, NPC stations, and the it
 packaged volumes. `--update-static` downloads it again. Nothing updates it otherwise, so an item
 newer than the kept copy is counted as unlisted and left out until then.
 
+The static data can also be extracted without running the program:
+
+```sh
+cargo run --release --example extract_static_data -- <out-dir>
+```
+
+It downloads the same export and writes only `static_data.json`, the file described under Files, as
+plain JSON into `<out-dir>`, then prints its path and size. The page (below) fetches that file and
+builds the static data from its text; compression is left to the server that serves it.
+
+### The page
+
+The view also runs in a web page, the `web/` crate, as planned in
+[ADR 0027](docs/decisions/0027-browser-demo.md). It is built for `wasm32-unknown-unknown` with
+`trunk`, from the static data extracted into `web/data/`, which is not tracked:
+
+```sh
+cargo run --release --example extract_static_data -- web/data
+cd web
+trunk build --release                   # a site at the root of its address
+trunk build --release --public-url ./   # a site under a path, such as a project page
+trunk serve --release                   # the site, served locally
+```
+
+The site is written to `web/dist/`: `index.html`, the page's script and wasm, and a copy of
+`web/data/`. trunk writes the asset paths from the root of the site unless told otherwise, as in the
+second command. The page fetches `data/static_data.json` relative to its own address, so an address
+under a path needs its trailing slash, and the page says why the fetch failed when it does. A fetch
+that gets no answer, body included, in 60 s ends with the page saying so.
+
+trunk runs `wasm-bindgen` at the version `Cargo.lock` names, 0.2.129, and in a release build
+`wasm-opt`, and downloads either when its cache lacks it. Observed with trunk 0.22.2: in offline
+mode it looks for them on `PATH` only, not in its cache.
+
+The page draws the view with Ratzilla's WebGL2 backend. It takes its keys from the window rather
+than the canvas, and keeps from the browser the keys the view uses, such as Tab and `/`. The page has
+no quit: Esc and `q` do nothing where the terminal view quits on them, such as the opening form,
+Ctrl-C is left to the browser, and the help and the footer leave quitting out. The text beside the
+view says what the first visit fetches and what a scan of any to any costs.
+
+The page keeps these in the browser, for its address:
+
+| What | Where | Name |
+|---|---|---|
+| The settings the view was last used with | `localStorage` | `settings.json` |
+| The items of interest | `localStorage` | `interest.json` |
+| The station names | `localStorage` | `station_names.json` |
+| ESI responses | the Cache API | `eve_trader_esi` |
+
+The names in `localStorage` are those of the files of the program in a terminal, and hold the same
+texts. A browser allows about 5 MB there, by its documentation, not observed: `interest.json`
+was 212,545 bytes and `station_names.json` 103,860 in one data directory, so they fit. A write the
+browser refuses is said as a file that cannot be written is: the settings in the log, the items of
+interest among a scan's warnings. Old ESI responses are deleted once after the start, as the program
+does at its own. Where the Cache API or `localStorage` cannot be used, the view keeps that for the
+visit only, and says why in the note of the opening form, with the note about saved settings that
+are not used, and in the log (`w`). The Cache API exists only in a secure context, so a page served
+over plain HTTP from anywhere but `localhost` has none. `localStorage` works without a secure
+context, but a browser can refuse it, as some do in private windows or where site data is blocked;
+both are from the browsers' documentation and the specifications, not observed. The form's note
+goes when a field is edited. Where no settings are saved, the page starts on The Forge to Domain
+with a 60k hold; by the code, inferred and not observed in a browser, settings saved equal to the
+native defaults open on that too.
+
+A panic stops the page's code and leaves the screen on its last frame. The page then shows a banner
+with the panic's text and says that a reload starts it again; the text is also in the console.
+
+`c`, `C`, and `c` in the order window give their text to the browser's clipboard, which by its
+specification allows it only while a key is pressed (not observed), and may refuse it. The window
+and the footer say "Sent ... to the clipboard; the browser may refuse it", and a refusal is said in
+the next frame. A page that is not a secure context has no clipboard, and says so. The page has not been run in a browser yet, so neither the
+clipboard nor the stores of the page are checked.
+
+### Checks
+
+```sh
+cargo test --quiet
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+cargo build --lib --target wasm32-unknown-unknown
+cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
+cargo clippy -p eve_trader_web --target wasm32-unknown-unknown -- -D warnings
+```
+
+The last three build the library and the page for the browser demo planned in
+[ADR 0027](docs/decisions/0027-browser-demo.md), and need the target installed with
+`rustup target add wasm32-unknown-unknown`. The view is part of that build without its terminal:
+no crossterm, and no tokio runtime. The page's crate is in the workspace but not among its default
+members, so `cargo test` and the native commands above leave it out.
+
+In the browser the response cache is the Cache API (`CacheApiStore`). The library's tests compile
+for the browser, and pass clippy there, with:
+
+```sh
+cargo test --lib --target wasm32-unknown-unknown --no-run
+cargo clippy --lib --profile test --target wasm32-unknown-unknown -- -D warnings
+```
+
+The second lints the library's tests alone, through the test profile; selecting the test targets
+instead would also lint the program's tests, which are native only. The tests that use tokio's runtime, the local test server, files, or crossterm are
+left out of that build. Of the rest, `wasm-bindgen-test` runs only those marked
+`#[wasm_bindgen_test]`: the checks every cache store passes, against `CacheApiStore` and the memory
+store. Running them needs a browser, a WebDriver for it (`geckodriver` or `chromedriver`), and
+`wasm-bindgen-test-runner` from `wasm-bindgen-cli` at the `wasm-bindgen` version in `Cargo.lock`:
+
+```sh
+export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner
+cargo test --lib --target wasm32-unknown-unknown
+```
+
+By the runner's documentation, it starts the browser headless, and `NO_HEADLESS=1` serves the tests on
+a local page to open by hand instead. Neither has been observed; the runner has not been run.
+
 ## Usage
 
 ### The view
@@ -330,7 +443,9 @@ The program reads the public, unauthenticated market routes of ESI, CCP's API fo
   current responses from the cache; `u`, `r`, and `i` ask ESI about every page and listing.
 - **User-Agent.** Requests to ESI and the static data download send `eve_trader/<version>`, without a
   contact. ESI asks clients for one; the repository's address is to be added when the project is
-  published (ADR 0017).
+  published (ADR 0017). The page sends it as `X-User-Agent`, since a browser does not let a page set
+  `User-Agent` (ADR 0027); that ESI's CORS preflight allows that header is
+  **unverified**, and listed in `TODO.md` under *To verify against ESI*.
 - **Static data.** The export is downloaded from CCP at
   <https://developers.eveonline.com/static-data/eve-online-static-data-latest-jsonl.zip>.
 

@@ -4,10 +4,10 @@ use super::outage::Watch;
 use super::snapshot::RegionBook;
 use crate::esi::markets::{MarketOrder, Side, orders_path};
 use crate::esi::{Budget, EsiClient, EsiError, Freshness, Page};
+use crate::rt::JoinSet;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
 
 /// What a 200 costs of the market-order budget.
 const TOKENS_PER_PAGE: u64 = 2;
@@ -306,7 +306,8 @@ fn assemble(region: i32, side: Side, pages: Fetched) -> RegionBook {
     book
 }
 
-#[cfg(test)]
+// Native only: tokio's runtime and the local test server.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::esi::EsiConfig;

@@ -2,11 +2,10 @@
 //! game's search.
 
 use super::app::{App, End};
+use super::clipboard;
 use super::order;
 use super::row::Row;
 use crate::esi::markets::FIRST_STRUCTURE_ID;
-use crossterm::clipboard::CopyToClipboard;
-use crossterm::execute;
 use std::io::Write;
 
 /// What the station at an end is called in what is said.
@@ -37,30 +36,25 @@ pub fn text(row: &Row, end: End) -> Result<String, String> {
 }
 
 /// Sends the name of the selected deal's station at `end` to the clipboard, through the terminal
-/// that `out` writes to, and says so in the footer. The terminal answers nothing, so whether it
-/// arrives is not known.
+/// that `out` writes to, or in the browser through the page's clipboard, and says so in the footer.
+/// Neither says at once whether it arrives.
 pub fn send(out: &mut impl Write, app: &mut App, end: End) {
     let Some(row) = app.selected_row() else {
         return;
     };
     let said = match text(row, end) {
         Err(why) => (why, true),
-        Ok(name) => match execute!(out, CopyToClipboard::to_clipboard_from(name)) {
+        Ok(name) => match clipboard::copy(out, name) {
             Ok(()) => (
-                format!(
-                    "Sent the {} station's name to the clipboard; the terminal may block it",
-                    called(end)
-                ),
+                clipboard::sent_name(called(end), clipboard::IN_BROWSER),
                 false,
             ),
-            Err(error) => (
-                format!("The terminal could not be written to: {error}"),
-                true,
-            ),
+            Err(why) => (why, true),
         },
     };
     app.status = Some(said);
 }
 
-#[cfg(test)]
+// Native only: wasm-bindgen-test's runner does not run `#[test]`.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

@@ -1,29 +1,40 @@
 //! A client for EVE Online's ESI: caching, rate limits, retries, and parallel pages.
 
+// The Cache API exists only in the browser; its URLs and times are also checked natively.
+#[cfg(any(target_arch = "wasm32", test))]
+mod browser_store;
 pub mod cache;
 pub mod error;
 mod limits;
 pub mod markets;
 pub mod retry;
-#[cfg(test)]
+// Native only: it serves the local test server's replies.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod test_market;
-#[cfg(test)]
+// Native only: a TCP listener on tokio's runtime.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod test_server;
 
+#[cfg(target_arch = "wasm32")]
+pub use browser_store::CacheApiStore;
 pub use limits::{Budget, ErrorLimit, Spent};
 
-use cache::{Cache, Entry, Meta};
+use crate::rt::JoinSet;
+use cache::{Cache, Entry, Meta, SharedStore};
 pub use error::EsiError;
 use limits::{Limits, route_of};
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, IF_NONE_MATCH};
+use reqwest::header::{
+    ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, IF_NONE_MATCH,
+    USER_AGENT as USER_AGENT_HEADER,
+};
 use reqwest::{Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 
 const DEFAULT_BASE_URL: &str = "https://esi.evetech.net";
 
@@ -33,6 +44,16 @@ const DEFAULT_LIFETIME: i64 = 60;
 /// What the program tells ESI and CCP's static data server it is. It carries no contact until the
 /// project has a public repository (ADR 0017).
 pub const USER_AGENT: &str = concat!("eve_trader/", env!("CARGO_PKG_VERSION"));
+
+/// The header [`USER_AGENT`] is sent in. A browser does not let a page set `User-Agent`, so the
+/// browser build sends it as `X-User-Agent` (ADR 0027).
+fn user_agent_header(browser: bool) -> HeaderName {
+    if browser {
+        HeaderName::from_static("x-user-agent")
+    } else {
+        USER_AGENT_HEADER
+    }
+}
 
 /// Counters of one client's requests.
 #[derive(Debug, Clone, Default)]
@@ -59,6 +80,10 @@ pub type LogSink = Arc<dyn Fn(String) + Send + Sync>;
 pub struct EsiConfig {
     pub base_url: String,
     pub timeout: Duration,
+    /// Where responses are kept. Takes the place of `cache_dir` when both are set.
+    pub cache_store: Option<SharedStore>,
+    /// A directory to keep responses in, as gzipped files ([`cache::FileStore`]). Native only.
+    #[cfg(not(target_arch = "wasm32"))]
     pub cache_dir: Option<PathBuf>,
     /// Asks ESI even when the cached response is current.
     pub expire: bool,
@@ -75,6 +100,8 @@ impl Default for EsiConfig {
         Self {
             base_url: DEFAULT_BASE_URL.to_string(),
             timeout: Duration::from_secs(30),
+            cache_store: None,
+            #[cfg(not(target_arch = "wasm32"))]
             cache_dir: None,
             expire: false,
             cache_grace: Duration::ZERO,
@@ -135,20 +162,37 @@ impl Drop for Counted {
     }
 }
 
+/// The cache a client's configuration asks for: its store, or else its directory.
+fn cache_of(config: &EsiConfig) -> Option<Cache> {
+    if let Some(store) = &config.cache_store {
+        return Some(Cache::with_store(store.clone()));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(dir) = &config.cache_dir {
+        return Some(Cache::new(dir));
+    }
+    None
+}
+
 pub fn unix_now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
 impl EsiClient {
     pub fn new(config: EsiConfig) -> Self {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            user_agent_header(cfg!(target_arch = "wasm32")),
+            HeaderValue::from_static(USER_AGENT),
+        );
+        // The timeout is set on each request, since the browser's client has none of its own.
         let http = reqwest::Client::builder()
-            .timeout(config.timeout)
-            .user_agent(USER_AGENT)
+            .default_headers(headers)
             .build()
             .expect("failed to build the HTTP client");
         Self {
             http,
-            cache: config.cache_dir.clone().map(Cache::new),
+            cache: cache_of(&config),
             permits: Semaphore::new(config.max_inflight.max(1)),
             stats: Arc::default(),
             limits: Limits::default(),
@@ -393,9 +437,17 @@ impl EsiClient {
             let mut request = self
                 .http
                 .request(method.clone(), url.clone())
+                .timeout(self.config.timeout)
                 .header(ACCEPT, "application/json");
             if let Some(etag) = etag {
                 request = request.header(IF_NONE_MATCH, etag);
+            }
+            // The browser's HTTP cache is left out: an answer from it would carry the
+            // `X-Ratelimit-Used` of an older response, counted as tokens spent now. The client's
+            // own store keeps responses and sends their ETags.
+            #[cfg(target_arch = "wasm32")]
+            {
+                request = request.fetch_cache_no_store();
             }
             if let Some(body) = &body {
                 request = request
@@ -485,7 +537,7 @@ impl EsiClient {
                             ));
                         }
                     }
-                    None => tokio::time::sleep(retry::backoff_delay(refused)).await,
+                    None => crate::rt::time::sleep(retry::backoff_delay(refused)).await,
                 }
                 refused += 1;
                 continue;
@@ -520,7 +572,7 @@ impl EsiClient {
             return Err(error);
         }
         self.count(|stats| stats.retries += 1);
-        tokio::time::sleep(retry::backoff_delay(*attempt)).await;
+        crate::rt::time::sleep(retry::backoff_delay(*attempt)).await;
         *attempt += 1;
         Ok(())
     }
@@ -601,5 +653,6 @@ fn meta(headers: &HeaderMap) -> Meta {
     }
 }
 
-#[cfg(test)]
+// Native only: tokio's runtime, the local test server, and files.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

@@ -1,12 +1,12 @@
 //! What the tests of the view build on.
 
 use super::app::App;
+use super::keys::{KeyCode, KeyEvent, KeyModifiers};
 use super::row::{Checked, Results, Row, State};
 use crate::deals::flags::Flags;
 use crate::deals::{Deal, Line, Other, Spot};
 use crate::graph::tests::world;
 use crate::options::{Field, Options, Settings};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::BTreeSet;
 
 /// The time in tests of the view, in unix seconds.

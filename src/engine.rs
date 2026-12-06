@@ -15,11 +15,13 @@ use crate::market::query::{Ends, Query};
 use crate::market::reach::Reach;
 use crate::market::snapshot::{RegionBook, Snapshot};
 use crate::names::{self, StationNames};
+use crate::rt::{JoinSet, MaybeSend};
 use crate::static_data::StaticData;
+use crate::text_store::SharedTextStore;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
-use tokio::task::JoinSet;
 
 pub const NOTHING_MATCHES: &str = "no system passes the filters at both ends with a route between them. \
                                    Widen the places, the security filters, or --max-jumps";
@@ -164,13 +166,23 @@ pub fn spent_text(job: &str, spent: Spent) -> String {
 }
 
 impl Engine {
-    /// `data` is where station names and the items of interest are kept.
+    /// `data` is the directory where station names and the items of interest are kept.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(statics: StaticData, client: Arc<EsiClient>, data: &Path) -> Self {
+        Self::with_store(
+            statics,
+            client,
+            Arc::new(crate::text_store::FileStore::new(data)),
+        )
+    }
+
+    /// `store` is where station names and the items of interest are kept.
+    pub fn with_store(statics: StaticData, client: Arc<EsiClient>, store: SharedTextStore) -> Self {
         let graph = Arc::new(Graph::new(&statics));
         Self {
             reach: Reach::new(graph.clone()),
-            names: Mutex::new(StationNames::load(data)),
-            interest: Mutex::new(Interest::load(data)),
+            names: Mutex::new(StationNames::load_from(store.clone())),
+            interest: Mutex::new(Interest::load_from(store)),
             taxes: &STATIONS,
             statics,
             graph,
@@ -837,9 +849,12 @@ impl Loaded {
     }
 }
 
-/// Runs `work` where it may take long.
-pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(work)
+/// Runs `work` where it may take long. `Send` natively only: in the browser the work runs on the
+/// page's thread, and the engine's client holds a cache store that is not `Send` there.
+pub(crate) async fn blocking<T: MaybeSend + 'static>(
+    work: impl FnOnce() -> T + MaybeSend + 'static,
+) -> T {
+    crate::rt::spawn_blocking(work)
         .await
         .expect("the work does not panic")
 }
@@ -858,5 +873,6 @@ fn drop_orders(book: &mut RegionBook) {
     book.orders = Vec::new();
 }
 
-#[cfg(test)]
+// Native only: tokio's runtime, the local test server, and files.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

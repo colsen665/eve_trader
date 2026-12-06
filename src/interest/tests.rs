@@ -1,5 +1,7 @@
 use super::*;
 use crate::esi::cache::scratch_dir;
+use crate::text_store::{MemoryTextStore, TextStore};
+use std::sync::Arc;
 
 const NOW: i64 = 1_800_000_000;
 const DAY: i64 = 24 * 3600;
@@ -352,4 +354,81 @@ fn a_whole_book_is_fetched_where_it_has_fewer_pages_than_listings() {
     let refresh = plan(&items, false, &books(EVERY), pages(4));
     assert!(refresh.books.is_empty());
     assert_eq!(refresh.requests(), 8);
+}
+
+fn memory() -> Arc<MemoryTextStore> {
+    Arc::new(MemoryTextStore::default())
+}
+
+#[test]
+fn what_is_kept_in_a_text_store_reads_back_under_the_file_name() {
+    let store = memory();
+    let missing = Interest::load_from(store.clone());
+    assert_eq!(missing.note, None);
+    assert!(missing.top(15, NOW).is_empty());
+    let mut interest = Interest::load_from(store.clone());
+    interest.rescore(15, BTreeMap::from([(1, three(400.0))]), |_| true, NOW);
+    assert!(interest.save().unwrap());
+    let text = store.get("interest.json").unwrap().unwrap();
+    assert!(text.contains("\"version\": 1"), "{text}");
+    let read = Interest::load_from(store);
+    assert_eq!(read.note, None);
+    assert_eq!(read.top(15, NOW), interest.top(15, NOW));
+}
+
+#[test]
+fn a_damaged_text_in_a_store_gives_nothing_and_a_note_and_is_replaced() {
+    for (text, says) in [
+        ("", "damaged"),
+        ("{", "damaged"),
+        (r#"{"version": 0}"#, "older"),
+    ] {
+        let store = memory();
+        store.set("interest.json", text).unwrap();
+        let mut interest = Interest::load_from(store.clone());
+        let note = interest.note.clone().unwrap_or_default();
+        assert!(note.contains(says), "{text}: {note}");
+        interest.rescore(15, BTreeMap::from([(1, three(400.0))]), |_| true, NOW);
+        assert!(interest.save().unwrap(), "{text}");
+        assert_eq!(Interest::load_from(store).note, None, "{text}");
+    }
+}
+
+#[test]
+fn a_text_of_a_newer_version_in_a_store_is_left_as_it_is() {
+    let store = memory();
+    let text = r#"{"version": 2, "classes": {}}"#;
+    store.set("interest.json", text).unwrap();
+    let interest = Interest::load_from(store.clone());
+    assert!(interest.note.clone().unwrap().contains("newer"));
+    assert!(!interest.save().unwrap());
+    assert_eq!(store.get("interest.json").unwrap().as_deref(), Some(text));
+}
+
+#[test]
+fn a_full_store_is_an_error_and_keeps_the_text_it_had() {
+    let mut interest = Interest::load_from(memory());
+    interest.rescore(15, BTreeMap::from([(1, three(400.0))]), |_| true, NOW);
+    // Room for one item, as measured by saving it.
+    let size = serde_json::to_string_pretty(&Stored {
+        version: VERSION,
+        classes: interest.classes.clone(),
+    })
+    .unwrap()
+    .len();
+    let store = Arc::new(MemoryTextStore::with_quota(size + 10));
+    interest.store = Some(store.clone());
+    assert!(interest.save().unwrap(), "fits");
+    let kept = store.get("interest.json").unwrap();
+    for type_id in 2..40 {
+        interest.rescore(
+            15,
+            BTreeMap::from([(type_id, three(400.0))]),
+            |_| false,
+            NOW,
+        );
+    }
+    let error = interest.save().unwrap_err();
+    assert!(error.to_string().contains("full"), "{error}");
+    assert_eq!(store.get("interest.json").unwrap(), kept);
 }
