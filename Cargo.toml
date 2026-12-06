@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 description = "Finds profitable hauls between EVE Online stations, from live ESI market data."
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/colsen665/eve_trader"
+readme = "README.md"
 keywords = ["eve-online", "esi", "trading", "market", "tui"]
 categories = ["command-line-utilities", "games"]
 

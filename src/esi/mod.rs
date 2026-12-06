@@ -41,9 +41,15 @@ const DEFAULT_BASE_URL: &str = "https://esi.evetech.net";
 /// How long a response without an `Expires` header counts as current.
 const DEFAULT_LIFETIME: i64 = 60;
 
-/// What the program tells ESI and CCP's static data server it is. It carries no contact until the
-/// project has a public repository (ADR 0017).
-pub const USER_AGENT: &str = concat!("eve_trader/", env!("CARGO_PKG_VERSION"));
+/// What the program tells ESI and CCP's static data server it is: its name and version, and the
+/// repository, which is where to reach the project (ADR 0017).
+pub const USER_AGENT: &str = concat!(
+    "eve_trader/",
+    env!("CARGO_PKG_VERSION"),
+    " (+",
+    env!("CARGO_PKG_REPOSITORY"),
+    ")"
+);
 
 /// The header [`USER_AGENT`] is sent in. A browser does not let a page set `User-Agent`, so the
 /// browser build sends it as `X-User-Agent` (ADR 0027).

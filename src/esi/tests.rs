@@ -30,11 +30,20 @@ fn gaps(requests: &[Request]) -> Vec<Duration> {
 }
 
 #[tokio::test]
-async fn the_user_agent_names_the_program_and_no_one() {
+async fn the_user_agent_names_the_program_its_version_and_the_repository_and_no_one() {
     let server = Server::start(|_| Reply::new(200, "[1]")).await;
     get(&client(&server.base)).await.unwrap();
     let agent = &server.requests()[0].headers["user-agent"];
-    assert_eq!(agent, &format!("eve_trader/{}", env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        agent,
+        &format!(
+            "eve_trader/{} (+{})",
+            env!("CARGO_PKG_VERSION"),
+            env!("CARGO_PKG_REPOSITORY")
+        )
+    );
+    assert!(agent.ends_with(" (+https://github.com/colsen665/eve_trader)"));
+    assert!(!agent.contains('@'));
 }
 
 #[test]

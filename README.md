@@ -441,9 +441,11 @@ The program reads the public, unauthenticated market routes of ESI, CCP's API fo
   and `--cache-minutes` extends that past the expiry. An expired one is revalidated with
   `If-None-Match`, so an unchanged page comes back as a 304. The filter form and `--report` take
   current responses from the cache; `u`, `r`, and `i` ask ESI about every page and listing.
-- **User-Agent.** Requests to ESI and the static data download send `eve_trader/<version>`, without a
-  contact. ESI asks clients for one; the repository's address is to be added when the project is
-  published (ADR 0017). The page sends it as `X-User-Agent`, since a browser does not let a page set
+- **User-Agent.** Requests to ESI and the static data download send
+  `eve_trader/<version> (+https://github.com/colsen665/eve_trader)`, such as
+  `eve_trader/0.1.0 (+https://github.com/colsen665/eve_trader)`: the program, its version, and the
+  repository, as the contact ESI asks clients for, and nothing about a person (ADR 0017). The page
+  sends it as `X-User-Agent`, since a browser does not let a page set
   `User-Agent` (ADR 0027); that ESI's CORS preflight allows that header is
   **unverified**, and listed in `TODO.md` under *To verify against ESI*.
 - **Static data.** The export is downloaded from CCP at
@@ -452,3 +454,10 @@ The program reads the public, unauthenticated market routes of ESI, CCP's API fo
 ## Licence
 
 MIT or Apache-2.0, at your option. See `LICENSE-MIT` and `LICENSE-APACHE`.
+
+## EVE Online
+
+© 2014 CCP hf. All rights reserved. "EVE", "EVE Online", "CCP", and all related logos and images
+are trademarks or registered trademarks of CCP hf.
+
+eve_trader is not made by, affiliated with, or endorsed by CCP hf.
