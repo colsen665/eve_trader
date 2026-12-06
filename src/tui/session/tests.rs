@@ -303,7 +303,7 @@ async fn a_sort_and_the_flag_toggle_search_in_memory() {
     let before = view.requests();
     view.press(KeyCode::Char('s'));
     view.idle().await;
-    let options = view.app.results.as_ref().unwrap().options;
+    let options = view.app.results.as_ref().unwrap().options.clone();
     assert_eq!(options.params.sort, crate::deals::SortKey::Profit);
     view.press(KeyCode::Char('F'));
     view.idle().await;
@@ -668,7 +668,7 @@ async fn a_row_stays_as_it_was_shown_when_nothing_could_be_fetched() {
         replaced: false,
         unreplaced: BTreeSet::new(),
     };
-    let options = view.app.results.as_ref().unwrap().options;
+    let options = view.app.results.as_ref().unwrap().options.clone();
     let after = row.rechecked(found, &options, &view.session.engine, TAKEN);
     assert_eq!(after.deal, row.deal);
     let checked = after.checked.unwrap();
@@ -1491,7 +1491,7 @@ async fn an_order_window_goes_on_while_names_arrive() {
 /// A row taken through re-checks that find `found`, one every 100 seconds from 100 on.
 fn rechecked_by(view: &View, found: &[&str]) -> Row {
     let row = view.app.selected_row().unwrap();
-    let options = view.app.results.as_ref().unwrap().options;
+    let options = view.app.results.as_ref().unwrap().options.clone();
     let mut rechecked = row.clone();
     for (number, what) in found.iter().enumerate() {
         let left_out = crate::engine::LeftOut {

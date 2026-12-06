@@ -311,7 +311,7 @@ impl Results {
         Self {
             rows,
             settings: settings.clone(),
-            options: *options,
+            options: options.clone(),
             pairs: found.pairs,
             filled: found.filled,
             taken: loaded.taken(),

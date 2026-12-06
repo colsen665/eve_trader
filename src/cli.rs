@@ -28,13 +28,13 @@ const fn with(name: &'static str, value: &'static str, help: &'static str) -> Sp
 const OPTIONS: &[Spec] = &[
     with(
         "--from",
-        "PLACE",
-        "Where to buy: any, a region, or a system. region: or system: before a name that is \
-         both. any by default",
+        "PLACES",
+        "Where to buy: any, a region, or a system, or several separated by commas, any of which \
+         will do. region: or system: before a name that is both. any by default",
     ),
     with(
         "--to",
-        "PLACE",
+        "PLACES",
         "Where to sell, in the same form. any by default",
     ),
     with(

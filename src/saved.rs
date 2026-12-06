@@ -95,6 +95,7 @@ mod tests {
     use super::*;
     use crate::esi::cache::scratch_dir;
     use crate::graph::tests::world;
+    use crate::market::query::Place;
     use crate::text_store::MemoryTextStore;
     use std::path::PathBuf;
 
@@ -267,6 +268,44 @@ mod tests {
         let saved = load_from(&store, &statics());
         assert_eq!(saved.settings.get(Field::To), Some("S1"));
         assert!(saved.note.unwrap().contains("Nowhere"));
+    }
+
+    #[test]
+    fn lists_of_places_read_back_and_a_wrong_one_is_left_out_and_named() {
+        let store = MemoryTextStore::default();
+        let mut settings = Settings::default();
+        settings.set(Field::From, Some("S1, R1"));
+        settings.set(Field::To, Some("R1,S1"));
+        save_to(&store, &settings).unwrap();
+        let read = load_from(&store, &statics());
+        assert_eq!(
+            (&read.settings, read.note),
+            (&settings, None),
+            "the text is kept"
+        );
+        let query = Options::parse(&read.settings, &statics(), false)
+            .unwrap()
+            .query;
+        let both = [Place::Region(1), Place::System(1)];
+        assert_eq!(
+            (query.from.places(), query.to.places()),
+            (&both[..], &both[..])
+        );
+        store
+            .set(
+                "settings.json",
+                r#"{"from": "S1,,R1", "to": "S1, Nowhere"}"#,
+            )
+            .unwrap();
+        let saved = load_from(&store, &statics());
+        assert_eq!(saved.settings, Settings::default());
+        let note = saved.note.unwrap();
+        for part in [
+            "--from: 'S1,,R1' has an empty place",
+            "--to: there is no region or system 'Nowhere'",
+        ] {
+            assert!(note.contains(part), "{part} in {note}");
+        }
     }
 
     #[test]

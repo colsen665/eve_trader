@@ -4,11 +4,11 @@ use crate::cli::Args;
 use crate::deals::steady::BidFilter;
 use crate::deals::{Limits, Params, SortKey, sales_tax};
 use crate::format::{parse_amount, parse_whole};
-use crate::market::query::{Place, Query, parse_floor, parse_security};
+use crate::market::query::{Places, Query, parse_floor, parse_security};
 use crate::static_data::StaticData;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Options {
     pub query: Query,
     pub params: Params,
@@ -264,8 +264,8 @@ impl Options {
         let Self { query, params } = self;
         let whole = |least| parse_whole(text, least).map_err(Problem::Takes);
         let read = match field {
-            Field::From => Place::parse(text, statics).map(|place| query.from = place),
-            Field::To => Place::parse(text, statics).map(|place| query.to = place),
+            Field::From => Places::parse(text, statics).map(|places| query.from = places),
+            Field::To => Places::parse(text, statics).map(|places| query.to = places),
             Field::FromSecurity => parse_security(text).map(|filter| query.from_security = filter),
             Field::ToSecurity => parse_security(text).map(|filter| query.to_security = filter),
             Field::RouteSecurity => parse_floor(text).map(|filter| query.route_security = filter),
@@ -341,6 +341,7 @@ fn percent(text: &str, least: f64, most: f64) -> Result<f64, String> {
 mod tests {
     use super::*;
     use crate::graph::tests::world;
+    use crate::market::query::Place;
 
     fn read(args: &[&str]) -> Result<Options, Vec<String>> {
         let args = Args::parse(args.iter().map(|arg| arg.to_string())).unwrap();
@@ -383,7 +384,8 @@ mod tests {
         ])
         .unwrap();
         let (query, params) = (options.query, options.params);
-        assert_eq!((query.from, query.to), (Place::System(1), Place::Region(1)));
+        let (from, to) = (Place::System(1).into(), Place::Region(1).into());
+        assert_eq!((query.from, query.to), (from, to));
         assert_eq!(query.from_security, parse_security("0.6..").unwrap());
         assert_eq!(query.to_security, parse_security("any").unwrap());
         assert_eq!(query.route_security, parse_floor("0.4").unwrap());
@@ -400,6 +402,32 @@ mod tests {
             (params.sort, params.depth, params.hide_flagged),
             (SortKey::Roi, 3, true)
         );
+    }
+
+    #[test]
+    fn lists_of_places_are_read() {
+        let options = read(&["--cargo", "1", "--from", "S1, R1", "--to", " r1 ,s1,S1 "]).unwrap();
+        let both = [Place::Region(1), Place::System(1)];
+        assert_eq!(options.query.from.places(), both);
+        assert_eq!(options.query.from, options.query.to, "in any order");
+        let one = read(&["--cargo", "1", "--from", "S1"]).unwrap();
+        assert_eq!(one.query.from.places(), [Place::System(1)]);
+        let any = read(&["--cargo", "1", "--to", "S1, any"]).unwrap();
+        assert_eq!(any.query, Query::default());
+        let errors = read(&["--cargo", "1", "--from", "S1,,R1", "--to", "R1, Nowhere"]);
+        assert_eq!(
+            errors.unwrap_err(),
+            [
+                "--from: 'S1,,R1' has an empty place: a comma goes between two places",
+                "--to: there is no region or system 'Nowhere'",
+            ]
+        );
+        let mut settings = Settings::default();
+        settings.set(Field::To, Some("S1,"));
+        let mistakes = Options::parse(&settings, &world(&[(1, 0.9, 1)], &[]), false).unwrap_err();
+        let shown: Vec<_> = mistakes.iter().map(|it| (it.field, it.message())).collect();
+        let empty = "'S1,' has an empty place: a comma goes between two places".to_string();
+        assert_eq!(shown, [(Field::To, empty)]);
     }
 
     #[test]

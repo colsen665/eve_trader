@@ -184,7 +184,7 @@ async fn report(args: &Args, paths: &Paths, statics: StaticData) -> Result<(), S
     let loaded = match interest {
         true => load_interest(&engine, &options, plan).await,
         false => engine
-            .load(options.query, plan, Freshness::Cached, |step| {
+            .load(options.query.clone(), plan, Freshness::Cached, |step| {
                 if let Step::Scan(progress) = step {
                     print_progress(&engine.statics, &progress, |line| eprintln!("{line}"));
                 }
@@ -283,7 +283,13 @@ async fn load_interest(
         2 * refresh.requests()
     );
     let (loaded, problems) = engine
-        .load_interest(options.query, plan, &refresh, Freshness::Cached, |_| ())
+        .load_interest(
+            options.query.clone(),
+            plan,
+            &refresh,
+            Freshness::Cached,
+            |_| (),
+        )
         .await
         .map_err(|unavailable| unavailable.to_string())?;
     for problem in problems {

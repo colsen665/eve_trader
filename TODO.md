@@ -1083,7 +1083,7 @@ WebDriver.
 Chosen by the user on 2026-12-06: `b` sets From and To to the selected deal's two systems, each way,
 so the trip back shows beside the trip there (0028). Tasks follow `docs/orchestration.md`.
 
-- [ ] P9-1 Lists of places in From and To (0028, 0007)
+- [x] P9-1 Lists of places in From and To (0028, 0007)
       Depends on: none. Areas: `src/market/query.rs` (`Place`, `Query`, `Ends`), `src/options.rs`,
       `src/cli.rs` (the option table and `--help`), the filters form's hints, `README.md` (options,
       the form), ADR 0028 if the design moves. Model: Opus/high.
@@ -1096,6 +1096,18 @@ so the trip back shows beside the trip there (0028). Tasks follow `docs/orchestr
       From and To each take a list separated by commas; a system passes an end when any place of
       its list holds it. `Query` is `Copy` today and is copied through the engine and the view: keep
       the change to the type small, and say in the report how a list is held and why.
+      Done 2026-12-06. A list is held as `Places(Vec<Place>)` in `src/market/query.rs`, sorted,
+      without repeats, and `any` alone when it holds `any`, so the same places in another order are
+      the same query and the form answers them from memory. `Query` and `Options` are no longer
+      `Copy`; about 9 clones were added outside the tests, none of them in the search's loops
+      (observed from the call sites, not measured). A fixed-length `Copy` list was not chosen, since
+      it would cap a list that ADR 0028 does not cap. `Place::text` writes a place so that
+      `Place::parse` reads it back, with `system:` or `region:` where the name is also the other's;
+      P9-2 uses it. The rule for a name that is both is in one helper (`by_name`), and only
+      `Places::parse` decides what a blank means, both from the review. Quick CI row: 580 tests,
+      7 of them added, 18 s warm in the task's worktree. The page built with `trunk` and was not
+      opened. Observed in the local static data: no region or system name has a comma, so a name
+      with one is not provided for. Not seen in a live view or the page (P9-3).
 - [ ] P9-2 `b` for both ways (0028)
       Depends on: P9-1. Areas: `src/tui/app.rs` (keys), `src/tui/session.rs` (the action and the
       scan), `src/tui/ui/popups.rs` (help), the footer, `README.md` (keys). Model: Sonnet/medium.

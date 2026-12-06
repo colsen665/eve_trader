@@ -278,7 +278,7 @@ impl Engine {
             class: class(params.limits.cargo),
             items: BTreeMap::new(),
             covered,
-            query: loaded.query,
+            query: loaded.query.clone(),
             ends: loaded.ends.clone(),
         };
         let mut items = BTreeMap::new();

@@ -927,8 +927,8 @@ fn the_pruned_search_finds_what_evaluating_every_pair_finds() {
         let security =
             |rng: &mut StdRng| SecurityFilter::at_least([-10, 4, 5, 8][rng.gen_range(0..4)]);
         let query = Query {
-            from: Place::Any,
-            to: Place::Any,
+            from: Place::Any.into(),
+            to: Place::Any.into(),
             from_security: security(&mut rng),
             to_security: security(&mut rng),
             route_security: parse_floor(["any", "0.5"][rng.gen_range(0..2)]).unwrap(),
@@ -1817,7 +1817,7 @@ fn hiding() -> Params {
 
 fn to_second() -> Query {
     Query {
-        to: Place::System(2),
+        to: Place::System(2).into(),
         structures: true,
         ..Query::default()
     }

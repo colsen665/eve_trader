@@ -296,7 +296,7 @@ impl Session {
 
     /// Fetches everything again, with the settings of what is on screen.
     fn rescan(&mut self, app: &mut App) {
-        let Some(options) = app.results.as_ref().map(|results| results.options) else {
+        let Some(options) = app.results.as_ref().map(|results| results.options.clone()) else {
             return;
         };
         match self.plan(&options) {
@@ -313,7 +313,7 @@ impl Session {
             let report = reporter.clone();
             let before = engine.order_tokens();
             let loaded = engine
-                .load(options.query, plan, freshness, |step| {
+                .load(options.query.clone(), plan, freshness, |step| {
                     report.send(Event::Step(step));
                 })
                 .await;
@@ -350,7 +350,7 @@ impl Session {
         let (Some(data), Some(results)) = (self.data.clone(), &app.results) else {
             return;
         };
-        let (options, settings) = (results.options, results.settings.clone());
+        let (options, settings) = (results.options.clone(), results.settings.clone());
         let cargo = options.params.limits.cargo;
         let (refresh, count) = {
             let loaded = data.read().unwrap();
@@ -456,7 +456,7 @@ impl Session {
             return;
         };
         let Some(results) = &app.results else { return };
-        let (options, row) = (results.options, results.rows[index].clone());
+        let (options, row) = (results.options.clone(), results.rows[index].clone());
         let listings = self.engine.listings(&row.deal, &options.params).len();
         let items = row.deal.lines.len();
         let title = format!(

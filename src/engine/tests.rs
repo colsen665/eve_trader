@@ -38,8 +38,8 @@ fn spread() -> Params {
 /// An engine on a market, with everything from system 1 to system 4 loaded.
 async fn loaded(market: &TestMarket) -> (Arc<Engine>, Arc<RwLock<Loaded>>) {
     let query = Query {
-        from: Place::System(1),
-        to: Place::System(4),
+        from: Place::System(1).into(),
+        to: Place::System(4).into(),
         ..Query::default()
     };
     loaded_for(market, query).await
@@ -82,8 +82,8 @@ async fn a_plan_that_allows_nothing_says_what_to_widen() {
     let market = TestMarket::start().await;
     let (engine, _) = loaded(&market).await;
     let query = Query {
-        from: Place::System(1),
-        to: Place::System(4),
+        from: Place::System(1).into(),
+        to: Place::System(4).into(),
         max_jumps: Some(2),
         ..Query::default()
     };
@@ -712,8 +712,8 @@ async fn half_tax(
     taxes: &'static [StationTax],
 ) -> (Arc<Engine>, Arc<RwLock<Loaded>>) {
     let query = Query {
-        from: Place::System(1),
-        to: Place::System(4),
+        from: Place::System(1).into(),
+        to: Place::System(4).into(),
         ..Query::default()
     };
     loaded_with(market, query, statics(), taxes).await
@@ -727,7 +727,7 @@ async fn the_known_stations_have_their_tax_at_the_time_of_the_search_and_the_rep
         let found = engine.search(&held, &taxed(), now);
         assert_eq!(found.deals.len(), 1);
         let options = crate::options::Options {
-            query: held.query,
+            query: held.query.clone(),
             params: taxed(),
         };
         let names = engine.names.lock().unwrap();
@@ -774,7 +774,7 @@ async fn the_report_says_of_another_place_that_its_tax_is_its_own() {
     deal.others = vec![other(tax), other(None)];
     deal.own_tax = None;
     let options = crate::options::Options {
-        query: held.query,
+        query: held.query.clone(),
         params: taxed(),
     };
     let names = engine.names.lock().unwrap();
@@ -1042,11 +1042,11 @@ async fn a_narrower_scan_keeps_the_pairs_it_could_not_reach_in_the_same_regions(
             ..Query::default()
         },
         Query {
-            from: Place::System(2),
+            from: Place::System(2).into(),
             ..Query::default()
         },
         Query {
-            to: Place::System(3),
+            to: Place::System(3).into(),
             ..Query::default()
         },
         Query {
@@ -1059,7 +1059,7 @@ async fn a_narrower_scan_keeps_the_pairs_it_could_not_reach_in_the_same_regions(
         },
     ];
     for query in narrower {
-        let (said, problem) = rescan(&engine, query).await;
+        let (said, problem) = rescan(&engine, query.clone()).await;
         assert!(!problem, "{said}");
         assert_eq!(kept(&engine), before, "{query:?}");
     }
@@ -1093,8 +1093,8 @@ async fn a_narrower_scan_replaces_a_pair_it_reaches() {
         state.orders[5].1.price = 9.0;
     });
     let query = Query {
-        from: Place::System(1),
-        to: Place::System(4),
+        from: Place::System(1).into(),
+        to: Place::System(4).into(),
         ..Query::default()
     };
     rescan(&engine, query).await;
@@ -1178,7 +1178,7 @@ async fn a_pair_with_a_structure_is_covered_only_by_a_scan_with_structures() {
     let with = Scored {
         query: Query {
             structures: true,
-            ..scored.query
+            ..scored.query.clone()
         },
         ..scored.clone()
     };
@@ -1537,7 +1537,7 @@ async fn only_the_items_of_interest_are_loaded_for_the_report() {
         let before = market.server.requests().len();
         let plan = engine.plan(&query, false).unwrap();
         let (loaded, problems) = engine
-            .load_interest(query, plan, &refresh, Freshness::Revalidate, |_| ())
+            .load_interest(query.clone(), plan, &refresh, Freshness::Revalidate, |_| ())
             .await
             .unwrap();
         assert!(problems.is_empty(), "{problems:?}");

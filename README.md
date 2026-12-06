@@ -198,7 +198,8 @@ the program opens the view. It needs a terminal of at least 80 columns and 24 ro
 The view starts with the filter form: the places, the three securities, the hold, the budget, the
 collateral, the most jumps, the minimum profit and return, the Accounting level, and whether player
 structures take part. Enter scans, and the list of hauls follows. The settings are kept for the next
-run, and options given on the command line go over them.
+run, and options given on the command line go over them. From and To each take one place or several
+separated by commas, as `--from` and `--to` do; a list in another order counts as the same places.
 
 The list has one row per haul: where it starts and ends, its jumps, the lowest security of its
 route with its ends included (`sec`), its volume, cost, profit, profit per jump, return, flags, and
@@ -290,8 +291,8 @@ interest has an `i` before its name.
 
 | Option | What it sets |
 | --- | --- |
-| `--from PLACE` | Where to buy: `any`, a region, or a system. `region:` or `system:` before a name that is both. `any` by default |
-| `--to PLACE` | Where to sell, in the same form. `any` by default |
+| `--from PLACES` | Where to buy: `any`, a region, or a system, or several separated by commas, such as `Jita, Amarr`, any of which will do. `region:` or `system:` before a name that is both. `any` by default |
+| `--to PLACES` | Where to sell, in the same form. `any` by default |
 | `--from-security RANGE` | Security where goods are bought: `0.5`, `0.5..0.7`, `0.5..`, `..0.7`, or `any`. `0.5..` by default |
 | `--to-security RANGE` | Security where goods are sold, in the same form. `0.5..` by default |
 | `--route-security LEVEL` | The lowest security passed through between the two ends, or `any`. `0.5` by default |

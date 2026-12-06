@@ -189,7 +189,7 @@ pub fn label(field: Field) -> &'static str {
 /// narrowest screen.
 pub fn hint(field: Field) -> &'static str {
     match field {
-        Field::From | Field::To => "any, region, or system. Blank: any",
+        Field::From | Field::To => "any, region, system, X, Y. Blank: any",
         Field::FromSecurity | Field::ToSecurity => "0.5, 0.5..0.7, or any. Blank: 0.5..",
         Field::RouteSecurity => "lowest on the way, or any. Blank: 0.5",
         Field::Cargo => "the hold's size, such as 60k. Needed",
