@@ -1153,4 +1153,9 @@ so the trip back shows beside the trip there (0028). Tasks follow `docs/orchestr
       cached books had expired and nearly every page was fetched again, about a tenth of the
       12,000 tokens a window measured on 2026-11-30. Scans whose log line says 0 tokens over 0
       responses were answered from the cache; which presses they were is not recorded. The count is
-      in the log (`w`), not on screen. Not yet seen: `b` in the page.
+      in the log (`w`), not on screen. The screen after that `b`, pasted by the user: From
+      `Amarr, Jita` and To `Jita, Amarr`, the other filters as before (end security, route 0.1,
+      60k m3, min profit 1M, accounting 5, the bid filter), "2 deals of 3 pairs": Jita to Amarr,
+      95.4M profit at 8.67M per jump, and Amarr to Jita, 22.3M at 2.02M per jump, each 11 jumps
+      through Ahbazon at 0.4. No deal within one system was listed; inferred, not checked, that the
+      third pair had none above the 1M minimum. Not yet seen: `b` in the page.
