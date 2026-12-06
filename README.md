@@ -48,6 +48,7 @@ cargo run --release --example extract_static_data -- web/data
 cd web
 trunk build --release                   # a site at the root of its address
 trunk build --release --public-url ./   # a site under a path, such as a project page
+trunk build --release --public-url /eve_trader/   # the site as GitHub Pages serves it
 trunk serve --release                   # the site, served locally
 ```
 
@@ -60,6 +61,20 @@ that gets no answer, body included, in 60 s ends with the page saying so.
 trunk runs `wasm-bindgen` at the version `Cargo.lock` names, 0.2.129, and in a release build
 `wasm-opt`, and downloads either when its cache lacks it. Observed with trunk 0.22.2: in offline
 mode it looks for them on `PATH` only, not in its cache.
+
+`.github/workflows/pages.yml` builds the page on every push to a branch and deploys it on a push to
+`master`, to <https://colsen665.github.io/eve_trader/>. It installs trunk 0.22.2 with `cargo install`,
+locked to trunk's own dependencies, and `wasm-bindgen-cli` the same way at the version `Cargo.lock`
+names. `wasm-opt` (binaryen version_131) comes from its release tarball, against a SHA-256 kept in
+the workflow, so trunk runs offline and downloads nothing. The workflow then runs
+`extract_static_data` to write `web/data/static_data.json`, and builds with `trunk build` in release
+mode, locked to `Cargo.lock` and offline, with the public URL `/<repository name>/`, as in the last
+command above, so the page's assets and its fetch of `data/static_data.json` resolve under the
+project page's path. Only the deploy job has the permissions `pages: write` and `id-token: write`.
+The deployment needs Pages enabled in the repository's settings with GitHub Actions as its source.
+The workflow has not run on GitHub yet, so that it builds and deploys there is **unverified**, and so
+are its pinned action commits and the binaryen checksum, which were taken from the sibling project
+eve_lpstore's workflow and not checked again here.
 
 The page draws the view with Ratzilla's WebGL2 backend. It takes its keys from the window rather
 than the canvas, and keeps from the browser the keys the view uses, such as Tab and `/`. The page has

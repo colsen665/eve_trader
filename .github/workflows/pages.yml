@@ -1,0 +1,101 @@
+name: Pages
+
+# The web demo. Every branch push builds the site, so a broken page shows before it reaches master;
+# a push to master also deploys it.
+on:
+  push:
+    branches: ["**"]
+
+permissions:
+  contents: read
+
+# A newer push to a branch replaces its build in progress. The deploy job has its own group, so two
+# deploys never run at once and a deploy that has started is not cancelled.
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # The trunk release the page is built with, pinned so a new trunk cannot change the site unseen.
+  TRUNK_VERSION: 0.22.2
+  # The wasm-opt trunk 0.22.2 uses by default, and the SHA-256 of its release tarball. Taken from
+  # the sibling project eve_lpstore's workflow, which checked it against the downloaded file on
+  # 2026-12-05; not downloaded again here.
+  BINARYEN_VERSION: version_131
+  BINARYEN_SHA256: b5bf1f0eaf17c63ee588ff7a5954dc8f6ce2c26989051c66f24dfe9ece3e46db
+
+jobs:
+  build:
+    name: Build the site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable, 2026-12-05
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      # Also keeps ~/.cargo/bin, so trunk is installed once per cache. Not for a push to master,
+      # whose build is deployed: a cache can be written by any job, and could hold a replaced trunk.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.ref != 'refs/heads/master'
+      - name: Install trunk
+        run: |
+          if [ "$(trunk --version 2>/dev/null)" != "trunk $TRUNK_VERSION" ]; then
+            cargo install --locked trunk --version "$TRUNK_VERSION"
+          fi
+      # trunk would download wasm-bindgen and wasm-opt from GitHub releases without checking them,
+      # and they process the wasm before trunk computes its integrity hashes. So both are installed
+      # here, wasm-bindgen from crates.io at the version Cargo.lock holds and binaryen against its
+      # checksum, and trunk runs offline below, which makes it fail rather than download.
+      - name: Install wasm-bindgen and wasm-opt
+        run: |
+          version=$(cargo metadata --locked --format-version 1 |
+            python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "wasm-bindgen"))')
+          if [ "$(wasm-bindgen --version 2>/dev/null)" != "wasm-bindgen $version" ]; then
+            cargo install --locked wasm-bindgen-cli --version "$version"
+          fi
+          curl -fsSL -o "$RUNNER_TEMP/binaryen.tar.gz" \
+            "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN_VERSION/binaryen-$BINARYEN_VERSION-x86_64-linux.tar.gz"
+          echo "$BINARYEN_SHA256  $RUNNER_TEMP/binaryen.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-$BINARYEN_VERSION/bin" >> "$GITHUB_PATH"
+      # The file the page reads at start, extracted from the current static data archive.
+      - run: cargo run --locked --release --example extract_static_data -- web/data
+      # --offline reaches cargo too, so the dependencies are fetched first.
+      - run: cargo fetch --locked
+      # A project site is served under /<repository>/, and trunk writes absolute asset paths. The
+      # page fetches data/static_data.json relative to its own address, so it follows the same path.
+      - name: Build with trunk
+        working-directory: web
+        env:
+          PUBLIC_URL: /${{ github.event.repository.name }}/
+        run: trunk build --release --locked --offline --public-url "$PUBLIC_URL"
+      # copy-dir also copies web/data/.gitignore, and trunk leaves its lock file in dist; the site
+      # needs neither.
+      - run: rm -f web/dist/data/.gitignore web/dist/.trunk-lock
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: web/dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pages-deploy
+      cancel-in-progress: false
+    # Only this job can publish: Pages needs to write the site and an OIDC token to prove the
+    # artifact came from this run.
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

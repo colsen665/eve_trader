@@ -1007,6 +1007,22 @@ WebDriver.
       the user. Decision: none.
       Builds with `trunk`, runs the extraction example, and deploys on a push to `master`, with only
       the permissions the deploy job needs.
+  - Written on 2026-12-06 as `.github/workflows/pages.yml`: it builds on a push to any branch and
+    deploys on a push to `master` only (`if: github.ref == 'refs/heads/master'`, checked by
+    reading); only the deploy job has `pages: write` and `id-token: write`. trunk 0.22.2 and
+    wasm-bindgen-cli at the `Cargo.lock` version (0.2.129) come from `cargo install --locked`,
+    wasm-opt version_131 from its tarball, checked by SHA-256; actions are pinned by commit. The
+    base path is `--public-url /<repository name>/`, and the page joins `data/static_data.json`
+    onto its own address: served locally under `/eve_trader/`, the page, JS, wasm and data answered
+    200 and `/data/static_data.json` 404. The build steps ran locally as written, except the
+    extraction, which ran under P8-2 and whose file was reused: `trunk build --release --locked
+    --offline --public-url /eve_trader/`, 24 s cold, giving `index.html` 2,909 bytes, the JS
+    71,001, the wasm 3,078,741 (1,775,975 with `gzip -9`), and the data 2,565,585. Checked with a
+    YAML parse in Python and a reading, since `actionlint` is not installed. Not yet seen: a run on
+    GitHub, on a branch or on `master`.
+  - Repository settings, set by the orchestrator with `gh api` on 2026-12-06 and read back: Pages
+    with GitHub Actions as its source, and the `github-pages` environment, which GitHub created,
+    allowing deployments from `master` only.
 - [ ] P8-11 The README's demo link (0027)
       Depends on: P8-9, P8-10. Areas: `README.md`. Model: Sonnet/medium.
       Acceptance: the README's first paragraph links the Pages URL as **demo**; the README says how

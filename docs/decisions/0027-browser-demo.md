@@ -4,7 +4,8 @@
 - Date: 2026-12-05
 - Chosen by: user on 2026-12-05 for the demo, the README link, taking eve_lpstore's decisions as they
   stand, the scope a scan may have, deploying on a push to `master`, leaving publication on GitHub
-  outside this plan, and the page having no quit; plan for the rest
+  outside this plan, and the page having no quit; plan for the rest. Publication: user on
+  2026-12-06
 
 ## Context
 The README is to link a demo that runs in the browser. GitHub strips `<iframe>` and `<script>` from a
@@ -13,7 +14,8 @@ client was copied from (ADR 0002), is making the same change, and its plan recor
 checks taken on 2026-12-05. That they carry over is an inference from the code the two projects
 share; each is checked again here by building or in the browser check.
 
-The project has no public repository yet. Publishing it is not part of this plan.
+The repository is published (user, 2026-12-06), at https://github.com/colsen665/eve_trader with
+`master` as its default branch, so Pages can serve the demo from it.
 
 ## Decision
 - The view is built for `wasm32-unknown-unknown` with Ratzilla, hosted on GitHub Pages, and linked as
@@ -58,13 +60,23 @@ The project has no public repository yet. Publishing it is not part of this plan
   the page showed after a quit is removed, since nothing reaches it. The native program keeps its
   keys, its help, and its footer.
 - The site is deployed on a push to `master`. A push to another branch builds it without deploying.
+  `.github/workflows/pages.yml` does both. It pins trunk (0.22.2), `wasm-bindgen-cli` (the version
+  in `Cargo.lock`), and `wasm-opt` (binaryen version_131, against a SHA-256), runs trunk offline,
+  pins each third-party action by commit, and gives only the deploy job `pages: write` and
+  `id-token: write`. It builds with the public URL `/<repository name>/`, which is where a project
+  page is served, and the page's fetch of `data/static_data.json` is relative to its own address, so
+  it follows. The actions' commits and the binaryen checksum are eve_lpstore's, not checked again
+  here.
 
 ## Consequences
 - If eve_lpstore's browser check finds a problem with one of these choices, such as gaps in the box
   drawing under WebGL2, it is revisited here too.
 - The browser has one thread. The search's `rayon` work and what runs in `spawn_blocking` natively
   runs on the page's thread there, and a long step holds up the drawing.
-- Until the repository is published, the Pages workflow and the README link cannot be checked.
+- The Pages workflow and the README link are checked after the first deployment, which needs the
+  user to enable Pages in the repository's settings with GitHub Actions as the source. Until then
+  that the workflow runs on GitHub, and that the link opens the page, are not verified. Its build
+  steps were run locally on 2026-12-06 with the static data extracted earlier.
 - What ESI's CORS rules allow for `If-None-Match` and for `POST /universe/names/` is not verified
   (see `TODO.md`, *To verify against ESI*).
 
