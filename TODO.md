@@ -1143,3 +1143,8 @@ so the trip back shows beside the trip there (0028). Tasks follow `docs/orchestr
       Acceptance: what was seen, recorded here.
       Marks: exit; user-run, in the terminal view and in the page: `b` on a deal, the list with both
       trips, `b` again restoring the filters, and the tokens the scan cost. Decision: none.
+      Seen by the user on 2026-12-06 in the terminal view, with the release build of 8e14f18: `b`
+      on a deal listed trips both ways, with Amarr and Jita at a 60,000 m3 hold, and few routes
+      paid both ways; `b` again restored the earlier From and To; a change of the hold's size
+      between the two presses, then `b`, also restored them, as ADR 0028 says. Not yet seen: the
+      tokens the scan after `b` cost, and anything of `b` in the page.
