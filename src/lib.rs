@@ -4,6 +4,7 @@ pub mod cli;
 pub mod deals;
 pub mod engine;
 pub mod esi;
+pub mod favorites;
 pub mod format;
 pub mod graph;
 pub mod interest;

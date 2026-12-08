@@ -134,6 +134,30 @@ fn search_in_chunks(
     params: &Params,
     size: usize,
 ) -> Found {
+    search_in_chunks_with(market, query, ends, params, size, &[]).0
+}
+
+/// [`search`], and for each of `extra`, the pair of a source and a delivery place, what
+/// [`between`] gives, from the index the search built. A pair needs both of its ends among `ends`,
+/// as one that the search covers does, or it has no deal here.
+pub fn search_with(
+    market: &Market,
+    query: &Query,
+    ends: &Ends,
+    params: &Params,
+    extra: &[(Spot, Spot)],
+) -> (Found, Vec<Option<Deal>>) {
+    search_in_chunks_with(market, query, ends, params, CHUNK, extra)
+}
+
+fn search_in_chunks_with(
+    market: &Market,
+    query: &Query,
+    ends: &Ends,
+    params: &Params,
+    size: usize,
+    extra: &[(Spot, Spot)],
+) -> (Found, Vec<Option<Deal>>) {
     let index = Index::new(market, ends, params);
     let mut pairs = index.pairs(market, query, params);
     pairs.par_sort_unstable_by(|a, b| {
@@ -159,11 +183,16 @@ fn search_in_chunks(
             break;
         }
     }
-    Found {
+    let found = Found {
         deals: best.finish(),
         pairs: pairs.len(),
         filled,
-    }
+    };
+    let deals = extra
+        .iter()
+        .map(|&(from, to)| index.between(market, query, params, from, to))
+        .collect();
+    (found, deals)
 }
 
 /// The deal between two places that `search` would find there, whether or not it would list it.
@@ -175,29 +204,37 @@ pub fn between(
     from: Spot,
     to: Spot,
 ) -> Option<Deal> {
-    let source = market.graph.number(from.system)?;
-    let system = market.graph.number(to.system)?;
-    let ends = Ends {
-        sources: vec![source],
-        destinations: vec![system],
-    };
-    let limit = query.max_jumps.unwrap_or(UNREACHABLE - 1);
-    let distances = market
-        .graph
-        .distances(&[source], query.route_security, limit);
-    if distances[system] == UNREACHABLE {
-        return None;
+    between_each(market, query, params, &[(from, to)])
+        .pop()
+        .flatten()
+}
+
+/// [`between`] for each of `pairs`, from one index that has all their ends, so that the orders
+/// are gone over once whatever the number of pairs.
+pub fn between_each(
+    market: &Market,
+    query: &Query,
+    params: &Params,
+    pairs: &[(Spot, Spot)],
+) -> Vec<Option<Deal>> {
+    if pairs.is_empty() {
+        return Vec::new();
     }
-    let index = Index::new(market, &ends, params);
-    let at = |source: &Source| source.station == from.location;
-    let pair = Pair {
-        bound: f64::INFINITY,
-        source: index.sources.iter().position(at)? as u32,
-        system: system as u32,
-        jumps: distances[system],
+    let numbers = |end: fn(&(Spot, Spot)) -> Spot| -> Vec<usize> {
+        let numbers = pairs
+            .iter()
+            .filter_map(|pair| market.graph.number(end(pair).system));
+        numbers.collect::<BTreeSet<usize>>().into_iter().collect()
     };
-    let items = index.items(market, params, &pair, None);
-    index.deal(market, params, &pair, &items, to.location)
+    let ends = Ends {
+        sources: numbers(|pair| pair.0),
+        destinations: numbers(|pair| pair.1),
+    };
+    let index = Index::new(market, &ends, params);
+    pairs
+        .iter()
+        .map(|&(from, to)| index.between(market, query, params, from, to))
+        .collect()
 }
 
 /// The deals that `search` would find for each item if it were the only one on the market: the
@@ -417,6 +454,36 @@ impl<'a> Index<'a> {
             taxes,
             keeps,
         }
+    }
+
+    /// The deal between two places that `search` would find there, from this index, which has
+    /// both places among its ends.
+    fn between(
+        &self,
+        market: &Market,
+        query: &Query,
+        params: &Params,
+        from: Spot,
+        to: Spot,
+    ) -> Option<Deal> {
+        let source = market.graph.number(from.system)?;
+        let system = market.graph.number(to.system)?;
+        let limit = query.max_jumps.unwrap_or(UNREACHABLE - 1);
+        let distances = market
+            .graph
+            .distances(&[source], query.route_security, limit);
+        if distances[system] == UNREACHABLE {
+            return None;
+        }
+        let at = |source: &Source| source.station == from.location;
+        let pair = Pair {
+            bound: f64::INFINITY,
+            source: self.sources.iter().position(at)? as u32,
+            system: system as u32,
+            jumps: distances[system],
+        };
+        let items = self.items(market, params, &pair, None);
+        self.deal(market, params, &pair, &items, to.location)
     }
 
     /// Every pair that can be profitable and meet the minimums, with its bound.

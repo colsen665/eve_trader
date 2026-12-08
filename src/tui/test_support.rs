@@ -2,9 +2,10 @@
 
 use super::app::App;
 use super::keys::{KeyCode, KeyEvent, KeyModifiers};
-use super::row::{Checked, Results, Row, State};
+use super::row::{Answer, Checked, Results, Row, State};
 use crate::deals::flags::Flags;
 use crate::deals::{Deal, Line, Other, Spot};
+use crate::favorites::Favorite;
 use crate::graph::tests::world;
 use crate::options::{Field, Options, Settings};
 use std::collections::BTreeSet;
@@ -154,5 +155,28 @@ pub(crate) fn results(count: usize) -> Results {
 pub(crate) fn app(count: usize) -> App {
     let mut app = App::new(settings("60k"));
     app.finished(results(count), "found".to_string());
+    app
+}
+
+/// The favorite of the deal of rank `number`, named after it, last seen `number + 1` hours before
+/// [`NOW`].
+pub(crate) fn favorite(number: usize) -> Favorite {
+    let deal = row(number).deal;
+    let names = (format!("Source{number}"), format!("Sink{number}"));
+    let mut favorite = Favorite::from_deal(&deal, names.0, names.1, NOW);
+    favorite.figures.seen = NOW - 3_600 * (number as i64 + 1);
+    favorite
+}
+
+/// A view of six deals whose favorites are those of these ranks, in this order, each answered by
+/// the search with its deal in the list, as a search that covered them leaves them.
+pub(crate) fn with_favorites(ranks: &[usize]) -> App {
+    let mut app = app(6);
+    for rank in ranks {
+        assert!(app.favorites.mark(favorite(*rank)));
+        let row = row(*rank);
+        let answer = Answer { row, covered: true };
+        app.answers.insert(answer.pair(), answer);
+    }
     app
 }

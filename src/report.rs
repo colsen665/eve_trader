@@ -3,7 +3,7 @@
 use crate::deals::flags::LEGEND;
 use crate::deals::search::Found;
 use crate::deals::{Deal, Line};
-use crate::format::{age, format_number, short};
+use crate::format::{age, format_number, printable, short};
 use crate::graph::Graph;
 use crate::market::snapshot::RegionBook;
 use crate::names::StationNames;
@@ -73,8 +73,9 @@ impl Report<'_> {
     }
 
     fn deal(&self, text: &mut String, rank: usize, deal: &Deal) {
-        let place =
-            |spot: crate::deals::Spot| self.names.label(spot.location, spot.system, self.statics);
+        let place = |spot: crate::deals::Spot| {
+            printable(&self.names.label(spot.location, spot.system, self.statics))
+        };
         let _ = writeln!(
             text,
             "{rank}. {}\n   to {}",
@@ -152,17 +153,14 @@ impl Report<'_> {
     }
 
     /// Never cut: two thousand names are the same as another in their first 40 letters.
-    fn name(&self, line: &Line) -> &str {
+    fn name(&self, line: &Line) -> String {
         self.statics
             .item(line.type_id)
-            .map_or("?", |item| item.name.as_str())
+            .map_or_else(|| "?".to_string(), |item| printable(&item.name))
     }
 
     fn line(&self, text: &mut String, line: &Line, width: usize) {
-        let name = self
-            .statics
-            .item(line.type_id)
-            .map_or("?", |item| item.name.as_str());
+        let name = self.name(line);
         let _ = writeln!(
             text,
             "   {:>11}  {name:<width$} {:>14} {:>14} {:>8} {:>9}  {}",
@@ -190,12 +188,13 @@ impl Report<'_> {
 pub fn warnings(books: &[RegionBook], statics: &StaticData) -> Vec<String> {
     let mut warnings = Vec::new();
     for book in books {
-        let region = statics.region_name(book.region).unwrap_or("?");
+        let region = printable(statics.region_name(book.region).unwrap_or("?"));
         let side = book.side.as_str();
         if let Some((_, error)) = book.failed.first() {
             warnings.push(format!(
-                "{region} {side} orders are incomplete: {} pages failed, the first with {error}",
-                book.failed.len()
+                "{region} {side} orders are incomplete: {} pages failed, the first with {}",
+                book.failed.len(),
+                printable(error)
             ));
         }
         if book.mixed {

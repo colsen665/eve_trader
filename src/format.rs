@@ -101,9 +101,24 @@ pub fn age(seconds: i64) -> String {
     }
 }
 
+/// Text from outside, such as ESI's, with every control character replaced, so that a terminal
+/// it is printed to obeys none of it and no line breaks in it.
+pub fn printable(text: &str) -> String {
+    text.replace(char::is_control, "\u{fffd}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_characters_are_replaced() {
+        assert_eq!(
+            printable("a\u{1b}[31mb\u{9b}2Jc\nd\te"),
+            "a\u{fffd}[31mb\u{fffd}2Jc\u{fffd}d\u{fffd}e"
+        );
+        assert_eq!(printable("Jita IV - Moon 4 ü"), "Jita IV - Moon 4 ü");
+    }
 
     #[test]
     fn short_amounts_keep_three_figures() {

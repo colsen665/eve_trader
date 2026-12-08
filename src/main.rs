@@ -3,7 +3,7 @@ use eve_trader::engine::{Engine, NOTHING_MATCHES, Step, spent_text};
 use eve_trader::esi::cache::Cache;
 use eve_trader::esi::markets::{MarketOrder, Side};
 use eve_trader::esi::{Freshness, LogSink, unix_now};
-use eve_trader::format::format_number;
+use eve_trader::format::{format_number, printable};
 use eve_trader::graph::Graph;
 use eve_trader::interest::{class, class_text};
 use eve_trader::market::durations::Durations;
@@ -290,7 +290,7 @@ async fn load_interest(
             plan,
             &refresh,
             Freshness::Cached,
-            |_| (),
+            |_, _| (),
         )
         .await
         .map_err(|unavailable| unavailable.to_string())?;
@@ -364,10 +364,10 @@ async fn scan_stats(args: &Args, paths: &Paths, statics: &StaticData) -> Result<
     for book in books.iter().filter(|book| !book.failed.is_empty()) {
         println!(
             "{} {} is incomplete: {} pages failed, the first with {}",
-            statics.region_name(book.region).unwrap_or("?"),
+            printable(statics.region_name(book.region).unwrap_or("?")),
             book.side.as_str(),
             book.failed.len(),
-            book.failed[0].1
+            printable(&book.failed[0].1)
         );
     }
     let stats = client.stats();

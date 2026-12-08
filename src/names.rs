@@ -1,6 +1,7 @@
 //! Station names. The static data export has none, so they come from ESI, and since an NPC station
 //! keeps its name they are kept permanently.
 
+use crate::deals::Spot;
 use crate::esi::{EsiClient, EsiError};
 use crate::static_data::StaticData;
 use crate::text_store::SharedTextStore;
@@ -105,13 +106,25 @@ impl StationNames {
             || format!("system {system_id}"),
             |system| system.name.clone(),
         );
-        let kind = if location >= crate::esi::markets::FIRST_STRUCTURE_ID {
-            "structure"
-        } else {
-            "station"
-        };
-        format!("{system} ({kind} {location})")
+        placeholder(location, &system)
     }
+
+    /// The name of a place, or `None` where it is not known and [`label`](Self::label) would give
+    /// its system and ID.
+    pub fn known_label(&self, place: Spot, statics: &StaticData) -> Option<String> {
+        self.knows(place.location)
+            .then(|| self.label(place.location, place.system, statics))
+    }
+}
+
+/// What a place is called where its name is not known: its system and ID.
+pub fn placeholder(location: i64, system: &str) -> String {
+    let kind = if location >= crate::esi::markets::FIRST_STRUCTURE_ID {
+        "structure"
+    } else {
+        "station"
+    };
+    format!("{system} ({kind} {location})")
 }
 
 // Native only: tokio's runtime, the local test server, and files.

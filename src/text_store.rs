@@ -1,11 +1,11 @@
-//! Where the program keeps its small saved texts: the settings, the items of interest, and the
-//! station names (ADR 0021).
+//! Where the program keeps its small saved texts: the settings, the items of interest, the station
+//! names (ADR 0021), and the favorites (ADR 0031).
 //!
 //! Each is a JSON text under a name. Natively the name is a file in a directory ([`FileStore`]); in
 //! the browser it is a key in `localStorage` ([`LocalStorage`], ADR 0027). [`TextStore`] is the
 //! part of either that they need, so reading and writing them is written once over it, and tested
 //! against [`MemoryTextStore`] without a browser. The names are the same on both: `settings.json`,
-//! `interest.json`, and `station_names.json`.
+//! `interest.json`, `station_names.json`, and `favorites.json`.
 
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -20,6 +20,22 @@ pub trait TextStore: Debug + Send + Sync {
     /// Replaces the text under `name`, or says why it could not. A write that fails leaves the
     /// text that was there.
     fn set(&self, name: &str, text: &str) -> io::Result<()>;
+}
+
+/// The JSON object kept under `name`, for a file that is read key by key. `Ok(None)` where nothing
+/// is kept. `Err` has the reason a kept text cannot be used, for the caller to put in its own note:
+/// the store's error, or that the text is damaged.
+pub fn read_object(
+    store: &dyn TextStore,
+    name: &str,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, String> {
+    let Some(text) = store.get(name).map_err(|error| error.to_string())? else {
+        return Ok(None);
+    };
+    match serde_json::from_str(&text) {
+        Ok(values) => Ok(Some(values)),
+        Err(error) => Err(format!("{name} is damaged, {error}")),
+    }
 }
 
 /// A store that can be given to the engine and the session.

@@ -10,19 +10,25 @@ const NAMES: [&str; 9] = [
     "jumps", "sec", "m3", "cost", "profit", "/jump", "ROI", "flags", "age",
 ];
 
-/// The figures of a row, in the order of the columns.
+/// The figures of a row, in the order of the columns. A favorite's row without a deal has no cost,
+/// and so no ROI. Its age is from the file, which may have any, so it saturates.
 pub(super) fn figures(row: &Row, now: i64) -> [String; 9] {
     let deal = &row.deal;
+    let (cost, roi) = match row.has_deal() {
+        true => (short(deal.cost), percent(deal.roi() * 100.0)),
+        false => ("?".to_string(), "?".to_string()),
+    };
     [
         deal.jumps.to_string(),
         row.lowest_security().map_or("?".to_string(), security),
         short(deal.volume),
-        short(deal.cost),
+        cost,
         short(deal.profit),
         short(deal.per_jump()),
-        percent(deal.roi() * 100.0),
+        roi,
         deal.flags.letters(),
-        deal.as_of.map_or("?".to_string(), |at| age(now - at)),
+        deal.as_of
+            .map_or("?".to_string(), |at| age(now.saturating_sub(at))),
     ]
 }
 
@@ -34,31 +40,40 @@ fn percent(value: f64) -> String {
     }
 }
 
-/// Draws the table and returns how many deals fit.
+/// Draws the table of the list on screen, the search's or the favorites (ADR 0031), and returns
+/// how many rows fit.
 pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App, results: &Results, now: i64) -> usize {
+    let favorites = app.listing == Listing::Favorites;
     let order = match app.reversed {
         true => ", worst of them first",
         false => "",
     };
     let sort = sort_name(results.options.params.sort);
-    let title = match results.rows.len() {
-        0 => "Deals".to_string(),
-        count => format!(
-            "Deals by {sort}{order}, {} of {count}",
-            (app.selected + 1).min(count)
-        ),
+    let count = app.count();
+    let shown = (app.selected + 1).min(count);
+    let title = match (favorites, count) {
+        (true, 0) => "Favorites".to_string(),
+        (true, count) => format!("Favorites, {shown} of {count}"),
+        (false, 0) => "Deals".to_string(),
+        (false, count) => format!("Deals by {sort}{order}, {shown} of {count}"),
     };
     let block = pane(title, app.focus == Pane::Deals);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if results.rows.is_empty() {
-        let lines = nothing(results, usize::from(inner.width));
+    if count == 0 {
+        let width = usize::from(inner.width);
+        let lines = match favorites {
+            true => wrap(NO_FAVORITES, width, 0)
+                .into_iter()
+                .map(|row| (row, Style::new()))
+                .collect(),
+            false => nothing(results, width),
+        };
         paragraph(frame, inner, lines);
         return 0;
     }
 
     let visible = usize::from(inner.height).saturating_sub(1).max(1);
-    let count = results.rows.len();
     let first = app
         .selected
         .saturating_sub(visible / 2)
@@ -72,14 +87,14 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App, results: &Results, 
         let widest = cells.iter().map(|row| row[column].chars().count()).max();
         widest.unwrap_or(0).max(NAMES[column].len())
     });
-    // A mark, the two places, and a space before every figure.
-    let taken = 2 + 1 + widths.iter().map(|width| width + 1).sum::<usize>();
+    // Two marks and a space, the two places, and a space before every figure.
+    let taken = 3 + 1 + widths.iter().map(|width| width + 1).sum::<usize>();
     let places = usize::from(inner.width).saturating_sub(taken);
     let to_width = places / 2;
     let from_width = places - to_width;
     let stations = to_width >= STATION_WIDTH;
     let line = |mark: &str, from: &str, to: &str, cells: &[String; 9]| {
-        let mut text = format!("{mark:<2}{from:<from_width$} {to:<to_width$}");
+        let mut text = format!("{mark:<3}{from:<from_width$} {to:<to_width$}");
         for (cell, width) in cells.iter().zip(widths) {
             text.push_str(&format!(" {cell:>width$}"));
         }
@@ -109,15 +124,36 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App, results: &Results, 
             Some(State::BelowMinimum) => Style::new().red(),
             _ => Style::new(),
         };
+        // In the favorites, one that a search found gone, and one it did not cover (ADR 0031).
+        let kept = favorites.then(|| app.favorites.get(position)).flatten();
+        if kept.is_some_and(|favorite| favorite.gone) {
+            style = Style::new().red().crossed_out();
+        }
         if position == app.selected {
             style = style.reversed();
         }
-        let text = line(mark(row), &froms[position], &tos[position], cells);
+        let first = match kept {
+            Some(favorite) if !app.is_covered(favorite) => NOT_COVERED,
+            _ => mark(row),
+        };
+        let favorite = app
+            .favorites
+            .contains(row.deal.from.location, row.deal.to.location);
+        let marks = format!("{first}{}", if favorite { '+' } else { ' ' });
+        let text = line(&marks, &froms[position], &tos[position], cells);
         lines.push((text, style));
     }
     paragraph(frame, inner, lines);
     visible
 }
+
+/// The mark of a favorite that the last search did not cover, and that `r` did not fetch the books
+/// of since (ADR 0031).
+pub(super) const NOT_COVERED: &str = "?";
+
+/// What the favorites show when there are none.
+const NO_FAVORITES: &str = "There are no favorites. m in the search's list marks the selected deal's \
+                            two stations, and M goes back to it";
 
 /// A name of every row, cut to a width.
 fn column<'a>(
@@ -131,10 +167,10 @@ fn column<'a>(
     distinct(&names, width)
 }
 
-/// What a re-check made of a row.
+/// What a re-check made of a row, which is the mark before that of a favorite.
 fn mark(row: &Row) -> &'static str {
     match row.state() {
-        None => "",
+        None => " ",
         Some(State::Same) => "=",
         Some(State::Partly) => "~",
         Some(State::Changed) => "*",

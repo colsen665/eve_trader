@@ -1,14 +1,15 @@
 //! The way from what is asked for to the deals: fetching, searching, and re-checking. The report
 //! and the view both go through it.
 
-use crate::deals::search::{Found, Market, alone, between, search};
+use crate::deals::search::{Found, Market, alone, between, between_each, search, search_with};
 use crate::deals::steady::BidFilter;
 use crate::deals::tax::{STATIONS, StationTax};
-use crate::deals::{Deal, Params, SortKey};
+use crate::deals::{Deal, Params, SortKey, Spot};
 use crate::esi::markets::{AveragePrice, FIRST_STRUCTURE_ID, PRICES_PATH, Side, orders_path};
 use crate::esi::{EsiClient, EsiError, Freshness, Spent, unix_now};
-use crate::graph::{Graph, UNREACHABLE};
+use crate::graph::Graph;
 use crate::interest::{self, FILE, Interest, PAIRS, Paid, Refresh, class, class_text};
+use crate::market::coverage::{Coverage, fetched_in_full, has_books};
 use crate::market::fetch::{Progress, scan, type_orders};
 use crate::market::outage::{Unavailable, Watch};
 use crate::market::query::{Ends, Query};
@@ -55,6 +56,9 @@ pub struct Loaded {
     averages: HashMap<i32, f64>,
     /// Why the average prices are not known.
     pub averages_error: Option<String>,
+    /// The favorites' pairs that [`Engine::fetch_pair`] fetched the books of. A search of this
+    /// answers for them wherever its places are, while it has their books (ADR 0031).
+    pub fetched_for: BTreeSet<(Spot, Spot)>,
 }
 
 /// Where the download of a query stands.
@@ -189,8 +193,7 @@ pub struct Scored {
 impl Scored {
     /// Whether a pair's two books were fetched in full.
     fn has_books(&self, paid: &Paid) -> bool {
-        self.covered.contains(&(paid.from, Side::Sell))
-            && self.covered.contains(&(paid.to, Side::Buy))
+        has_books(&self.covered, paid.from, paid.to)
     }
 }
 
@@ -290,6 +293,7 @@ impl Engine {
             snapshot,
             averages,
             averages_error,
+            fetched_for: BTreeSet::new(),
         })
     }
 
@@ -325,8 +329,7 @@ impl Engine {
             depth: PAIRS,
             ..without_minimums(*params)
         };
-        let covered = loaded.books.iter().filter(|book| book.failed.is_empty());
-        let covered: BTreeSet<(i32, Side)> = covered.map(|book| (book.region, book.side)).collect();
+        let covered = fetched_in_full(&loaded.books);
         let found = alone(
             &self.market(loaded, now),
             &loaded.query,
@@ -371,30 +374,77 @@ impl Engine {
     /// it fetched the pair's two books in full. Its places, securities, and structures allow both
     /// ends, and its route security and jumps allow the way between them. What the hold, the limits,
     /// the tax, and the filters make of the pair does not matter: the scan's figure replaces it.
-    pub fn coverage<'a>(&'a self, scored: &'a Scored) -> impl FnMut(&Paid) -> bool + 'a {
-        let mut distances: HashMap<usize, Vec<u16>> = HashMap::new();
-        move |paid: &Paid| {
-            let (Some(from), Some(to)) = (
-                self.graph.number(paid.from_system),
-                self.graph.number(paid.to_system),
-            ) else {
-                return false;
-            };
-            let query = &scored.query;
-            let ends = &scored.ends;
-            if !scored.has_books(paid)
-                || (paid.structure && !query.structures)
-                || ends.sources.binary_search(&from).is_err()
-                || ends.destinations.binary_search(&to).is_err()
-            {
-                return false;
-            }
-            let limit = query.max_jumps.unwrap_or(UNREACHABLE - 1);
-            let found = distances
-                .entry(from)
-                .or_insert_with(|| self.graph.distances(&[from], query.route_security, limit));
-            found[to] != UNREACHABLE
-        }
+    pub fn coverage<'a>(&'a self, scored: &Scored) -> impl FnMut(&Paid) -> bool + 'a {
+        let mut coverage = Coverage::new(
+            &self.graph,
+            scored.query.clone(),
+            scored.ends.clone(),
+            scored.covered.clone(),
+        );
+        move |paid: &Paid| coverage.covers_systems(paid.from_system, paid.to_system, paid.structure)
+    }
+
+    /// What the search of `loaded` covers, by the same rule as [`coverage`](Self::coverage): a pair
+    /// it covers is one whose absence from its list means the pair has no deal there.
+    pub fn coverage_of<'a>(&'a self, loaded: &Loaded) -> Coverage<'a> {
+        Coverage::new(
+            &self.graph,
+            loaded.query.clone(),
+            loaded.ends.clone(),
+            fetched_in_full(&loaded.books),
+        )
+    }
+
+    /// [`search`](Self::search), and for each of `pairs`, a source and a delivery place, whether the
+    /// search covers it (`coverage_of`), or `r` on a favorite asked for it (`Loaded::fetched_for`)
+    /// and the books it needs under `params` are in memory in full (`lacking`), and if so the deal
+    /// the search would find between them under `params`, whether or not it lists it, as
+    /// [`between`] finds it. `r` asks only for a pair whose way the query allows, and the query of
+    /// `loaded` does not change. `None` for a pair it does not
+    /// answer for; `Some(None)` for one with nothing profitable, no minimums met, or no way allowed
+    /// between. A covered pair's deal comes from the index the search built, so it costs one fill
+    /// and no pass over the orders; the other pairs share one index of their own ends.
+    pub fn search_with(
+        &self,
+        loaded: &Loaded,
+        params: &Params,
+        now: i64,
+        pairs: &[(Spot, Spot)],
+    ) -> (Found, Vec<Option<Option<Deal>>>) {
+        let mut covers = self.coverage_of(loaded);
+        let in_full = fetched_in_full(&loaded.books);
+        let with_asks = params.bids.needs_asks();
+        let (mut covered, mut fetched) = (Vec::new(), Vec::new());
+        let answered: Vec<Option<bool>> = pairs
+            .iter()
+            .map(|pair| {
+                let (from, to) = *pair;
+                if covers.covers(from, to) {
+                    covered.push(*pair);
+                    return Some(true);
+                }
+                let has = loaded.fetched_for.contains(pair)
+                    && self.lacking(&in_full, from, to, with_asks).is_empty();
+                if has {
+                    fetched.push(*pair);
+                }
+                has.then_some(false)
+            })
+            .collect();
+        let market = self.market(loaded, now);
+        let query = &loaded.query;
+        let (found, deals) = search_with(&market, query, &loaded.ends, params, &covered);
+        let mut deals = deals.into_iter();
+        // A pair outside the places has no source or destination in the search's index.
+        let mut others = between_each(&market, query, params, &fetched).into_iter();
+        let answers = answered
+            .into_iter()
+            .map(|answered| match answered? {
+                true => Some(deals.next().flatten()),
+                false => Some(others.next().flatten()),
+            })
+            .collect();
+        (found, answers)
     }
 
     /// Scores what a scan fetched, takes it into the items of interest, and keeps them. Returns
@@ -473,12 +523,14 @@ impl Engine {
         self.client.cached_pages(&orders_path(region), &query).await
     }
 
-    /// Fetches what `refresh` asks for. `on` gets how many requests are answered.
+    /// Fetches what `refresh` asks for. `on` gets how many requests are answered, and how many
+    /// there are: those of [`Refresh::requests`] until the first pages of the books say how many
+    /// pages they have.
     async fn fetch_refresh(
         &self,
         refresh: &Refresh,
         freshness: Freshness,
-        mut on: impl FnMut(usize),
+        mut on: impl FnMut(usize, usize),
     ) -> Result<(Vec<RegionBook>, Vec<(i32, RegionBook)>), Unavailable> {
         let keys: Vec<(i32, Side)> = refresh
             .books
@@ -488,16 +540,20 @@ impl Engine {
         let watch = Watch::new(keys.len() + refresh.listings.len());
         let fetch = async {
             let (mut firsts, mut rest) = (0, 0);
+            let mut total = refresh.requests();
             let books = match keys.is_empty() {
                 true => Vec::new(),
                 false => {
                     scan(&self.client, &keys, freshness, &watch, |progress| {
                         match progress {
                             Progress::Counting { done, .. } => firsts = done,
+                            Progress::Planned { pages, .. } => {
+                                total = keys.len() + pages as usize + refresh.listings.len();
+                            }
                             Progress::Fetching { done, .. } => rest = done as usize,
-                            Progress::Planned { .. } | Progress::Again { .. } => return,
+                            Progress::Again { .. } => return,
                         }
-                        on(firsts + rest);
+                        on(firsts + rest, total);
                     })
                     .await
                 }
@@ -509,7 +565,7 @@ impl Engine {
                     freshness,
                     &watch,
                     |count| {
-                        on(done + count);
+                        on(done + count, total);
                     },
                 )
                 .await;
@@ -552,7 +608,7 @@ impl Engine {
         loaded: &Arc<RwLock<Loaded>>,
         refresh: &Refresh,
         freshness: Freshness,
-        on: impl FnMut(usize),
+        on: impl FnMut(usize, usize),
     ) -> Result<Refreshed, Unavailable> {
         let (books, listings) = self.fetch_refresh(refresh, freshness, on).await?;
         let (engine, loaded) = (self.clone(), loaded.clone());
@@ -602,7 +658,7 @@ impl Engine {
         plan: Plan,
         refresh: &Refresh,
         freshness: Freshness,
-        on: impl FnMut(usize),
+        on: impl FnMut(usize, usize),
     ) -> Result<(Loaded, Vec<String>), Unavailable> {
         let (mut books, listings) = self.fetch_refresh(refresh, freshness, on).await?;
         let (averages, averages_error) = self.averages(freshness).await;
@@ -615,6 +671,7 @@ impl Engine {
             snapshot,
             averages,
             averages_error,
+            fetched_for: BTreeSet::new(),
         };
         let mut problems = Vec::new();
         for (type_id, book) in &listings {
@@ -765,6 +822,47 @@ impl Engine {
         })
         .await;
         Ok(rechecked)
+    }
+
+    /// The books a favorite's pair needs that `loaded` does not have in full: the sell orders of
+    /// the source's region, the buy orders of the destination's, and the sell orders there when
+    /// a bid filter compares with them (`with_asks`). A book with a page that failed is fetched
+    /// again (ADR 0031).
+    pub fn pair_books(
+        &self,
+        loaded: &Loaded,
+        from: Spot,
+        to: Spot,
+        with_asks: bool,
+    ) -> Vec<(i32, Side)> {
+        self.lacking(&fetched_in_full(&loaded.books), from, to, with_asks)
+    }
+
+    /// The books of the pair that are not among `in_full`, by the rule of [`Ends::books`].
+    fn lacking(
+        &self,
+        in_full: &BTreeSet<(i32, Side)>,
+        from: Spot,
+        to: Spot,
+        with_asks: bool,
+    ) -> Vec<(i32, Side)> {
+        let number = |spot: Spot| self.graph.number(spot.system);
+        let (Some(source), Some(destination)) = (number(from), number(to)) else {
+            return Vec::new();
+        };
+        let ends = Ends {
+            sources: vec![source],
+            destinations: vec![destination],
+        };
+        let mut books = ends.books(&self.graph, with_asks);
+        books.retain(|book| !in_full.contains(book));
+        books
+    }
+
+    /// Whether the route security, the jumps, and the structures of the search of `loaded` allow
+    /// the way from one place to another, wherever its places are.
+    pub fn allows(&self, loaded: &Loaded, from: Spot, to: Spot) -> bool {
+        self.coverage_of(loaded).allows(from, to)
     }
 }
 

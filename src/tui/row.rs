@@ -1,10 +1,12 @@
 //! What the view shows of a search, with every name looked up, so drawing needs nothing else.
 
 use crate::deals::change::{Change, changes};
+use crate::deals::flags::Flags;
 use crate::deals::{Deal, Spot};
 use crate::engine::{Engine, Filter, LeftOut, Loaded, Rechecked};
+use crate::favorites::{self, Favorite, Figures, Finding};
 use crate::market::query::Query;
-use crate::names::StationNames;
+use crate::names::{StationNames, placeholder};
 use crate::options::{Options, Settings};
 use crate::report::warnings;
 #[cfg(not(target_arch = "wasm32"))]
@@ -68,6 +70,68 @@ impl Row {
         }
     }
 
+    /// The row of a deal that a search or a fetch for a favorite found outside the list, with its
+    /// items of interest marked as the list's are.
+    pub fn found(
+        deal: Deal,
+        query: &Query,
+        engine: &Engine,
+        names: &StationNames,
+        types: &BTreeSet<i32>,
+    ) -> Self {
+        let mut row = Self::new(deal, query, engine, names);
+        row.mark(types);
+        row
+    }
+
+    /// The row of a favorite for which no deal is in memory: its figures last seen, with nothing
+    /// to carry (ADR 0031). The route and the names are looked up as for a deal.
+    pub fn of_figures(
+        favorite: &Favorite,
+        query: &Query,
+        engine: &Engine,
+        names: &StationNames,
+    ) -> Self {
+        Self::new(figures_deal(favorite), query, engine, names)
+    }
+
+    /// The same without the static data, where it is not at hand: the names the favorite keeps,
+    /// the systems by number, and no route. A search replaces it with [`of_figures`]'s.
+    ///
+    /// [`of_figures`]: Self::of_figures
+    pub fn of_favorite(favorite: &Favorite) -> Self {
+        // `StationNames::label` gives the system and the ID where a name is not known, and the
+        // favorite keeps that; such a name is not sent to the clipboard.
+        let named = |name: &str, spot: Spot| {
+            !name.is_empty() && !name.ends_with(&placeholder(spot.location, ""))
+        };
+        let system = |spot: Spot| format!("system {}", spot.system);
+        Self {
+            from: favorite.from_text(),
+            to: favorite.to_text(),
+            from_named: named(&favorite.from_name, favorite.from),
+            to_named: named(&favorite.to_name, favorite.to),
+            from_system: system(favorite.from),
+            to_system: system(favorite.to),
+            route: Vec::new(),
+            items: Vec::new(),
+            others: Vec::new(),
+            of_interest: BTreeSet::new(),
+            checked: None,
+            deal: figures_deal(favorite),
+        }
+    }
+
+    /// Whether it has a deal to carry, rather than a favorite's figures alone.
+    pub fn has_deal(&self) -> bool {
+        !self.deal.lines.is_empty()
+    }
+
+    /// The pair of stations of its deal, by their locations.
+    pub fn pair(&self) -> (i64, i64) {
+        (self.deal.from.location, self.deal.to.location)
+    }
+
     /// Marks the items of the deal that are among `types`.
     fn mark(&mut self, types: &BTreeSet<i32>) {
         let lines = self.deal.lines.iter();
@@ -76,7 +140,7 @@ impl Row {
     }
 
     /// Looks the names of its places up again.
-    fn rename(&mut self, engine: &Engine, names: &StationNames) {
+    pub(super) fn rename(&mut self, engine: &Engine, names: &StationNames) {
         let place = |spot: Spot| names.label(spot.location, spot.system, &engine.statics);
         self.from = place(self.deal.from);
         self.to = place(self.deal.to);
@@ -98,6 +162,92 @@ impl Row {
             .chain(&self.items)
             .any(|name| name.to_lowercase().contains(text))
     }
+}
+
+/// A deal with a favorite's figures and nothing to carry, for its row. Its cost is not known, and
+/// is 0.
+fn figures_deal(favorite: &Favorite) -> Deal {
+    let figures = &favorite.figures;
+    Deal {
+        from: favorite.from,
+        to: favorite.to,
+        jumps: figures.jumps,
+        cost: 0.0,
+        sale: 0.0,
+        profit: figures.profit,
+        volume: figures.volume,
+        lines: Vec::new(),
+        as_of: Some(figures.seen),
+        flags: Flags::default(),
+        own_tax: None,
+        others: Vec::new(),
+    }
+}
+
+/// What a search found of a favorite's two stations, and what the favorites show for them (ADR
+/// 0031).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answer {
+    /// The row of the deal found between them, or where none was found, that of the favorite's
+    /// figures, which a row with a deal that is kept from before goes over.
+    pub row: Row,
+    /// Whether what is in memory answers for them: the search covered them, or `r` fetched the
+    /// books they need.
+    pub covered: bool,
+}
+
+impl Answer {
+    /// The pair, by the locations of its stations.
+    pub fn pair(&self) -> (i64, i64) {
+        self.row.pair()
+    }
+}
+
+/// What a search with these `rows` found of each of `favorites`, from the `answers` the engine
+/// gave in their order (`Engine::search_with`): a pair it answered for with a deal has the row of
+/// that deal, which is the list's own where the list has a deal between the two stations; any other
+/// has the row of its figures. `types` are the items of interest of the hold.
+fn answers(
+    rows: &[Row],
+    favorites: &[Favorite],
+    answers: Vec<Option<Option<Deal>>>,
+    (engine, loaded, names): (&Engine, &Loaded, &StationNames),
+    types: &BTreeSet<i32>,
+) -> Vec<Answer> {
+    let query = &loaded.query;
+    favorites
+        .iter()
+        .zip(answers)
+        .map(|(favorite, answer)| {
+            let pair = (favorite.from.location, favorite.to.location);
+            let listed = || rows.iter().find(|row| row.pair() == pair).cloned();
+            let covered = answer.is_some();
+            let row = match answer.flatten() {
+                Some(deal) => {
+                    listed().unwrap_or_else(|| Row::found(deal, query, engine, names, types))
+                }
+                None => Row::of_figures(favorite, query, engine, names),
+            };
+            Answer { row, covered }
+        })
+        .collect()
+}
+
+/// What a re-check of a row says of its favorite: the figures of its deal where that still meets
+/// the minimums and the filters, else none, as a search would find it (ADR 0031). `None` where it
+/// says nothing, as when nothing could be fetched.
+pub fn finding(row: &Row) -> Option<Finding> {
+    let checked = row.checked.as_ref()?;
+    let figures = match checked.state {
+        State::Same | State::Partly | State::Changed => Some(Figures::of(&row.deal, checked.at)),
+        State::BelowMinimum | State::Filtered | State::Gone => None,
+        State::Failed => return None,
+    };
+    Some(Finding {
+        from: row.deal.from.location,
+        to: row.deal.to.location,
+        figures,
+    })
 }
 
 fn item_names(deal: &Deal, engine: &Engine) -> Vec<String> {
@@ -289,7 +439,23 @@ impl Results {
         options: &Options,
         now: i64,
     ) -> Self {
-        let found = engine.search(loaded, &options.params, now);
+        Self::find_with(engine, loaded, names, settings, options, now, &[]).0
+    }
+
+    /// Searches, and answers for the two stations of each of `favorites` as `Engine::search_with`
+    /// does, from the same pass over the orders: what it found of them (`favorites::findings`), and
+    /// their rows.
+    pub fn find_with(
+        engine: &Engine,
+        loaded: &Loaded,
+        names: &StationNames,
+        settings: &Settings,
+        options: &Options,
+        now: i64,
+        favorites: &[Favorite],
+    ) -> (Self, Vec<Finding>, Vec<Answer>) {
+        let pairs: Vec<(Spot, Spot)> = favorites.iter().map(|it| (it.from, it.to)).collect();
+        let (found, answered) = engine.search_with(loaded, &options.params, now, &pairs);
         let types = engine.interest_types(options.params.limits.cargo);
         // On wasm32 the engine is not `Sync` (its cache store is the page's), and rayon has one
         // thread there anyway, so the rows are made one after another.
@@ -297,18 +463,17 @@ impl Results {
         let deals = found.deals.into_par_iter();
         #[cfg(target_arch = "wasm32")]
         let deals = found.deals.into_iter();
-        let rows = deals
-            .map(|deal| {
-                let mut row = Row::new(deal, &loaded.query, engine, names);
-                row.mark(&types);
-                row
-            })
+        let rows: Vec<Row> = deals
+            .map(|deal| Row::found(deal, &loaded.query, engine, names, &types))
             .collect();
+        let listed = rows.iter().map(|row| &row.deal);
+        let findings = favorites::findings(&pairs, listed, now, &answered);
+        let answers = answers(&rows, favorites, answered, (engine, loaded, names), &types);
         let failed = loaded.books.iter().filter(|book| !book.failed.is_empty());
         let mut warnings = warnings(&loaded.books, &engine.statics);
         warnings.extend(loaded.averages_error.clone());
         warnings.extend(engine.interest.lock().unwrap().note.clone());
-        Self {
+        let results = Self {
             rows,
             settings: settings.clone(),
             options: options.clone(),
@@ -318,7 +483,8 @@ impl Results {
             warnings,
             books: loaded.books.len(),
             failed_books: failed.count(),
-        }
+        };
+        (results, findings, answers)
     }
 
     pub fn deals(&self) -> Vec<Deal> {

@@ -2,7 +2,7 @@
 //! `--scan-stats` prints it, to check how NPC orders can be told apart (ADR 0029).
 
 use crate::esi::markets::{LONGEST_PLAYER_ORDER, MarketOrder, OrderRange, Side};
-use crate::format::format_number;
+use crate::format::{format_number, printable};
 use crate::market::snapshot::RegionBook;
 use crate::static_data::StaticData;
 use std::collections::BTreeMap;
@@ -76,7 +76,7 @@ impl SideDurations {
     }
 
     /// The lines `--scan-stats` prints for one side. `type_name` and `place` say what a type and
-    /// the location of an order are called.
+    /// the location of an order are called; both are cleaned of control characters here.
     pub fn lines(
         &self,
         title: &str,
@@ -99,9 +99,9 @@ impl SideDurations {
             format!(
                 "    order {}: {} ({}), {}, price {}, {} left{filled}{range}, issued {}",
                 order.order_id,
-                type_name(order.type_id),
+                printable(&type_name(order.type_id)),
                 order.type_id,
-                place(order),
+                printable(&place(order)),
                 format_number(order.price, 2),
                 count(order.volume_remain.max(0) as usize),
                 issued_text(order.issued)
@@ -383,6 +383,25 @@ mod tests {
                 "  over 90 days in NPC stations, outside their owner's trades: 0 (taken to be \
                  players' orders)",
             ]
+        );
+    }
+
+    #[test]
+    fn names_with_control_characters_are_cleaned_in_the_lines() {
+        let counted = count(&[book(vec![make(6, true, 90, STATION, false)])]);
+        let lines = counted
+            .buys
+            .lines("buy", &|_| "T\u{1b}[2J".to_string(), &|_| {
+                "P\u{9b}1m".to_string()
+            });
+        let text = lines.join("\n");
+        assert!(
+            text.contains("T\u{fffd}[2J (1), P\u{fffd}1m, price"),
+            "{text}"
+        );
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{9b}'),
+            "{text}"
         );
     }
 

@@ -115,10 +115,19 @@ pub struct Line {
 }
 
 /// A place in a system.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct Spot {
     pub system: i32,
     pub location: i64,
+}
+
+impl Spot {
+    /// Whether the place is a player structure.
+    pub fn in_structure(&self) -> bool {
+        self.location >= crate::esi::markets::FIRST_STRUCTURE_ID
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

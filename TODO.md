@@ -38,7 +38,7 @@ implements, in `docs/decisions/`.
 | [0028](docs/decisions/0028-both-ways.md) | Lists of places, and `b` for both ways | user on 2026-12-06 for the key, the lists, what is listed, the toggle, the cached scan, the order of the places, restoring with no deal, and saving when a scan answers; plan for the rest | Accepted |
 | [0029](docs/decisions/0029-npc-buy-orders-left-out.md) | NPC buy orders left out unless asked for | user on 2026-12-08 for leaving them out entirely by default, checking how they are identified, and the rule: over 90 days and in the owner's trades; plan for the rest | Accepted |
 | [0030](docs/decisions/0030-contracts-as-a-source.md) | Public contracts as a source | user on 2026-12-08 for contracts, items no buy order takes valued at 0, carrying what pays, the viable volume, and the item list; plan for the rest, to be confirmed after P11-2 | Accepted |
-| [0031](docs/decisions/0031-favorites.md) | Favorites | user on 2026-12-08 for station pairs, the window, and the red strike-out until removal; plan for the rest | Accepted |
+| [0031](docs/decisions/0031-favorites.md) | Favorites | user on 2026-12-08 for station pairs, the window, the red strike-out until removal, the favorites as the list with the deal keys, and `r` fetching what an uncovered favorite lacks; plan for the rest | Accepted |
 | [0032](docs/decisions/0032-eve-login-and-waypoints.md) | EVE login and waypoints | user on 2026-12-08 for the login, a deal as one entry, and the favorites as waypoints; plan for the rest | Accepted |
 
 ## To verify against ESI
@@ -1422,7 +1422,7 @@ and the details show every item, with the volume that pays and the total (0030).
 Chosen by the user on 2026-12-08: favorites are station pairs, listed in their own window, struck
 out in red while their deal is gone until removed (0031). Tasks follow `docs/orchestration.md`.
 
-- [ ] P12-1 Favorites kept and checked against a search (0031)
+- [x] P12-1 Favorites kept and checked against a search (0031)
       Depends on: none. Areas: a new `src/favorites.rs`, `src/text_store.rs` (if a key is added),
       `src/lib.rs`. Model: Sonnet/high.
       Acceptance: tests that favorites are saved and read back through a `TextStore`, in order; a
@@ -1434,7 +1434,24 @@ out in red while their deal is gone until removed (0031). Tasks follow `docs/orc
       A favorite holds the two station IDs, their names as last known, the figures last seen
       (profit, per jump, jumps, volume) and when, and whether it is gone. Covered means that From
       and To of the search hold the stations' systems and their regions' books are complete.
-- [ ] P12-2 The favorites window and its keys (0031)
+      Done 2026-12-08. `src/favorites.rs`: an ordered list kept as `favorites.json` through a
+      `TextStore`, each entry read on its own so a bad or repeated one is dropped and counted in a
+      note. Correction to the plan's rule for covered: the first version re-derived coverage from
+      `Ends` and the books, and lost the route between the two stations, since `Ends` only says
+      each source has some destination in range; a pair beyond `--max-jumps` or joined only below
+      the route floor would have been struck out. Coverage is now one rule in
+      `src/market/coverage.rs`, shared with the items of interest (ADR 0015), whose behaviour a
+      read-only review found unchanged case by case. It does not ask for the sell book where goods
+      land, as the engine's rule did not. Chosen by the user on 2026-12-08: a covered favorite
+      not in the list, as one ranked below `--depth`, gets its own deal from `between`, and is
+      struck out only if that finds none (ADR 0031 updated). A pair met as another delivery place
+      of a row (ADR 0019) takes that place's profit and jumps and the row's volume, an inference.
+      `text_store::read_object` is shared with `src/saved.rs`, whose behaviour is unchanged.
+      Quick CI row on the task's branch: 624 tests, 26 of them added. Reviews: `/simplify`'s
+      findings acted on; a read-only reviewer on Sonnet/medium in place of `/code-review`: no
+      findings. Names from the file are not cleaned; P12-2 strips control characters before
+      they reach the terminal. Not wired into the view until P12-2.
+- [x] P12-2 The favorites window and its keys (0031)
       Depends on: P12-1. Areas: `src/tui/app.rs` (keys, an overlay), `src/tui/session.rs` (saving
       after each change and after a search), `src/tui/ui/` (the window, red and crossed out for a
       gone favorite), the footer, the help, `README.md` (keys). Model: Sonnet/high.
@@ -1448,11 +1465,132 @@ out in red while their deal is gone until removed (0031). Tasks follow `docs/orc
       The keys are chosen from those free in `src/tui/app.rs` (proposed: `m` to mark, `M` for the
       window) and reported. The footer is full at 80 columns since P9-2; what gives way is put to
       the user. Whether the page's renderer draws the crossed-out modifier is found by building it.
-- [ ] P12-3 Favorites in a live view (0031)
-      Depends on: P12-2. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
+      Done 2026-12-08. `m` marks or unmarks the selected deal's station pair, shown as `+` beside
+      the re-check mark; `M` opens the window: `d` removes, `K` and `J` move, `Enter` selects the
+      pair's deal in the list, Up, Down, `j`, `k`, PgUp, PgDn, Home and End move the cursor, and any
+      other key closes it, a Ctrl chord included (a review found Ctrl-D removing a favorite). `m`
+      and `M` are not refused during a re-check or `i`, since they start no search; a favorite
+      marked after a search started is not checked by it. Footers as chosen by the user: `s/S sort`
+      gives way to `m/M fav`, 76 and 69 columns; the help keeps `s` and `S`. Each search answers the
+      favorites from its own index (`deals::search::search_with`, `Engine::search_with`), so a
+      covered pair outside the list costs no second pass over the snapshot; a randomized test checks
+      that the search's list is unchanged and that each extra pair's deal equals `between`'s, and a
+      read-only review found none that differs. The job returns findings per pair, applied on the
+      main thread to the list as it then is. `favorites.json` is saved after `m`, `d`, `K`, `J`, a
+      rename by station names, and a search that changed a figure; a failed save goes to the log.
+      Names are cleaned of control characters wherever shown. Correction to the brief: the window
+      opens from the list only, so not before a first search, since `M` types into the opening form.
+      `Enter` and `+` match a row's own pair, not its other delivery places. Crossed-out red in the
+      page: by reading Ratzilla 0.3.1's WebGL2 backend and beamterm's shader it is drawn, not seen
+      in a browser (README, *Unverified*).
+      Quick CI row on the task's branch: 679 tests and the example's 4, 27 of them added (a first
+      count here said 23, from subtracting a total with the example's tests from one without);
+      the page built with `trunk build --release`. Reviews: `/simplify`'s findings acted on;
+      read-only reviewers on Sonnet/medium in place of `/code-review`: the Ctrl chord (fixed),
+      then none after the rework. Not run against ESI, in a terminal or a page (P12-3).
+      Review across P10-1, P11-1, P12-1 and P12-2, 2026-12-08, read-only on Opus/high: no defect
+      where the tasks meet. Fixed after it in "Clean printed names and guard a favorite's age":
+      `--scan-stats` and `--report` printed station and type names and ESI's error text without
+      taking out control characters (in `--report` since before this run); a far-negative `seen`
+      in a hand-edited `favorites.json` overflowed the window's age; the comment on a favorite's
+      names; and the README and `--help` now say `--expire` leaves a contract's items cached.
+      682 tests and the example's 4.
+- [x] P12-4 The favorites as the list, with the deal keys (0031)
+      Depends on: P12-2. Areas: `src/tui/app.rs` (a favorites mode of the list in place of the
+      window's overlay, its keys), `src/tui/session.rs` (the jobs: `r` on a favorite, saving),
+      `src/tui/ui/` (the table and details for favorite rows, the not-covered mark, the footer),
+      `src/engine.rs` (fetching the books a pair lacks and `between` on them; the re-check),
+      `src/favorites.rs` (what a favorite keeps), the help, `README.md` (keys, favorites),
+      `web/` only if the page needs it. Model: Opus/high.
+      Acceptance: view tests that `M` switches the list to the favorites in their order and back;
+      that a favorite's row shows the deal last found between its stations, with its items in the
+      details, and a gone one red and crossed out; that `e`, `r`, `c`, `C`, `/`, `n`, `N`, `Tab`
+      work on a favorite's row as on a deal's, `m` takes the mark off, `d`, `K` and `J` remove and
+      move it and are saved, `Enter` selects its deal in the search's list when there is one, and
+      `f`, `v`, `u`, `s`, `S`, `F`, `b`, `i` go back to the search's list and act there; that a
+      favorite the last search did not cover is marked so and shows its last figures; engine or
+      session tests with the test server that `r` on an uncovered favorite fetches only the books
+      it lacks (counted requests), finds `between`'s deal under the same parameters, strikes it out
+      when there is none, keeps the figures in `favorites.json`, and that Esc stops the fetch; that
+      `r` on a covered favorite re-checks as in the list; the help and the footer, in the page too;
+      the Quick CI row; the page built with `trunk`.
+      Marks: full CI. Decision: none (0031, updated by the user's choices of 2026-12-08).
+      The use case, from the user: search The Forge to anywhere, mark Jita to Amarr, search The
+      Forge to The Forge, press `M`, and act on Jita to Amarr as on a deal in the list. Today the
+      window can only remove, move and select a favorite, and a favorite keeps its figures, not
+      its deal; a search that does not cover a pair has no deal for it in memory (here Domain's buy
+      orders are not fetched). Plan: the rows keep the `Deal` each favorite got from the last
+      search (`search_with`'s findings) or from `r`, until the next search that covers it; where
+      the fetched books are kept (with the books in memory or apart) and how a later search treats
+      them is for the agent to decide and report, with the rule that the search's places still
+      decide what the search's list shows. The window's overlay goes; its tests move to the mode.
+      Done 2026-12-08. `M` switches the list to the favorites (`Listing::Favorites`) and back, each
+      list keeping its selection; before a first search `M` still types into the form. On a
+      favorite's row `Tab`, `e`, `r`, `c`, `C`, `/`, `n`, `N` and the moves work as on a deal; `m`
+      and `d` remove it, `K` and `J` move it, each saved; `Enter` selects its deal in the search's
+      list; `f v u s S F b i` go back to the search's list and act there; `Esc` stops a fetch;
+      Ctrl chords do nothing. Footer: `M deals Enter in list r check e order c/C name d/m remove
+      K/J move ? help q quit` (80 columns; 73 in the page). A row is the search's own row for the
+      pair, else `between`'s deal; one with no deal found in this run shows its last figures with
+      `?` for cost and ROI. `?` in the re-check mark's column marks a favorite the last search did
+      not cover. `r` on it checks that the search's route security, jumps and structures allow the
+      way, puts the pair in `Loaded::fetched_for`, fetches through `Engine::refresh` (as `i`) only
+      the whole books not held in full (source sells, destination buys, destination sells when
+      the bid filters need them), then runs the search in memory, which answers fetched pairs from
+      one index over all their ends (`deals::search::between_each`) and only when their books are
+      complete; the search's places still decide its list (tested); a scan drops the books and
+      pairs. The footer counts its requests, the total corrected from the first pages, as for `i`
+      (whose count now takes the same correction). A re-check of a deal whose stations are a
+      favorite updates and saves it, from either list (beyond the brief; ADR 0031 as plan).
+      Known gap, by inference and not tested: a covered favorite can be answered from a sell book
+      whose later page failed, since `Engine::missing` counts a book present unless its first page
+      failed (ADR 0031, consequences). Quick CI row on the task's branch: 732 tests and the
+      example's 4; `trunk build --release` passed. Mutations: 24 of the first version caught; 27
+      after the review fixes, 25 caught, one survivor removed as redundant code
+      (`Coverage::reaches`) and one where no test world separates the list's figures from
+      `between`'s for an `others` match (inference). Reviews: read-only correctness on
+      Sonnet/medium found a fetched pair answered without its destination's sell book once a bid
+      filter was set (fixed, with a test that failed first); `/simplify`'s findings acted on (one
+      route through the search, the fetch shared with `i`, one index for all fetched pairs, one map
+      of answers, removed favorites forgotten), except the figures-only row as a `Deal` and the
+      favorites' own rows; a second correctness review after the rework: none, and the footer's
+      missing count for `r` (fixed). Not run against ESI, in a terminal or a page (P12-3).
+- [x] P12-5 A favorite's test that failed once under load (0031)
+      Depends on: P12-4. Areas: `src/tui/session/tests.rs` (the test and its helpers), the code
+      under test in `src/tui/session.rs` and `src/engine.rs` if the cause is there. Model:
+      Sonnet/high.
+      Acceptance: the cause found and stated, observation or inference named; the test reproduced
+      failing under load before the fix (for example many runs beside a busy build) and passing as
+      often after it; the assertion not loosened; the Quick CI row.
+      Marks: full CI. Decision: none.
+      Observed on 2026-12-08 by an agent of the P14-1 comparison: the test
+      `r_strikes_a_favorite_out_where_no_deal_is_left_and_keeps_that` failed once in a full
+      `cargo test` while other builds ran, and passed 6 times alone and in the next full run.
+      Whether the test or the program is at fault is not known.
+      Done 2026-12-08. Reproduced under load: 1 failure in
+      200 runs of the test, and 1 in 100 runs of the 117 session tests, in its sibling
+      `r_on_a_favorite_the_search_did_not_cover_fetches_only_the_books_it_lacks`; the status
+      named the stations by system and ID where the test expected their names. Observed: station
+      names are fetched beside the jobs and arrive as their own event, and the helper `uncovered`
+      waited only for the job; with the test server's names held back 300 ms, four tests failed
+      every time. Inferred: the test was at fault, not the program, which words the status from
+      the names it has when `r` is pressed. Fix, in the tests only: `View::named` takes in events
+      until the names are fetched, and `uncovered` (eight callers) waits for it; no assertion
+      loosened, no retry. After: 0 failures in 200 and in 100 runs under the same load, and 64 of
+      64 with the names held back. Quick CI row: 794 tests and the example's 4. Review: the 15
+      lines read by the orchestrator, no agent review for a change to tests alone.
+- [x] P12-3 Favorites in a live view (0031)
+      Depends on: P12-4. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
       Acceptance: what was seen, recorded here.
-      Marks: exit; user-run, in the terminal view and the page: marking deals, the window, a
-      favorite struck out after a search, and the favorites after a restart. Decision: none.
+      Marks: exit; user-run, in the terminal view and the page: marking deals, the favorites list
+      (`M`) and its keys, `r` on a favorite the last search did not cover, a favorite struck out
+      after a search, and the favorites after a restart. Decision: none.
+      Done 2026-12-08 for the terminal, user-run on the release build of `3d05a8b`, by the steps
+      given for it (`m` on Jita to Amarr after a search from The Forge to anywhere, a search from
+      The Forge to The Forge, `M` with that favorite marked `?`, `r` fetching what it lacked, the
+      deal keys on a favorite, `Esc` during `r`, a favorite struck out, and a restart): the user
+      reported that it works. The page was not tried: its favorites, and its crossed-out text,
+      stay unverified.
 
 ### Phase 13: EVE login and waypoints
 

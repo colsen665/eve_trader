@@ -8,10 +8,12 @@ use super::session::{Event, Message, Session};
 use super::ui;
 use crate::engine::Engine;
 use crate::esi::unix_now;
+use crate::favorites;
 use crate::options::Settings;
 use crate::paths::Paths;
 use crate::saved;
 use crate::static_data::StaticData;
+use crate::text_store::FileStore;
 use crate::{EsiClient, EsiConfig};
 use crossterm::event::{self, Event as TermEvent};
 use ratatui::DefaultTerminal;
@@ -38,13 +40,8 @@ pub async fn run(
     given: Settings,
 ) -> io::Result<()> {
     let saved = saved::load(&paths.config, &statics);
-    let mut app = App::new(given.over(saved.settings));
-    if let Some(form) = &mut app.form {
-        form.note = saved.note.clone();
-    }
-    if let Some(note) = saved.note {
-        app.push_log(note);
-    }
+    let kept = favorites::load_from(&FileStore::new(paths.config.clone()));
+    let app = App::opened(given.over(saved.settings), saved.note, kept, Vec::new());
 
     let (sender, receiver) = mpsc::unbounded_channel();
     let log = sender.clone();

@@ -125,6 +125,7 @@ The page keeps these in the browser, for its address:
 | The settings the view was last used with | `localStorage` | `settings.json` |
 | The items of interest | `localStorage` | `interest.json` |
 | The station names | `localStorage` | `station_names.json` |
+| The favorites | `localStorage` | `favorites.json` |
 | ESI responses | the Cache API | `eve_trader_esi` |
 
 The names in `localStorage` are those of the files of the program in a terminal, and hold the same
@@ -225,10 +226,12 @@ Keys of the list, which `?` also shows:
 | `u` | Scan again with the settings on screen, asking ESI about every page |
 | `r` | Re-check the selected haul: fetch only its items, and show what changed |
 | `b` | Both ways: sets From to the selected haul's destination system and then its source system, and To to the source and then the destination, by name, and scans from the cache, or searches what is in memory where the places are those in memory, as `f` does. `b` again, while From and To are still what it set, puts the earlier ones back, with no haul selected too |
+| `m` | Mark the selected haul's two stations as a favorite, or take the mark off. It works while a re-check, `i`, or a search in memory runs, since it only changes the favorites |
+| `M` | The favorites in place of the list, and back to the list |
 | `i` | Fetch only the items of interest of the hold, by item or by whole region where that costs fewer tokens, and search again in memory |
 | `e` | The selected haul's items as lines to import into the game's multibuy window. There, `c` sends them to the clipboard |
 | `c`, `C` | Send the selected haul's source station name to the clipboard, and with `C` its destination station name |
-| `Esc` | Stop a scan, a re-check, or `i` |
+| `Esc` | Stop a scan, a re-check, `i`, or `r` on a favorite |
 | `/` | Look for a station, system, or item. `n` goes to the next match and `N` to the one before |
 | `s` | The next sort: profit per jump, profit, return, profit per m³. It searches again in memory |
 | `S` | Turn the list round |
@@ -245,6 +248,49 @@ In a form, `Tab`, `Up`, and `Down` move between the fields, `Enter` runs, `Ctrl-
 and `Esc` closes the form, or quits from the first one. In the help, the warnings, and the order
 window, `Up`, `Down`, `j`, `k`, `PgUp`, and `PgDn` scroll, `c` sends the lines of the order window,
 and any other key closes it.
+
+A favorite is a pair of stations, the source and the destination, kept between runs in
+`favorites.json` until it is removed. A `+` after the row's re-check mark says that its two stations
+are a favorite. `M` shows the favorites in place of the list, one row each in their order, with the
+same columns, details pane, and keys, and `M` again goes back to the list as it was left. A
+favorite's row is the haul the last search found between its stations, or the haul a search there
+would find though the list leaves it out, with its items in the details. A favorite that no search
+has found a haul for in this run shows the figures last seen, with `?` for its cost and return and
+no items.
+
+The keys that act on a haul work on a favorite's row as on the list's: `Tab`, `e`, `r`, `c`, `C`,
+`/`, `n`, `N`, and the keys that move. `m` and `d` remove the selected favorite, its row going with
+it, and `K` and `J` move it up and down; each change is kept at once. `Enter` selects the favorite's
+haul in the list and goes back to it, where the list has one between the two stations, and
+otherwise says so. `f`, `v`, `u`, `s`, `S`, `F`, `b`, and `i` go back to the list and do there what
+they do. `Esc` stops a fetch, as in the list, and otherwise does nothing; `?`, `w`, and `q` are as
+in the list.
+
+A favorite the last search did not cover, such as Jita to Amarr after a search of The Forge to The
+Forge, is marked `?` in place of the re-check mark and keeps the haul or the figures last seen, and
+its details say so. `r` on it fetches, whole, the books it lacks of the sell orders of the source's
+region, the buy orders of the destination's, and the destination's sell orders where a bid filter
+compares with them, and then searches what is in memory again with the settings on screen, as `i`
+does. That search finds the haul between the two stations, and strikes the favorite out where there
+is none; nothing is fetched before `r`. The books go into memory beside the search's: later searches
+of what is in memory, such as `s`, `F`, or `v`, answer for that favorite too while the books it
+needs are there in full, and the search's places still decide what the list shows. A bid filter set
+later that compares with the destination's sell orders, when `r` did not fetch them, marks the
+favorite `?` again until `r` fetches them. The next scan of other places leaves the books out. Where
+the search's route security, jumps, or structures do not allow the way between the two stations,
+`r` fetches nothing and says so. On a favorite the search
+covered, `r` re-checks its haul as in the list. The figures that `r` finds, on a favorite or on a
+haul of the list whose stations are one, are kept in `favorites.json`.
+
+After a search a favorite takes the figures of the haul between its stations, when the search could
+have found one: its places, securities, structures, route security, and jump limit allow both
+stations, and it fetched the source's region's sell orders and the destination's buy orders in
+full. A haul that the list leaves out below `--depth` counts, and the favorite shows its figures. A
+favorite that such a search finds no haul for is drawn red and crossed out, with the figures it
+last had, until it is removed or a later search finds a haul again. The filters count too: a haul
+that a minimum profit or a bid filter leaves out strikes its favorite out. A search that does not
+cover a favorite leaves it as it was. A favorite marked while a search runs is not checked by that
+search.
 
 After a re-check a mark stands before the row: `=` nothing changed, `~` nothing changed in the items
 that could be re-checked and some could not, `*` it changed, `-` it no longer meets the minimums, `f`
@@ -387,7 +433,10 @@ used.
   the names of stations as ESI gives them, kept for good; and `interest.json`, the items of
   interest. A damaged or older `interest.json` is replaced by the next scan, and one of a newer
   version is left as it is.
-- The configuration directory holds `settings.json`, the view's settings.
+- The configuration directory holds `settings.json`, the view's settings, and `favorites.json`, the
+  favorites, with the names of their stations as last known. A damaged `favorites.json` is not used
+  and is overwritten by the next change of the favorites, and the view says so as it does for the
+  settings; an entry in it that cannot be read is left out, and so is lost at the next write.
 
 ## How hauls are found
 
@@ -486,6 +535,12 @@ These are assumptions the results depend on that have not been checked in the ga
   preflights, and that `Last-Modified`, `X-Ratelimit-Used`, and the error-limit headers can be read,
   are **unverified**. So is how ESI answers requests sent with the fetch cache mode `no-store`,
   whether a 304 still comes back for `If-None-Match`, and what it costs.
+- The favorites: marking, the favorites in place of the list, `r` on a favorite the search did not
+  cover, a favorite struck out after a search, and the favorites after a restart were seen in a
+  terminal on 2026-12-08, and in the page they are tested against a stand-in for ESI only. That the
+  page draws crossed-out text is by the code of its renderer (Ratzilla 0.3.1 and beamterm 1.0.0 set
+  the strikethrough bit of the cell for the modifier), and has not been seen in a browser:
+  **unverified**.
 - The deployed demo: the workflow's concurrency, its timeouts, and the deployment branch rule's
   refusal of another branch are from GitHub's documentation and **unverified**. That it builds and
   deploys from `master`, builds without deploying from another branch, and that the link at the

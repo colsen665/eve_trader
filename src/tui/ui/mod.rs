@@ -16,7 +16,7 @@ mod tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) use popups::KEYS as HELP_KEYS;
 
-use super::app::{App, Job, Layout, Overlay, Pane};
+use super::app::{App, Job, Layout, Listing, Overlay, Pane};
 use super::form::FormKind;
 use super::row::{Results, Row, State};
 use crate::deals::SortKey;
@@ -109,7 +109,7 @@ fn results_screen(
         head.push((line, Style::new().red().bold()));
     }
     // A short table leaves its room to the details.
-    let rows = results.rows.len().max(3) + 2;
+    let rows = app.count().max(3) + 2;
     let left = usize::from(area.height) - head.len();
     let table = rows.min((left * 9).div_ceil(20)).max(5);
     let [top, middle, bottom] = Split::vertical([
@@ -277,7 +277,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App, page: bool) {
         (Overlay::Find(text), _, _) => {
             (format!("/{}_", tail(text, width - 2)), Style::new().bold())
         }
-        (_, Some(Job::Recheck | Job::Interest), Some((text, false))) => {
+        (_, Some(Job::Recheck | Job::Interest | Job::Favorite), Some((text, false))) => {
             let (done, total) = app.rechecking;
             (format!("{text}, {done} of {total} in"), Style::new().cyan())
         }
@@ -324,13 +324,18 @@ fn footer_keys(app: &App, page: bool) -> &'static str {
             "Esc stops the re-check  q quits",
             "Esc stops the re-check",
         ),
-        (_, None, Some(Job::Interest)) => {
+        (_, None, Some(Job::Interest | Job::Favorite)) => {
             quits(page, "Esc stops the fetch  q quits", "Esc stops the fetch")
         }
+        _ if app.listing == Listing::Favorites => quits(
+            page,
+            "M deals Enter in list r check e order c/C name d/m remove K/J move ? help q quit",
+            "M deals Enter in list r check e order c/C name d/m remove K/J move ? help",
+        ),
         _ => quits(
             page,
-            "f filters v bids s/S sort u scan r check i items b both e order ? help q quit",
-            "f filters v bids s/S sort u scan r check i items b both e order ? help",
+            "f filters v bids u scan r check i items b both m/M fav e order ? help q quit",
+            "f filters v bids u scan r check i items b both m/M fav e order ? help",
         ),
     }
 }

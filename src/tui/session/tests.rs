@@ -1,13 +1,16 @@
 use super::*;
+use crate::deals::{Deal, Spot};
 use crate::esi::cache::scratch_dir;
 use crate::esi::markets::Side;
 use crate::esi::test_market::{TAKEN, TestMarket, order, statics, traded_statics};
+use crate::favorites::{Favorite, Favorites};
 use crate::graph::tests::named_world;
 use crate::interest::{Interest, Paid};
 use crate::market::fetch::Progress;
 use crate::options::Field;
 use crate::static_data::StaticData;
-use crate::tui::app::Overlay;
+use crate::text_store::FileStore;
+use crate::tui::app::{Listing, Overlay};
 use crate::tui::keys::KeyCode;
 use crate::tui::test_support::{clipboard, key, letter};
 use crate::tui::{act, order};
@@ -93,6 +96,20 @@ impl View {
 
     async fn idle(&mut self) {
         self.until(|app| app.job.is_none()).await;
+    }
+
+    /// Takes in what jobs report until the fetch of station names, which runs beside them, is
+    /// done. Until then a favorite and the statuses made from it say its stations by system and
+    /// ID, and later by name, so what a test reads of them depends on which came first.
+    async fn named(&mut self) {
+        for _ in 0..2000 {
+            self.session.receive(&mut self.app, &mut self.receiver);
+            if !self.session.naming {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the names took too long: {:?}", self.app.status);
     }
 
     /// A view with the deals from system 1 to system 4 on screen.
@@ -1303,6 +1320,21 @@ async fn other_places_are_named_and_stay_after_a_recheck() {
 }
 
 #[tokio::test]
+async fn a_favorites_row_is_the_lists_own_with_its_other_places() {
+    let mut view = with_two_places("favorite_others").await;
+    let rows = &view.app.results.as_ref().unwrap().rows;
+    view.app.selected = rows.iter().position(|row| row.to_system == "S2").unwrap();
+    view.press(KeyCode::Char('m'));
+    // Searched again, the favorite's row is the list's, which a deal found alone would not be.
+    view.press(KeyCode::Char('s'));
+    view.idle().await;
+    view.press(KeyCode::Char('M'));
+    let row = view.app.selected_row().unwrap();
+    assert_eq!(row.others, ["Station 60000003"]);
+    assert!(!row.deal.others.is_empty());
+}
+
+#[tokio::test]
 async fn the_selected_deal_is_the_one_re_checked() {
     let mut view = with_two_places("selected").await;
     view.press(KeyCode::Char('j'));
@@ -2491,4 +2523,579 @@ async fn a_damaged_file_is_a_warning_until_a_scan_replaces_it() {
     view.idle().await;
     assert!(view.app.results.as_ref().unwrap().warnings.is_empty());
     assert_eq!(Interest::load(&data).note, None);
+}
+
+/// The favorite of a haul from the station of system `from` to that of system `to`, with the
+/// figures of `deal`. The test world has a station numbered 60,000,000 plus its system in each.
+fn favorite_between(deal: &Deal, from: i32, to: i32, names: (&str, &str)) -> Favorite {
+    let spot = |system: i32| Spot {
+        system,
+        location: 60_000_000 + i64::from(system),
+    };
+    let mut favorite = Favorite::from_deal(deal, names.0.into(), names.1.into(), 7);
+    (favorite.from, favorite.to) = (spot(from), spot(to));
+    favorite
+}
+
+/// The favorites kept in the view's store, and what could not be read of them.
+fn kept(view: &View) -> favorites::Kept {
+    favorites::load_from(&FileStore::new(view.dir.join("config")))
+}
+
+#[tokio::test]
+async fn marking_keeps_a_favorite_and_each_search_checks_it() {
+    let mut view = View::with_deals("favorite_check").await;
+    let first = view.app.selected_row().unwrap().deal.clone();
+    view.press(KeyCode::Char('m'));
+    let said = view.status();
+    assert_eq!(
+        said, "Marked as a favorite: Station 60000001 to Station 60000004",
+        "{said}"
+    );
+    let saved = kept(&view);
+    assert_eq!(saved.note, None);
+    let favorite = saved.favorites.first().unwrap();
+    assert_eq!(saved.favorites.len(), 1);
+    assert_eq!(
+        (favorite.from.location, favorite.to.location),
+        (60_000_001, 60_000_004)
+    );
+    assert_eq!(favorite.from_name, "Station 60000001");
+    assert_eq!(favorite.to_name, "Station 60000004");
+    assert_eq!(favorite.figures.profit, first.profit);
+    assert!(!favorite.gone);
+    // The price of one item rises, so the deal between them earns less.
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders[0].1.price = 12.0;
+    });
+    view.press(KeyCode::Char('u'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    assert_ne!(row.deal.profit, first.profit);
+    let favorite = view.app.favorites.first().unwrap().clone();
+    assert_eq!(favorite.figures.profit, row.deal.profit);
+    assert_eq!(favorite.figures.seen, row.deal.as_of.unwrap());
+    assert_eq!(kept(&view).favorites.first(), Some(&favorite), "and kept");
+    // Nobody wants the goods any more: no deal, and the favorite is gone, with its last figures.
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 600);
+        state
+            .orders
+            .retain(|(_, order)| !(order.is_buy_order && order.system_id == 4));
+    });
+    view.press(KeyCode::Char('u'));
+    view.idle().await;
+    assert!(view.app.selected_row().is_none());
+    let gone = view.app.favorites.first().unwrap().clone();
+    assert!(gone.gone);
+    assert_eq!(gone.figures, favorite.figures);
+    assert_eq!(kept(&view).favorites.first(), Some(&gone), "gone is kept");
+    // The deal comes back, and the favorite is no longer gone.
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 900);
+        state.orders.push((2, order(21, Side::Buy, 1, 4, 20.0, 80)));
+    });
+    view.press(KeyCode::Char('u'));
+    view.idle().await;
+    let back = view.app.favorites.first().unwrap().clone();
+    assert!(!back.gone);
+    assert_eq!(
+        back.figures.profit,
+        view.app.selected_row().unwrap().deal.profit
+    );
+    assert_eq!(kept(&view).favorites.first(), Some(&back));
+}
+
+#[tokio::test]
+async fn a_search_that_does_not_cover_a_favorite_leaves_it_as_it_was() {
+    let mut view = View::with_deals("favorite_uncovered").await;
+    // Systems 2 and 3 are not among the places this search is asked for.
+    let deal = &view.app.selected_row().unwrap().deal;
+    let elsewhere = favorite_between(deal, 2, 3, ("Two", "Three"));
+    view.app.favorites.mark(elsewhere.clone());
+    view.market
+        .change(|state| state.modified = Some(TAKEN + 300));
+    view.press(KeyCode::Char('u'));
+    view.idle().await;
+    assert_eq!(view.app.favorites.first(), Some(&elsewhere));
+    // Nothing changed, so nothing was written.
+    assert_eq!(kept(&view).favorites.len(), 0);
+}
+
+#[tokio::test]
+async fn a_favorite_below_the_depth_of_the_list_is_not_gone() {
+    let mut view = View::new("favorite_depth").await;
+    view.fill(Field::From, "S1");
+    view.fill(Field::To, "any");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    let count = view.app.results.as_ref().unwrap().rows.len();
+    assert!(count >= 2, "{count} deals");
+    for _ in 0..count {
+        view.press(KeyCode::Char('m'));
+        view.press(KeyCode::Down);
+    }
+    let before: Vec<_> = view.app.favorites.iter().cloned().collect();
+    assert_eq!(before.len(), count);
+    // Only the best deal is listed, in memory.
+    view.press(KeyCode::Char('v'));
+    view.fill(Field::Depth, "1");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert_eq!(view.app.results.as_ref().unwrap().rows.len(), 1);
+    // The ones that are not listed are checked on their own, and are found.
+    let after: Vec<_> = view.app.favorites.iter().cloned().collect();
+    assert!(after.iter().all(|favorite| !favorite.gone), "{after:?}");
+    assert_eq!(
+        after.iter().map(|it| it.figures.profit).collect::<Vec<_>>(),
+        before
+            .iter()
+            .map(|it| it.figures.profit)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn the_favorites_keep_each_removal_and_each_move() {
+    let mut view = View::with_deals("favorite_list").await;
+    let deal = view.app.selected_row().unwrap().deal.clone();
+    for number in 0..3 {
+        let name = format!("Name{number}");
+        let mut favorite = favorite_between(&deal, 1, 4, (&name, "To"));
+        favorite.from.location += number;
+        view.app.favorites.mark(favorite);
+    }
+    let names = |favorites: &Favorites| -> Vec<String> {
+        favorites.iter().map(|it| it.from_name.clone()).collect()
+    };
+    view.press(KeyCode::Char('M'));
+    assert_eq!(view.app.listing, Listing::Favorites);
+    view.press(KeyCode::Char('J'));
+    assert_eq!(names(&kept(&view).favorites), ["Name1", "Name0", "Name2"]);
+    view.press(KeyCode::Char('J'));
+    assert_eq!(names(&kept(&view).favorites), ["Name1", "Name2", "Name0"]);
+    view.press(KeyCode::Char('K'));
+    assert_eq!(names(&kept(&view).favorites), ["Name1", "Name0", "Name2"]);
+    view.press(KeyCode::Char('d'));
+    assert_eq!(names(&kept(&view).favorites), ["Name1", "Name2"]);
+    assert_eq!(names(&view.app.favorites), ["Name1", "Name2"]);
+    view.press(KeyCode::Char('m'));
+    assert_eq!(names(&kept(&view).favorites), ["Name1"]);
+    // Going back to the list keeps what it was.
+    view.press(KeyCode::Char('M'));
+    assert_eq!(view.app.listing, Listing::Deals);
+    assert_eq!(names(&kept(&view).favorites), ["Name1"]);
+}
+
+/// The user's case of ADR 0031: a search from S1 to anywhere, its deal to S4 marked, then a scan
+/// from S1 to S2 with `more` typed into the filters, whose places leave S4 out and which fetches no
+/// buy orders of region 2, and the favorites shown. Returns the deal that was marked.
+async fn uncovered(view: &mut View, more: &[(Field, &str)]) -> Deal {
+    view.fill(Field::From, "S1");
+    view.fill(Field::To, "any");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    let rows = &view.app.results.as_ref().unwrap().rows;
+    let at = rows.iter().position(|row| row.deal.to.system == 4).unwrap();
+    view.app.selected = at;
+    let marked = view.app.selected_row().unwrap().deal.clone();
+    view.press(KeyCode::Char('m'));
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::To, "S2");
+    for (field, text) in more {
+        view.fill(*field, text);
+    }
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    view.named().await;
+    view.press(KeyCode::Char('M'));
+    assert_eq!(view.app.listing, Listing::Favorites);
+    marked
+}
+
+/// The targets of the market orders asked for since `from` requests ago.
+fn orders_asked(view: &View, from: usize) -> Vec<String> {
+    let mut asked = view.market.targets(from);
+    asked.retain(|it| it.starts_with("/markets/") && !it.contains("prices"));
+    asked.sort();
+    asked
+}
+
+#[tokio::test]
+async fn r_on_a_favorite_the_search_did_not_cover_fetches_only_the_books_it_lacks() {
+    let mut view = View::new("favorite_fetch").await;
+    let marked = uncovered(&mut view, &[]).await;
+    let favorite = view.app.selected_favorite().unwrap().clone();
+    assert!(favorite.is_pair(60_000_001, 60_000_004));
+    assert!(!view.app.is_covered(&favorite));
+    assert_eq!(
+        view.app.selected_row().unwrap().deal,
+        marked,
+        "as it was found"
+    );
+    // Item 1 is wanted at more in S4 now.
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders[3].1.price = 25.0;
+    });
+    let before = view.requests();
+    view.press(KeyCode::Char('r'));
+    assert_eq!(view.app.job, Some(Job::Favorite));
+    assert_eq!(
+        view.status(),
+        "Fetching 1 region book for Station 60000001 to Station 60000004"
+    );
+    assert_eq!(view.app.rechecking, (0, 1));
+    view.idle().await;
+    assert_eq!(view.app.rechecking, (1, 1));
+    // The sell orders of region 1 are in memory; only the buy orders of region 2 were fetched.
+    assert_eq!(
+        orders_asked(&view, before),
+        ["/markets/2/orders/?order_type=buy&page=1"]
+    );
+    let row = view.app.selected_row().unwrap().clone();
+    assert!(row.has_deal());
+    assert_eq!(row.items, ["T1", "T2"]);
+    assert!(
+        row.deal.profit > marked.profit,
+        "{} {}",
+        row.deal.profit,
+        marked.profit
+    );
+    assert_eq!(row.deal.as_of, Some(TAKEN));
+    assert!(view.app.is_covered(&favorite));
+    // It is the search of what is in memory that answers for it.
+    let said = view.status();
+    assert!(
+        said.starts_with(
+            "Fetched 1 region book for Station 60000001 to Station 60000004. 1 pairs could be"
+        ),
+        "{said}"
+    );
+    // The figures are kept.
+    let saved = kept(&view).favorites.first().unwrap().clone();
+    assert_eq!(saved.figures.profit, row.deal.profit);
+    assert!(!saved.gone);
+    assert_eq!(view.app.favorites.first(), Some(&saved));
+    // A later search of what is in memory answers for it, and its places still decide the list.
+    view.press(KeyCode::Char('s'));
+    assert_eq!(view.app.listing, Listing::Deals);
+    view.idle().await;
+    let results = view.app.results.as_ref().unwrap();
+    assert!(!results.rows.is_empty());
+    assert!(results.rows.iter().all(|row| row.deal.to.system == 2));
+    assert!(view.app.is_covered(&favorite));
+    assert_eq!(
+        view.app.favorites.first(),
+        Some(&saved),
+        "found again, not gone"
+    );
+    view.press(KeyCode::Char('M'));
+    assert_eq!(
+        view.app.selected_row().unwrap().deal.profit,
+        row.deal.profit
+    );
+    // r again re-checks its items, as in the list.
+    let before = view.requests();
+    view.press(KeyCode::Char('r'));
+    assert_eq!(view.app.job, Some(Job::Recheck));
+    view.idle().await;
+    let asked = orders_asked(&view, before);
+    assert_eq!(asked.len(), 4, "{asked:?}");
+    assert!(asked.iter().all(|it| it.contains("type_id")), "{asked:?}");
+    // A scan of other places forgets what was fetched for it.
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::To, "S3");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(!view.app.is_covered(&favorite));
+}
+
+#[tokio::test]
+async fn r_strikes_a_favorite_out_where_no_deal_is_left_and_keeps_that() {
+    let mut view = View::new("favorite_fetch_gone").await;
+    uncovered(&mut view, &[]).await;
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state
+            .orders
+            .retain(|(_, order)| !(order.is_buy_order && order.system_id == 4));
+    });
+    let figures = view.app.favorites.first().unwrap().figures;
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let favorite = view.app.favorites.first().unwrap().clone();
+    assert!(favorite.gone);
+    assert_eq!(favorite.figures, figures, "the last seen");
+    assert!(view.app.is_covered(&favorite));
+    assert_eq!(kept(&view).favorites.first(), Some(&favorite));
+    let said = view.status();
+    assert!(
+        said.starts_with("Fetched 1 region book for Station 60000001 to Station 60000004. "),
+        "{said}"
+    );
+    // The row is the deal from before, to show what it was.
+    assert!(view.app.selected_row().unwrap().has_deal());
+}
+
+#[tokio::test]
+async fn r_on_a_favorite_fetches_the_sell_orders_a_bid_filter_compares_with() {
+    let mut view = View::new("favorite_fetch_asks").await;
+    view.market.change(|state| {
+        state.orders.push((2, order(31, Side::Sell, 1, 4, 21.0, 5)));
+    });
+    uncovered(&mut view, &[]).await;
+    view.press(KeyCode::Char('v'));
+    view.fill(Field::MaxSpread, "10");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    view.press(KeyCode::Char('M'));
+    let before = view.requests();
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    assert_eq!(
+        orders_asked(&view, before),
+        [
+            "/markets/2/orders/?order_type=buy&page=1",
+            "/markets/2/orders/?order_type=sell&page=1"
+        ]
+    );
+    // Within 10% of 21 only T1 at 20 is left.
+    assert_eq!(view.app.selected_row().unwrap().items, ["T1"]);
+}
+
+#[tokio::test]
+async fn taking_the_mark_off_forgets_the_pair_and_r_answers_from_the_books_in_memory() {
+    let mut view = View::new("favorite_forget").await;
+    uncovered(&mut view, &[]).await;
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let fetched_for = |view: &View| {
+        let data = view.session.data.as_ref().unwrap();
+        data.read().unwrap().fetched_for.clone()
+    };
+    let favorite = view.app.favorites.first().unwrap().clone();
+    assert_eq!(
+        fetched_for(&view),
+        BTreeSet::from([(favorite.from, favorite.to)])
+    );
+    view.press(KeyCode::Char('m'));
+    assert!(view.app.favorites.is_empty() && view.app.answers.is_empty());
+    assert!(fetched_for(&view).is_empty());
+    // Kept again, as after a restart: its books are in memory, but nothing asked r for it.
+    assert!(view.app.favorites.mark(favorite.clone()));
+    view.press(KeyCode::Char('s'));
+    view.idle().await;
+    assert!(!view.app.is_covered(&favorite));
+    view.press(KeyCode::Char('M'));
+    let before = view.requests();
+    view.press(KeyCode::Char('r'));
+    assert_eq!(
+        view.status(),
+        "Finding the deal for Station 60000001 to Station 60000004 in memory"
+    );
+    view.idle().await;
+    assert_eq!(orders_asked(&view, before), Vec::<String>::new());
+    assert!(view.app.is_covered(&favorite));
+    assert!(view.app.selected_row().unwrap().has_deal());
+    let said = view.status();
+    assert!(
+        said.starts_with("The books for Station 60000001 to Station 60000004 were in memory. "),
+        "{said}"
+    );
+}
+
+#[tokio::test]
+async fn m_marks_nothing_while_a_scan_of_other_places_runs() {
+    let mut view = View::with_deals("favorite_mark_scan").await;
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::To, "S2");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Scan));
+    // The deals of the scan before are still in the list, but its progress is on screen.
+    assert!(view.app.selected_row().is_some());
+    view.press(KeyCode::Char('m'));
+    view.idle().await;
+    assert!(view.app.favorites.is_empty());
+    assert!(view.app.answers.is_empty());
+}
+
+#[tokio::test]
+async fn a_bid_filter_set_after_r_leaves_the_favorite_uncovered_until_r_fetches_its_asks() {
+    let mut view = View::new("favorite_fetch_asks_later").await;
+    view.market.change(|state| {
+        state.orders.push((2, order(31, Side::Sell, 1, 4, 21.0, 5)));
+    });
+    uncovered(&mut view, &[]).await;
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let favorite = view.app.favorites.first().unwrap().clone();
+    assert!(view.app.is_covered(&favorite) && !favorite.gone);
+    // A bid filter that compares with the sell orders of region 2, which are not in memory.
+    view.press(KeyCode::Char('v'));
+    view.fill(Field::MaxSpread, "10");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert_eq!(
+        view.app.favorites.first(),
+        Some(&favorite),
+        "not struck out"
+    );
+    assert_eq!(kept(&view).favorites.first(), Some(&favorite));
+    assert!(!view.app.is_covered(&favorite));
+    // r fetches only what it lacks now.
+    view.press(KeyCode::Char('M'));
+    let before = view.requests();
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    assert_eq!(
+        orders_asked(&view, before),
+        ["/markets/2/orders/?order_type=sell&page=1"]
+    );
+    assert!(view.app.is_covered(&favorite));
+    assert_eq!(view.app.selected_row().unwrap().items, ["T1"]);
+    assert!(!view.app.favorites.first().unwrap().gone);
+}
+
+#[tokio::test]
+async fn a_failed_book_leaves_the_favorite_as_it_was() {
+    let mut view = View::new("favorite_fetch_failed").await;
+    uncovered(&mut view, &[]).await;
+    view.market
+        .change(|state| state.refused.push("/markets/2/orders/?order_type=buy"));
+    let before = view.app.favorites.first().unwrap().clone();
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let said = view.status();
+    assert!(
+        said.starts_with(
+            "Fetched 0 of 1 region book for Station 60000001 to Station 60000004, see w. "
+        ),
+        "{said}"
+    );
+    assert_eq!(view.app.favorites.first(), Some(&before));
+    assert!(!view.app.is_covered(&before));
+    assert!(
+        view.app
+            .log
+            .iter()
+            .any(|line| line.contains("could not be fetched in full"))
+    );
+}
+
+#[tokio::test]
+async fn esc_stops_the_fetch_for_a_favorite() {
+    let mut view = View::new("favorite_fetch_stopped").await;
+    uncovered(&mut view, &[]).await;
+    let before = view.app.favorites.first().unwrap().clone();
+    view.market.change(|state| {
+        state.delay = Duration::from_millis(300);
+        state.modified = Some(TAKEN + 300);
+    });
+    view.press(KeyCode::Char('r'));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(view.app.job, Some(Job::Favorite));
+    view.press(KeyCode::Esc);
+    assert_eq!(view.app.job, None);
+    assert_eq!(view.status(), "Stopped");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    view.session.receive(&mut view.app, &mut view.receiver);
+    assert_eq!(view.app.job, None);
+    assert_eq!(view.app.favorites.first(), Some(&before));
+    assert!(!view.app.is_covered(&before));
+    assert_eq!(view.app.listing, Listing::Favorites);
+}
+
+#[tokio::test]
+async fn r_fetches_nothing_where_the_search_does_not_allow_the_way() {
+    let mut view = View::new("favorite_fetch_jumps").await;
+    uncovered(&mut view, &[(Field::MaxJumps, "1")]).await;
+    let before = view.requests();
+    view.press(KeyCode::Char('r'));
+    assert_eq!(view.app.job, None);
+    let (said, problem) = view.app.status.clone().unwrap();
+    assert_eq!(
+        said,
+        "The route security, jumps, or structures of the search do not allow the way for Station \
+         60000001 to Station 60000004. f changes them"
+    );
+    assert!(problem);
+    assert_eq!(view.requests(), before);
+}
+
+#[tokio::test]
+async fn r_on_a_covered_favorite_rechecks_it_as_in_the_list() {
+    let mut view = View::with_deals("favorite_recheck").await;
+    view.press(KeyCode::Char('m'));
+    view.press(KeyCode::Char('M'));
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders[0].1.price = 12.0;
+    });
+    let before = view.requests();
+    view.press(KeyCode::Char('r'));
+    assert_eq!(view.app.job, Some(Job::Recheck));
+    view.idle().await;
+    let asked = orders_asked(&view, before);
+    assert!(asked.iter().all(|it| it.contains("type_id")), "{asked:?}");
+    let row = view.app.selected_row().unwrap().clone();
+    assert_eq!(row.checked.as_ref().unwrap().state, State::Changed);
+    // Only the price of T1 rose.
+    assert!(
+        view.status().contains("1 item changed"),
+        "{}",
+        view.status()
+    );
+    // The list's row of the same pair has it too, and the favorite its figures, kept.
+    assert_eq!(view.app.results.as_ref().unwrap().rows[0], row);
+    let favorite = view.app.favorites.first().unwrap().clone();
+    assert_eq!(favorite.figures.profit, row.deal.profit);
+    assert_eq!(kept(&view).favorites.first(), Some(&favorite));
+}
+
+#[tokio::test]
+async fn names_that_arrive_replace_the_place_holders_of_a_favorite_and_are_kept() {
+    let mut view = View::new("favorite_names").await;
+    // Marked from a list whose names were not known, which gave a system and an ID.
+    let deal = crate::tui::test_support::row(0).deal;
+    let names = ("S1 (station 60000001)", "S4 (station 60000004)");
+    view.app
+        .favorites
+        .mark(favorite_between(&deal, 1, 4, names));
+    view.fill(Field::From, "S1");
+    view.fill(Field::To, "S4");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    view.until(|app| {
+        app.selected_row()
+            .is_some_and(|it| it.from.starts_with("Station"))
+    })
+    .await;
+    let favorite = view.app.favorites.first().unwrap();
+    assert_eq!(favorite.from_name, "Station 60000001");
+    assert_eq!(favorite.to_name, "Station 60000004");
+    assert_eq!(kept(&view).favorites.first(), Some(favorite), "and kept");
+}
+
+#[tokio::test]
+async fn a_favorite_that_cannot_be_kept_is_said_in_the_log() {
+    let mut view = View::with_deals("favorite_unsaved").await;
+    // A file where the directory of the settings should be.
+    let config = view.dir.join("config");
+    std::fs::remove_dir_all(&config).unwrap();
+    std::fs::write(&config, "in the way").unwrap();
+    view.press(KeyCode::Char('m'));
+    assert_eq!(view.app.favorites.len(), 1, "it is marked for the session");
+    let log = view.app.log.back().unwrap();
+    assert!(
+        log.starts_with("The favorites could not be saved: "),
+        "{log}"
+    );
 }

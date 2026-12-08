@@ -25,6 +25,21 @@ pub(in crate::tui) const KEYS: &[(&str, &str)] = &[
          b again, while From and To are still what it set, puts the earlier ones back",
     ),
     (
+        "m",
+        "mark the selected deal's two stations as a favorite, or take the mark off. A + before a \
+         deal says they are marked. They are kept between runs",
+    ),
+    (
+        "M",
+        "the favorites in place of this list, and M again comes back: a row each, in their order, \
+         with the deal the last search found between its two stations, struck out in red where it \
+         found none, until it is removed. One the last search did not cover is marked ? and keeps \
+         what was seen last; r fetches the books it lacks and finds its deal. There, Tab, e, r, c, \
+         C, /, n, N and the moves do as here; m and d remove it; K and J move it up and down; Enter \
+         selects its deal in this list where it has one; f, v, u, s, S, F, b and i come back to \
+         this list and do what they do here",
+    ),
+    (
         "i",
         "fetch only the items of interest of the hold, each alone or its whole region where that \
          costs fewer tokens, and search again in memory",
@@ -39,7 +54,7 @@ pub(in crate::tui) const KEYS: &[(&str, &str)] = &[
         "send the name of the selected deal's source station to the clipboard, and C that of its \
          destination",
     ),
-    ("Esc", "stop a scan, a re-check, or i"),
+    ("Esc", "stop a scan, a re-check, i, or r on a favorite"),
     ("/", "look for a station, system, or item"),
     (
         "s",
@@ -72,7 +87,8 @@ pub(super) fn listed(page: bool) -> impl Iterator<Item = &'static (&'static str,
 
 const MARKS: &str = "Before a deal, after a re-check: = nothing changed, ~ nothing changed in the items that could \
      be re-checked and some could not, * it changed, - it no longer meets the minimums, f it is still profitable and your filters leave it out, x it is gone, ! nothing could be fetched. f and x \
-     stay until a re-check can fetch something.";
+     stay until a re-check can fetch something. A + after that mark says the deal's two stations are a favorite. \
+     In the favorites, ? in its place says the last search did not cover the favorite's two stations.";
 
 const COLUMNS: &str = "sec is the lowest security of the route, its ends included. age is that of the oldest orders \
      a deal uses. A cargo is filled greedily, so it is not guaranteed to be the best mix.";
@@ -139,14 +155,20 @@ fn popup(
         ),
         false => format!(" {title} "),
     };
-    let block = Block::bordered().title(title);
-    let inner = block.inner(area);
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
+    let inner = window(frame, area, title);
     paragraph(
         frame,
         inner,
         lines.into_iter().skip(scroll).take(visible).collect(),
     );
     (rows, visible)
+}
+
+/// Clears `area` and draws a frame with `title` in it, and returns the room inside the frame.
+pub(super) fn window(frame: &mut Frame, area: Rect, title: String) -> Rect {
+    let block = Block::bordered().title(title);
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    inner
 }

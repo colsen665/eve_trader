@@ -2,7 +2,7 @@
 
 use crate::options::{Field, Mistake, Options, Settings};
 use crate::static_data::StaticData;
-use crate::text_store::TextStore;
+use crate::text_store::{TextStore, read_object};
 use std::io;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
@@ -36,14 +36,10 @@ pub fn load_from(store: &dyn TextStore, statics: &StaticData) -> Saved {
         settings: Settings::default(),
         note: Some(format!("The saved settings are not used: {reason}")),
     };
-    let text = match store.get(FILE) {
-        Ok(Some(text)) => text,
+    let values = match read_object(store, FILE) {
+        Ok(Some(values)) => values,
         Ok(None) => return Saved::default(),
-        Err(error) => return ignored(error.to_string()),
-    };
-    let values: serde_json::Map<String, serde_json::Value> = match serde_json::from_str(&text) {
-        Ok(values) => values,
-        Err(error) => return ignored(format!("{FILE} is damaged, {error}")),
+        Err(reason) => return ignored(reason),
     };
     let mut settings = Settings::default();
     let mut dropped = Vec::new();

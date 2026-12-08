@@ -1,7 +1,10 @@
 use super::*;
+use crate::favorites::Figures;
 use crate::tui::keys::KeyEventState;
-use crate::tui::row::State;
-use crate::tui::test_support::{app, checked, control, key, letter, results, row, settings};
+use crate::tui::row::{Answer, State};
+use crate::tui::test_support::{
+    NOW, app, checked, control, favorite, key, letter, results, row, settings, with_favorites,
+};
 
 fn press(app: &mut App, letters: &str) -> Vec<Action> {
     letters
@@ -43,6 +46,10 @@ fn control_c_quits_everywhere() {
         view.overlay = overlay;
         assert_eq!(view.on_key(control('c')), Action::Quit);
     }
+    view.overlay = Overlay::None;
+    view.on_key(letter('M'));
+    assert_eq!(view.listing, Listing::Favorites);
+    assert_eq!(view.on_key(control('c')), Action::Quit);
     for job in [Job::Scan, Job::Extend, Job::Search, Job::Recheck] {
         let mut view = app(3);
         view.started(job, String::new(), 4);
@@ -383,7 +390,7 @@ fn a_recheck_changes_its_own_row_wherever_the_selection_is() {
     press(&mut app, "jjj");
     let mut changed = row(1);
     changed.deal.profit = 1.0;
-    app.rechecked(1, changed.clone(), "Re-checked".to_string(), true);
+    app.rechecked(changed.clone(), "Re-checked".to_string(), true);
     let rows = &app.results.as_ref().unwrap().rows;
     assert_eq!(rows[1], changed);
     assert!((0..5).filter(|it| *it != 1).all(|it| rows[it] == row(it)));
@@ -631,7 +638,7 @@ fn an_order_window_closes_when_its_deal_is_replaced_and_no_other_popup_does() {
     let closed = |said: &str| format!("Order window closed. {said}");
     let finish = |view: &mut App| view.finished(results(4), "found".to_string());
     let recheck = |view: &mut App, index| {
-        view.rechecked(index, row(index), "checked".to_string(), true);
+        view.rechecked(row(index), "checked".to_string(), true);
     };
     let mut view = app(3);
     press(&mut view, "e");
@@ -763,4 +770,493 @@ fn b_asks_for_both_ways_from_either_pane_and_is_refused_while_a_job_runs() {
         assert_eq!(press(&mut view, "b"), [], "{job:?}");
         assert_eq!(view.status, Some((why.to_string(), true)), "{job:?}");
     }
+}
+
+/// The ranks of the deals the favorites are of, in order.
+fn ranks(view: &App) -> Vec<usize> {
+    let rank = |found: &Favorite| {
+        let of = |rank: &usize| favorite(*rank).is_pair(found.from.location, found.to.location);
+        (0..6).find(of).unwrap()
+    };
+    view.favorites.iter().map(rank).collect()
+}
+
+/// The ranks of the favorites and the position selected among them.
+fn listed(view: &App) -> (Vec<usize>, usize) {
+    assert_eq!(view.listing, Listing::Favorites);
+    (ranks(view), view.selected)
+}
+
+/// The view of [`with_favorites`] with the favorites shown.
+fn favorites_of(ranks: &[usize]) -> App {
+    let mut view = with_favorites(ranks);
+    assert_eq!(press(&mut view, "M"), []);
+    view
+}
+
+#[test]
+fn m_marks_the_selected_deals_pair_and_takes_the_mark_off() {
+    let mut view = app(3);
+    assert_eq!(press(&mut view, "m"), [Action::Mark]);
+    assert!(view.mark(NOW));
+    let kept = view.favorites.first().unwrap();
+    let row = view.selected_row().unwrap();
+    assert_eq!((kept.from, kept.to), (row.deal.from, row.deal.to));
+    assert_eq!(kept.from_name, row.from);
+    assert_eq!(kept.figures.profit, row.deal.profit);
+    assert_eq!(kept.figures.seen, row.deal.as_of.unwrap());
+    assert!(!kept.gone);
+    // Its row in the favorites is the deal's, which the search on screen answers for.
+    let answer = view.answers.get(&row.pair()).unwrap();
+    assert_eq!((&answer.row, answer.covered), (row, true));
+    let said = view.status.clone().unwrap();
+    assert!(
+        said.0.starts_with("Marked as a favorite: From0 VIII"),
+        "{said:?}"
+    );
+    // Another deal is a second favorite, after the first.
+    press(&mut view, "j");
+    view.mark(NOW);
+    assert_eq!(ranks(&view), [0, 1]);
+    // The first again takes its mark off, and only its.
+    press(&mut view, "k");
+    assert_eq!(press(&mut view, "m"), [Action::Mark]);
+    view.mark(NOW);
+    assert_eq!(ranks(&view), [1]);
+    assert_eq!(view.answers.len(), 1, "its row goes");
+    assert!(
+        view.status
+            .unwrap()
+            .0
+            .starts_with("Took the mark off: From0")
+    );
+}
+
+#[test]
+fn a_deal_without_a_time_is_marked_with_the_time_it_is_given() {
+    let mut view = app(1);
+    view.results.as_mut().unwrap().rows[0].deal.as_of = None;
+    view.mark(NOW + 5);
+    assert_eq!(view.favorites.first().unwrap().figures.seen, NOW + 5);
+}
+
+#[test]
+fn m_marks_while_a_job_runs_and_says_when_there_is_no_deal() {
+    // It starts no search and moves no row, so a job does not stand in its way.
+    for job in [Job::Search, Job::Recheck, Job::Interest, Job::Favorite] {
+        let mut view = app(3);
+        view.started(job, "Running".to_string(), 4);
+        assert_eq!(press(&mut view, "m"), [Action::Mark], "{job:?}");
+        view.mark(NOW);
+        assert_eq!(view.favorites.len(), 1, "{job:?}");
+        // The favorites are shown too, and the list again.
+        press(&mut view, "M");
+        assert_eq!(view.listing, Listing::Favorites, "{job:?}");
+        press(&mut view, "M");
+        assert_eq!(view.listing, Listing::Deals, "{job:?}");
+    }
+    // A scan shows its progress only, where no deal can be selected.
+    let mut scanning = app(3);
+    scanning.started(Job::Scan, "Scanning".to_string(), 4);
+    assert_eq!(press(&mut scanning, "mM"), []);
+    assert_eq!(scanning.listing, Listing::Deals);
+    let mut empty = app(0);
+    assert_eq!(press(&mut empty, "m"), []);
+    assert_eq!(
+        empty.status,
+        Some(("There is no deal to mark".to_string(), true))
+    );
+    assert!(!empty.mark(NOW));
+    // Before a first search, M is a letter of the opening form.
+    let mut opening = App::new(settings("60k"));
+    press(&mut opening, "M");
+    assert_eq!(opening.listing, Listing::Deals);
+}
+
+#[test]
+fn m_shows_the_favorites_in_their_order_and_goes_back_where_each_list_was() {
+    let mut view = with_favorites(&[2, 0, 4]);
+    press(&mut view, "jjj");
+    assert_eq!(press(&mut view, "M"), []);
+    assert_eq!(listed(&view), (vec![2, 0, 4], 0));
+    assert_eq!(view.count(), 3);
+    // One row each, in their order, with the deal found between its two stations.
+    for (position, rank) in [2, 0, 4].into_iter().enumerate() {
+        assert_eq!(view.row_at(position), Some(&row(rank)));
+    }
+    assert_eq!(view.row_at(3), None);
+    assert_eq!(
+        view.selected_index(),
+        None,
+        "not a place of the search's list"
+    );
+    assert!(
+        view.selected_favorite()
+            .unwrap()
+            .is_pair(60_000_002, 60_001_002)
+    );
+    press(&mut view, "j");
+    assert_eq!(selected(&view), "From0");
+    assert_eq!(press(&mut view, "M"), []);
+    assert_eq!(view.listing, Listing::Deals);
+    assert_eq!((view.selected, selected(&view)), (3, "From3"));
+    assert_eq!(view.selected_favorite(), None);
+    press(&mut view, "M");
+    assert_eq!(listed(&view), (vec![2, 0, 4], 1));
+}
+
+#[test]
+fn a_favorite_with_no_row_yet_has_the_row_of_its_figures() {
+    let mut view = app(3);
+    // As read from the file, before a search answered for it.
+    let mut kept = favorite(5);
+    kept.to.location += 7;
+    view.favorites.mark(kept.clone());
+    press(&mut view, "M");
+    let shown = view.selected_row().unwrap();
+    assert!(!shown.has_deal());
+    assert_eq!(shown.deal.profit, kept.figures.profit);
+    assert_eq!(shown.deal.as_of, Some(kept.figures.seen));
+    assert_eq!(
+        (shown.from.as_str(), shown.to.as_str()),
+        ("Source5", "Sink5")
+    );
+    assert!(shown.from_named && shown.to_named);
+    assert!(!view.is_covered(&kept));
+    // A name kept as the system and the ID is not a name, which c does not send.
+    let mut unnamed = favorite(4);
+    unnamed.from_name = format!("S4 (station {})", unnamed.from.location);
+    view.favorites.mark(unnamed);
+    press(&mut view, "MMj");
+    let shown = view.selected_row().unwrap();
+    assert!(!shown.from_named && shown.to_named);
+}
+
+#[test]
+fn the_favorites_move_remove_and_reorder_and_ask_to_keep_each_change() {
+    let mut view = favorites_of(&[2, 0, 4]);
+    press(&mut view, "j");
+    assert_eq!(listed(&view), (vec![2, 0, 4], 1));
+    // The selection stays inside the list.
+    press(&mut view, "jjjj");
+    assert_eq!(view.selected, 2);
+    press(&mut view, "kkkkk");
+    assert_eq!(view.selected, 0);
+    view.on_key(key(KeyCode::End));
+    assert_eq!(view.selected, 2);
+    view.on_key(key(KeyCode::Home));
+    assert_eq!(view.selected, 0);
+    // J moves a favorite down and the selection with it; K up.
+    assert_eq!(press(&mut view, "J"), [Action::SaveFavorites]);
+    assert_eq!(listed(&view), (vec![0, 2, 4], 1));
+    assert_eq!(selected(&view), "From2", "its row moves with it");
+    assert_eq!(press(&mut view, "J"), [Action::SaveFavorites]);
+    assert_eq!(listed(&view), (vec![0, 4, 2], 2));
+    assert_eq!(press(&mut view, "J"), [], "the last stays last");
+    assert_eq!(listed(&view), (vec![0, 4, 2], 2));
+    assert_eq!(press(&mut view, "K"), [Action::SaveFavorites]);
+    assert_eq!(listed(&view), (vec![0, 2, 4], 1));
+    press(&mut view, "K");
+    assert_eq!(press(&mut view, "K"), [], "the first stays first");
+    assert_eq!(listed(&view), (vec![2, 0, 4], 0));
+    // d removes the selected one, and the selection stays on the list.
+    press(&mut view, "j");
+    assert_eq!(press(&mut view, "d"), [Action::SaveFavorites]);
+    assert_eq!(listed(&view), (vec![2, 4], 1));
+    let said = view.status.clone().unwrap().0;
+    assert_eq!(said, "Removed from the favorites: Source0 to Sink0");
+    // m takes the mark off: its row goes.
+    assert_eq!(press(&mut view, "m"), [Action::SaveFavorites]);
+    assert_eq!(listed(&view), (vec![2], 0));
+    let said = view.status.clone().unwrap().0;
+    assert_eq!(said, "Took the mark off: Source4 to Sink4");
+    assert_eq!(press(&mut view, "d"), [Action::SaveFavorites]);
+    assert_eq!(press(&mut view, "dJKm"), [], "nothing to remove or move");
+    assert!(view.favorites.is_empty());
+    assert!(view.answers.is_empty(), "the rows go with them");
+    assert_eq!(view.listing, Listing::Favorites);
+    assert_eq!(view.status.unwrap().0, "There is no favorite to remove");
+}
+
+#[test]
+fn the_deal_keys_work_on_a_favorites_row_as_on_a_deals() {
+    let (from, to) = (Action::SendName(End::From), Action::SendName(End::To));
+    let mut view = favorites_of(&[3, 1]);
+    press(&mut view, "j");
+    assert_eq!(press(&mut view, "cC"), [from, to]);
+    assert_eq!(press(&mut view, "r"), [Action::Recheck]);
+    // Tab goes to its details and back.
+    view.on_key(key(KeyCode::Tab));
+    assert_eq!(view.focus, Pane::Details);
+    assert_eq!(press(&mut view, "cC"), [from, to]);
+    view.on_key(key(KeyCode::BackTab));
+    assert_eq!(view.focus, Pane::Deals);
+    // e opens the order of its deal.
+    press(&mut view, "e");
+    assert_eq!(view.overlay, Overlay::Order(None));
+    assert_eq!(selected(&view), "From1");
+    view.on_key(key(KeyCode::Esc));
+    // / looks among the favorites, and n and N go round them.
+    view.on_key(letter('/'));
+    for it in "from".chars() {
+        view.on_key(letter(it));
+    }
+    view.on_key(key(KeyCode::Enter));
+    assert_eq!(view.status.clone().unwrap().0, "Match 2 of 2 for 'from'");
+    press(&mut view, "n");
+    assert_eq!((view.selected, selected(&view)), (0, "From3"));
+    press(&mut view, "N");
+    assert_eq!((view.selected, selected(&view)), (1, "From1"));
+    assert_eq!(
+        view.listing,
+        Listing::Favorites,
+        "all of it in the favorites"
+    );
+    // q, ? and w do as in the list.
+    assert_eq!(press(&mut view, "q"), [Action::Quit]);
+    press(&mut view, "?");
+    assert_eq!(view.overlay, Overlay::Help);
+    view.on_key(key(KeyCode::Esc));
+    press(&mut view, "w");
+    assert_eq!(view.overlay, Overlay::Warnings);
+}
+
+#[test]
+fn a_favorite_that_is_gone_or_has_no_deal_has_no_order() {
+    let mut view = favorites_of(&[1]);
+    view.favorites.edit(0).gone = true;
+    press(&mut view, "e");
+    assert_eq!(view.overlay, Overlay::None);
+    let said = view.status.clone().unwrap();
+    assert_eq!(
+        said,
+        (
+            "Not exported: the last search found it gone, and its figures are from before"
+                .to_string(),
+            true
+        )
+    );
+    let mut figures = with_favorites(&[]);
+    figures.favorites.mark(favorite(4));
+    press(&mut figures, "Me");
+    assert_eq!(figures.overlay, Overlay::None);
+    let said = figures.status.unwrap().0;
+    assert_eq!(
+        said,
+        "No deal between these two stations is in memory. r fetches what it lacks"
+    );
+}
+
+#[test]
+fn the_keys_that_change_the_search_go_back_to_the_list_and_act_there() {
+    let in_list = |letter: char| {
+        let mut view = app(6);
+        let actions = press(&mut view, &letter.to_string());
+        (
+            actions,
+            view.form.as_ref().map(|form| form.kind),
+            view.reversed,
+        )
+    };
+    for letter in ['f', 'v', 'u', 's', 'S', 'F', 'b', 'i'] {
+        let mut view = favorites_of(&[2, 0]);
+        let actions = press(&mut view, &letter.to_string());
+        assert_eq!(view.listing, Listing::Deals, "{letter}");
+        let done = (
+            actions,
+            view.form.as_ref().map(|form| form.kind),
+            view.reversed,
+        );
+        assert_eq!(done, in_list(letter), "{letter}");
+    }
+    // While a job runs, those that it refuses are refused there.
+    let mut view = favorites_of(&[2]);
+    view.started(Job::Recheck, "Running".to_string(), 4);
+    assert_eq!(press(&mut view, "u"), []);
+    assert_eq!(view.listing, Listing::Deals);
+    assert_eq!(
+        view.status,
+        Some(("A re-check is running. Esc stops it".to_string(), true))
+    );
+}
+
+#[test]
+fn esc_stops_a_fetch_in_the_favorites_and_does_nothing_else() {
+    for job in [Job::Recheck, Job::Interest, Job::Favorite] {
+        let mut view = favorites_of(&[2]);
+        view.started(job, "Running".to_string(), 4);
+        assert_eq!(view.on_key(key(KeyCode::Esc)), Action::Cancel, "{job:?}");
+        assert_eq!(press(&mut view, "r"), [], "{job:?}");
+    }
+    let mut view = favorites_of(&[2, 0]);
+    press(&mut view, "j");
+    assert_eq!(view.on_key(key(KeyCode::Esc)), Action::None);
+    assert_eq!(listed(&view), (vec![2, 0], 1));
+    let mut fetching = favorites_of(&[2]);
+    fetching.started(Job::Favorite, "Fetching".to_string(), 2);
+    assert_eq!(press(&mut fetching, "r"), []);
+    assert_eq!(
+        fetching.status.unwrap().0,
+        "The books of a favorite are being fetched. Esc stops it"
+    );
+}
+
+#[test]
+fn enter_selects_the_favorites_deal_in_the_list() {
+    let mut view = favorites_of(&[4, 1]);
+    view.focus = Pane::Details;
+    assert_eq!(view.on_key(key(KeyCode::Enter)), Action::None);
+    assert_eq!(view.listing, Listing::Deals);
+    assert_eq!((view.selected, view.focus), (4, Pane::Deals));
+    assert_eq!(selected(&view), "From4");
+    let said = view.status.clone().unwrap();
+    assert_eq!(said.0, "Selected the deal for Source4 to Sink4");
+    // With the list turned round, the favorite's own deal is selected.
+    press(&mut view, "SMj");
+    view.on_key(key(KeyCode::Enter));
+    assert_eq!(selected(&view), "From1");
+    assert_eq!(view.selected, 4, "the fifth of a list that is turned round");
+}
+
+#[test]
+fn a_favorite_the_list_does_not_have_stays_selected_and_says_so() {
+    let mut view = with_favorites(&[1]);
+    // A pair that is not among the six deals.
+    let mut other = favorite(1);
+    other.to.location += 5_000;
+    other.to_name = "Elsewhere".to_string();
+    assert!(view.favorites.mark(other));
+    view.selected = 3;
+    press(&mut view, "Mj");
+    view.on_key(key(KeyCode::Enter));
+    assert_eq!((view.listing, view.selected), (Listing::Favorites, 1));
+    let (said, problem) = view.status.clone().unwrap();
+    assert!(problem);
+    assert_eq!(
+        said,
+        "The search's list has no deal for Source1 to Elsewhere"
+    );
+    press(&mut view, "M");
+    assert_eq!(view.selected, 3, "the list as it was");
+    // Enter with no favorite does nothing.
+    let mut none = favorites_of(&[]);
+    none.on_key(key(KeyCode::Enter));
+    assert_eq!(none.listing, Listing::Favorites);
+}
+
+#[test]
+fn a_control_character_in_a_favorites_name_does_not_reach_what_the_footer_says() {
+    let mut view = with_favorites(&[0, 1]);
+    for number in 0..2 {
+        let name = format!("Evil\u{1b}[2J{number}\u{7}");
+        let favorite = view.favorites.edit(number);
+        (favorite.from_name, favorite.to_name) = (name.clone(), name);
+        // A pair the list does not have, so that Enter says its names.
+        favorite.to.location += 9_000;
+    }
+    press(&mut view, "M");
+    view.on_key(key(KeyCode::Enter));
+    let said = view.status.clone().unwrap().0;
+    assert!(!said.chars().any(char::is_control), "{said:?}");
+    assert!(said.contains("Evil\u{fffd}[2J0\u{fffd}"), "{said:?}");
+    press(&mut view, "d");
+    let said = view.status.unwrap().0;
+    assert!(!said.chars().any(char::is_control), "{said:?}");
+    assert!(said.contains("Evil\u{fffd}[2J0\u{fffd}"), "{said:?}");
+}
+
+#[test]
+fn a_chord_with_ctrl_does_nothing_in_the_favorites() {
+    // Ctrl-D does not remove, Ctrl-K and Ctrl-J do not move, and none is kept.
+    for letter in ['d', 'm', 'k', 'j', 'K', 'J', 'M'] {
+        let mut view = favorites_of(&[1, 3]);
+        press(&mut view, "j");
+        assert_eq!(view.on_key(control(letter)), Action::None, "{letter}");
+        assert_eq!(listed(&view), (vec![1, 3], 1), "{letter}");
+    }
+}
+
+#[test]
+fn a_favorite_without_a_name_is_said_by_its_system_and_id() {
+    let mut view = with_favorites(&[0]);
+    view.favorites.edit(0).from_name.clear();
+    view.favorites.edit(0).to.location += 9_000;
+    press(&mut view, "M");
+    view.on_key(key(KeyCode::Enter));
+    let said = view.status.unwrap().0;
+    assert_eq!(
+        said,
+        "The search's list has no deal for system 0 (station 60000000) to Sink0"
+    );
+}
+
+#[test]
+fn a_recheck_gives_its_favorite_the_row_and_the_figures_it_found() {
+    let mut view = favorites_of(&[2, 0]);
+    view.started(Job::Recheck, String::new(), 4);
+    let mut changed = row(0);
+    changed.deal.profit = 7e6;
+    changed.checked = Some(checked(State::Changed));
+    let row_of = |view: &App, pair| view.answers.get(&pair).map(|answer| answer.row.clone());
+    // Its row and figures are replaced, and the row of the same pair in the list.
+    assert!(view.rechecked(changed.clone(), "Re-checked".to_string(), false));
+    assert_eq!(row_of(&view, changed.pair()), Some(changed.clone()));
+    assert_eq!(view.favorites.get(1).unwrap().figures.profit, 7e6);
+    assert_eq!(view.favorites.get(1).unwrap().figures.seen, NOW - 60);
+    assert_eq!(view.results.as_ref().unwrap().rows[0], changed);
+    let mut gone = row(2);
+    gone.checked = Some(checked(State::Gone));
+    assert!(view.rechecked(gone.clone(), String::new(), true));
+    assert_eq!(view.results.as_ref().unwrap().rows[2], gone);
+    assert_eq!(row_of(&view, gone.pair()), Some(gone));
+    assert!(view.favorites.first().unwrap().gone, "as a search finds it");
+    assert!(view.is_covered(&favorite(2)));
+    // Only the row of its own pair is replaced, and a pair that is no favorite is not one.
+    let mut other = row(3);
+    other.checked = Some(checked(State::Same));
+    assert!(!view.rechecked(other.clone(), String::new(), false));
+    let rows = &view.results.as_ref().unwrap().rows;
+    assert_eq!((&rows[3], &rows[4]), (&other, &row(4)));
+    assert!(!view.answers.contains_key(&other.pair()));
+    // Nothing fetched says nothing of the figures.
+    let mut failed = row(2);
+    failed.checked = Some(checked(State::Failed));
+    assert!(!view.rechecked(failed, String::new(), true));
+    assert!(view.favorites.first().unwrap().gone);
+}
+
+#[test]
+fn what_a_search_answers_replaces_the_rows_and_a_row_without_a_deal_keeps_one_with() {
+    let mut view = favorites_of(&[2, 0]);
+    let (two, zero) = (favorite(2), favorite(0));
+    let answer = |covered, row: Row| Answer { row, covered };
+    let figures = |favorite: &Favorite| Row::of_favorite(favorite);
+    let mut better = row(0);
+    better.deal.profit = 99e6;
+    let findings = [Finding {
+        from: zero.from.location,
+        to: zero.to.location,
+        figures: Some(Figures::of(&better.deal, NOW)),
+    }];
+    let answers = vec![
+        // Not covered: the row with a deal from before stays.
+        answer(false, figures(&two)),
+        // Covered with a new deal.
+        answer(true, better.clone()),
+    ];
+    assert!(view.answered(&findings, answers), "zero has new figures");
+    assert_eq!(view.favorites.get(1).unwrap().figures.profit, 99e6);
+    assert!(!view.is_covered(&two));
+    assert!(view.is_covered(&zero));
+    assert_eq!(view.row_at(0), Some(&row(2)));
+    assert_eq!(view.row_at(1), Some(&better));
+    // Covered and gone: the row from before stays to show what it was.
+    let answers = vec![answer(true, figures(&zero))];
+    assert!(!view.answered(&[], answers));
+    assert_eq!(view.row_at(1), Some(&better));
+    // A pair that is no longer a favorite gets no row.
+    view.favorites.remove(1);
+    view.answers.remove(&better.pair());
+    assert!(!view.answered(&[], vec![answer(true, better.clone())]));
+    assert!(!view.answers.contains_key(&better.pair()));
 }

@@ -939,6 +939,42 @@ async fn the_report_says_of_another_place_that_its_tax_is_its_own() {
 }
 
 #[tokio::test]
+async fn the_report_cleans_the_names_of_places_of_control_characters() {
+    let market = TestMarket::start().await;
+    let (engine, data) = half_tax(&market, &FOR_GOOD).await;
+    let held = data.read().unwrap();
+    let found = engine.search(&held, &taxed(), TAKEN);
+    let store = Arc::new(crate::text_store::MemoryTextStore::default());
+    let name = "S\u{1b}[2J\u{9b}1";
+    let file = format!(
+        r#"{{"{}":{}}}"#,
+        found.deals[0].from.location,
+        serde_json::json!(name)
+    );
+    crate::text_store::TextStore::set(&*store, "station_names.json", &file).unwrap();
+    let names = crate::names::StationNames::load_from(store);
+    let options = crate::options::Options {
+        query: held.query.clone(),
+        params: taxed(),
+    };
+    let text = crate::report::Report {
+        found: &found,
+        options: &options,
+        books: &held.books,
+        statics: &engine.statics,
+        graph: &engine.graph,
+        names: &names,
+        now: TAKEN,
+    }
+    .text();
+    assert!(text.contains("S\u{fffd}[2J\u{fffd}1"), "{text}");
+    assert!(
+        !text.contains('\u{1b}') && !text.contains('\u{9b}'),
+        "{text}"
+    );
+}
+
+#[tokio::test]
 async fn a_recheck_takes_the_tax_of_the_place() {
     let market = TestMarket::start().await;
     let (engine, data) = half_tax(&market, &FOR_GOOD).await;
@@ -1426,7 +1462,7 @@ async fn items_of_interest_are_fetched_by_type_and_merged_with_the_other_orders(
     let before = market.server.requests().len();
     let mut counts = Vec::new();
     let found = engine
-        .refresh(&data, &refresh, Freshness::Revalidate, |done| {
+        .refresh(&data, &refresh, Freshness::Revalidate, |done, _| {
             counts.push(done)
         })
         .await
@@ -1472,13 +1508,41 @@ async fn the_progress_counts_the_pages_of_books_and_then_the_listings() {
     assert_eq!(refresh.requests(), 3);
     let mut counts = Vec::new();
     let found = engine
-        .refresh(&data, &refresh, Freshness::Revalidate, |done| {
-            counts.push(done)
+        .refresh(&data, &refresh, Freshness::Revalidate, |done, total| {
+            counts.push((done, total))
         })
         .await
         .unwrap();
-    assert_eq!(counts, [1, 2, 3]);
+    // The first pages say that the books have no more, which keeps the total.
+    assert_eq!(counts, [(1, 3), (2, 3), (2, 3), (3, 3)]);
     assert_eq!((found.books, found.listings), (2, 1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_total_of_a_refresh_takes_the_pages_its_first_pages_announce() {
+    let market = TestMarket::start().await;
+    let dir = scratch_dir("engine_refresh_total");
+    let (engine, data) = everything(&market, &dir).await;
+    // Taken for one page, the book has two.
+    market.change(|state| state.mixed.push("/markets/1/orders/?order_type=sell"));
+    let refresh = Refresh {
+        books: vec![(1, Side::Sell, 1)],
+        ..Refresh::default()
+    };
+    let mut counts = Vec::new();
+    engine
+        .refresh(&data, &refresh, Freshness::Revalidate, |done, total| {
+            counts.push((done, total))
+        })
+        .await
+        .unwrap();
+    assert_eq!(counts.first(), Some(&(1, 1)));
+    assert!(counts.len() > 1, "{counts:?}");
+    assert!(
+        counts[1..].iter().all(|(_, total)| *total == 2),
+        "{counts:?}"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1491,7 +1555,7 @@ async fn a_book_of_the_same_age_is_taken() {
     let (refresh, _) = engine.refresh_plan(&data.read().unwrap(), &params(), TAKEN);
     market.change(|state| state.orders[0].1.price = 12.0);
     let found = engine
-        .refresh(&data, &refresh, Freshness::Revalidate, |_| ())
+        .refresh(&data, &refresh, Freshness::Revalidate, |_, _| ())
         .await
         .unwrap();
     assert_eq!((found.books, found.problems), (2, Vec::<String>::new()));
@@ -1550,7 +1614,7 @@ async fn a_whole_book_is_fetched_where_it_costs_fewer_requests() {
     });
     let before = market.server.requests().len();
     let found = engine
-        .refresh(&data, &refresh, Freshness::Revalidate, |_| ())
+        .refresh(&data, &refresh, Freshness::Revalidate, |_, _| ())
         .await
         .unwrap();
     assert_eq!(
@@ -1597,7 +1661,7 @@ async fn a_whole_book_replaces_every_type_and_drops_what_is_gone() {
         state.orders.push((1, order(14, Side::Sell, 4, 2, 3.0, 5)));
     });
     let found = engine
-        .refresh(&data, &refresh, Freshness::Revalidate, |_| ())
+        .refresh(&data, &refresh, Freshness::Revalidate, |_, _| ())
         .await
         .unwrap();
     assert_eq!(found.books, 2);
@@ -1642,7 +1706,7 @@ async fn a_book_that_is_older_failed_or_mixed_replaces_nothing() {
             }
         });
         let found = engine
-            .refresh(&data, &refresh, Freshness::Revalidate, |_| ())
+            .refresh(&data, &refresh, Freshness::Revalidate, |_, _| ())
             .await
             .unwrap();
         let problems = found.problems.join(" ");
@@ -1681,7 +1745,13 @@ async fn only_the_items_of_interest_are_loaded_for_the_report() {
         let before = market.server.requests().len();
         let plan = engine.plan(&query, false).unwrap();
         let (loaded, problems) = engine
-            .load_interest(query.clone(), plan, &refresh, Freshness::Revalidate, |_| ())
+            .load_interest(
+                query.clone(),
+                plan,
+                &refresh,
+                Freshness::Revalidate,
+                |_, _| (),
+            )
             .await
             .unwrap();
         assert!(problems.is_empty(), "{problems:?}");
@@ -1720,7 +1790,7 @@ async fn a_listing_that_fails_for_the_report_is_named() {
     let books: BTreeSet<(i32, Side)> = plan.books.iter().copied().collect();
     let (refresh, _) = engine.interest_plan(&params(), &books, |_, _| None, TAKEN);
     let (loaded, problems) = engine
-        .load_interest(query, plan, &refresh, Freshness::Revalidate, |_| ())
+        .load_interest(query, plan, &refresh, Freshness::Revalidate, |_, _| ())
         .await
         .unwrap();
     assert_eq!(problems.len(), 1);
@@ -1837,7 +1907,7 @@ async fn every_job_stops_and_changes_nothing_when_esi_does_not_answer() {
     let recheck = engine.recheck(&data, &params(), &deal, |_| ()).await;
     assert!(recheck.unwrap_err().failed >= 2);
     let refreshed = engine
-        .refresh(&data, &refresh, Freshness::Revalidate, |_| ())
+        .refresh(&data, &refresh, Freshness::Revalidate, |_, _| ())
         .await;
     assert!(refreshed.unwrap_err().failed >= 2);
     let missing = [(1, Side::Sell), (2, Side::Sell)];
@@ -1851,7 +1921,7 @@ async fn every_job_stops_and_changes_nothing_when_esi_does_not_answer() {
     let query = Query::default();
     let plan = engine.plan(&query, false).unwrap();
     let interest = engine
-        .load_interest(query, plan, &refresh, Freshness::Revalidate, |_| ())
+        .load_interest(query, plan, &refresh, Freshness::Revalidate, |_, _| ())
         .await;
     assert!(interest.is_err());
     let _ = std::fs::remove_dir_all(dir);
@@ -1881,4 +1951,31 @@ async fn no_page_count_is_known_without_a_cache() {
     let market = TestMarket::start().await;
     let (engine, _) = loaded(&market).await;
     assert_eq!(engine.cached_pages(1, Side::Sell).await, None);
+}
+
+#[tokio::test]
+async fn a_search_answers_for_the_pairs_it_covers() {
+    let market = TestMarket::start().await;
+    let dir = scratch_dir("engine_coverage_of");
+    let (engine, data) = everything(&market, &dir).await;
+    let loaded = data.read().unwrap();
+    let found = engine.search(&loaded, &params(), TAKEN);
+    let deal = found.deals.into_iter().next().expect("a deal");
+    let mut covers = engine.coverage_of(&loaded);
+    assert!(covers.covers(deal.from, deal.to));
+    let nowhere = Spot {
+        system: 99,
+        ..deal.to
+    };
+    assert!(!covers.covers(deal.from, nowhere));
+    let pairs = [(deal.from, deal.to), (deal.from, nowhere)];
+    let (found, answers) = engine.search_with(&loaded, &params(), TAKEN, &pairs);
+    assert_eq!(found, engine.search(&loaded, &params(), TAKEN));
+    let first = answers[0].as_ref().expect("covered");
+    assert_eq!(
+        first.as_ref().map(|it| (it.profit, it.jumps)),
+        Some((deal.profit, deal.jumps))
+    );
+    assert_eq!(answers[1], None, "not covered");
+    let _ = std::fs::remove_dir_all(dir);
 }

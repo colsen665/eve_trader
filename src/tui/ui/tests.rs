@@ -11,8 +11,10 @@ use crate::options::Options;
 use crate::tui::app::Action;
 use crate::tui::form::Form;
 use crate::tui::keys::{KeyCode, KeyEvent};
-use crate::tui::row::{Checked, Without};
-use crate::tui::test_support::{NOW, app, checked, control, key, letter, line, row, settings};
+use crate::tui::row::{Answer, Checked, Without};
+use crate::tui::test_support::{
+    NOW, app, checked, control, favorite, key, letter, line, row, settings, with_favorites,
+};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -1087,7 +1089,7 @@ fn the_help_has_every_key_and_the_flags() {
         "r re-check",
         "i fetch only the items of interest of the hold, each alone or its whole region",
         "e the selected deal's items as lines to import in multibuy. There, c sends them",
-        "Esc stop a scan, a re-check, or i",
+        "Esc stop a scan, a re-check, i, or r on a favorite",
         "An item marked i in the details is of interest",
         "scores halve every 7 days. Only a scan finds new ones.",
         "s next sort",
@@ -1117,13 +1119,13 @@ fn the_help_has_every_key_and_the_flags() {
 #[test]
 fn the_footer_of_the_page_lists_b_as_the_terminal_does() {
     let keys = footer_keys(&app(3), true);
-    assert!(keys.contains("i items b both e order"), "{keys}");
+    assert!(keys.contains("i items b both m/M fav e order"), "{keys}");
 }
 
 #[test]
 fn the_footer_has_the_status_and_the_keys() {
     let mut app = app(3);
-    let keys = "f filters v bids s/S sort u scan r check i items b both e order ? help q quit";
+    let keys = "f filters v bids u scan r check i items b both m/M fav e order ? help q quit";
     let shown = text(&app, 80, 24);
     has(&shown, "found");
     has(&shown, keys);
@@ -1149,6 +1151,22 @@ fn the_footer_has_the_status_and_the_keys() {
         "Fetching 9 items of interest, 5 of 12 in",
     );
     has(&text(&app, 80, 24), "Esc stops the fetch q quits");
+}
+
+#[test]
+fn the_footer_counts_the_requests_of_a_favorites_fetch() {
+    let mut view = favorites_of(&[0]);
+    let title = "Fetching 2 region books for Source0 to Sink0";
+    view.started(Job::Favorite, title.to_string(), 2);
+    for page in [false, true] {
+        has(
+            &text_in(&view, page, 80, 24),
+            &format!("{title}, 0 of 2 in"),
+        );
+    }
+    // The first pages said how many pages the books have.
+    view.rechecking = (3, 140);
+    has(&text(&view, 80, 24), &format!("{title}, 3 of 140 in"));
 }
 
 #[test]
@@ -1755,26 +1773,9 @@ fn the_help_names_the_keys_the_list_handles_and_no_others() {
 
 /// The screen as text as the page draws it (`page`) or the terminal does.
 fn text_in(app: &App, page: bool, width: u16, height: u16) -> String {
-    let statics = StaticData::default();
-    let info = Info {
-        statics: &statics,
-        stats: &stats(),
-        orders_budget: None,
-        orders_error_limit: ErrorLimit::Unanswered,
-        now: NOW,
-        page,
-    };
-    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-    terminal
-        .draw(|frame| {
-            draw(frame, app, &info);
-        })
-        .unwrap();
-    let buffer = terminal.backend().buffer();
-    let rows: Vec<String> = (0..height)
-        .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
-        .collect();
-    rows.join("\n")
+    let buffer = buffer_in(app, page, width, height);
+    let row = |y| -> String { (0..width).map(|x| buffer[(x, y)].symbol()).collect() };
+    (0..height).map(row).collect::<Vec<_>>().join("\n")
 }
 
 /// The last two rows of a screen, which are the footer.
@@ -1798,7 +1799,7 @@ fn footers() -> Vec<(&'static str, App, &'static str, bool)> {
     let opening = App::new(settings("60k"));
     let mut opening_scan = App::new(settings("60k"));
     opening_scan.started(Job::Scan, "Scanning".to_string(), 4);
-    let list = "f filters v bids s/S sort u scan r check i items b both e order ? help q quit";
+    let list = "f filters v bids u scan r check i items b both m/M fav e order ? help q quit";
     let scroll = "Up, Down, PgUp, PgDn scroll  any other closes";
     vec![
         ("the list", app(3), list, true),
@@ -1864,13 +1865,29 @@ fn footers() -> Vec<(&'static str, App, &'static str, bool)> {
             "c sends the lines, without prices  Up, Down, PgUp, PgDn scroll  any other closes",
             false,
         ),
+        (
+            "the favorites",
+            pressed('M'),
+            "M deals Enter in list r check e order c/C name d/m remove K/J move ? help q quit",
+            true,
+        ),
+        (
+            "a fetch for a favorite",
+            with(&|view| view.started(Job::Favorite, "Fetching".to_string(), 4)),
+            "Esc stops the fetch  q quits",
+            true,
+        ),
     ]
 }
 
 #[test]
 fn every_footer_line_of_the_page_leaves_quitting_out_and_the_terminal_keeps_it() {
     let states = footers();
-    assert_eq!(states.iter().filter(|state| state.3).count(), 7);
+    assert_eq!(states.iter().filter(|state| state.3).count(), 9);
+    assert!(
+        states.iter().all(|(_, _, line, _)| line.len() <= 80),
+        "in 80 columns"
+    );
     for (name, view, native, quits) in states {
         let on_page = footer_keys(&view, true);
         assert_eq!(footer_keys(&view, false), native, "{name}, in the terminal");
@@ -1909,4 +1926,341 @@ fn the_page_help_leaves_the_quit_row_out_and_the_terminal_help_keeps_it() {
     has(&in_terminal, "both ways");
     has_not(&in_page, "Ctrl-C");
     has_not(&in_page, "quit");
+}
+
+/// The screen as the page draws it (`page`) or the terminal does, cell by cell.
+fn buffer_in(app: &App, page: bool, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    let statics = StaticData::default();
+    let info = Info {
+        statics: &statics,
+        stats: &stats(),
+        orders_budget: None,
+        orders_error_limit: ErrorLimit::Unanswered,
+        now: NOW,
+        page,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| {
+            draw(frame, app, &info);
+        })
+        .unwrap();
+    terminal.backend().buffer().clone()
+}
+
+/// The cells of the rows of the screen that have `text`, with the symbols that are not spaces.
+fn cells_of(buffer: &ratatui::buffer::Buffer, text: &str) -> Vec<ratatui::buffer::Cell> {
+    let rows = 0..buffer.area.height;
+    let line = |y| -> String {
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect()
+    };
+    let found = rows.filter(|y| line(*y).contains(text)).collect::<Vec<_>>();
+    assert_eq!(found.len(), 1, "one row has {text}");
+    // Inside the window's frame.
+    (1..buffer.area.width - 1)
+        .map(|x| buffer[(x, found[0])].clone())
+        .filter(|cell| cell.symbol() != " ")
+        .collect()
+}
+
+#[test]
+fn a_deal_whose_stations_are_a_favorite_has_a_plus_before_it() {
+    // The three rows of the table, which have the volume the details repeat further down.
+    let listed = |view: &App, width, height| -> Vec<String> {
+        let (rows, _) = screen(view, width, height);
+        let table = rows.into_iter().filter(|row| row.contains("1.23k"));
+        table.take(3).collect()
+    };
+    let mut view = with_favorites(&[1]);
+    let rows = listed(&view, 80, 24);
+    assert!(rows[0].starts_with("   From0"), "{}", rows[0]);
+    assert!(rows[1].starts_with(" + From1"), "{}", rows[1]);
+    assert!(rows[2].starts_with("   From2"), "{}", rows[2]);
+    // The mark of a re-check comes first, and a deal that is gone keeps both.
+    first_row(&mut view).checked = Some(checked(State::Gone));
+    view.results.as_mut().unwrap().rows[1].checked = Some(checked(State::Changed));
+    let rows = listed(&view, 120, 40);
+    assert!(rows[0].starts_with("x  From0"), "{}", rows[0]);
+    assert!(rows[1].starts_with("*+ From1"), "{}", rows[1]);
+    // A pair that is only another place to deliver to is not marked.
+    let mut other = with_favorites(&[]);
+    let mut elsewhere = favorite(0);
+    elsewhere.to = other.results.as_ref().unwrap().rows[0].deal.others[0].to;
+    other.favorites.mark(elsewhere);
+    assert!(
+        listed(&other, 80, 24)
+            .iter()
+            .all(|row| row.starts_with("   "))
+    );
+}
+
+/// The view of [`with_favorites`] with the favorites shown.
+fn favorites_of(ranks: &[usize]) -> App {
+    let mut view = with_favorites(ranks);
+    view.on_key(letter('M'));
+    assert_eq!(view.listing, Listing::Favorites);
+    view
+}
+
+/// The rows of the table on screen, which have the volume the details repeat further down, as
+/// many as there are `rows`.
+fn table_rows(view: &App, width: u16, height: u16, rows: usize) -> Vec<String> {
+    let (shown, _) = screen(view, width, height);
+    let table = shown.into_iter().filter(|row| row.contains("1.23k"));
+    table.take(rows).collect()
+}
+
+#[test]
+fn the_favorites_are_the_list_in_their_order_with_the_deals_found() {
+    let mut view = favorites_of(&[2, 0]);
+    view.favorites.mark(favorite(5));
+    let answer = Answer {
+        row: row(5),
+        covered: true,
+    };
+    view.answers.insert(answer.pair(), answer);
+    for page in [false, true] {
+        let shown = text_in(&view, page, 120, 40);
+        has(&shown, "Favorites, 1 of 3");
+        has_not(&shown, "Deals by");
+        let first = flat(&shown).find("From2 VIII").expect("the first");
+        let second = flat(&shown).find("From0 VIII").expect("the second");
+        let third = flat(&shown).find("From5 VIII").expect("the third");
+        assert!(first < second && second < third);
+        // The figures of each deal, as the list gives them, and its items in the details.
+        has(&shown, "2 0.5 1.23k 192M 48.0M 24.0M 25.0% 3m");
+        has(&shown, "2 0.5 1.23k 180M 45.0M 22.5M 25.0% 6m");
+        has(&shown, "First Item 2");
+        has(&shown, "Second Item 2");
+    }
+    let rows = table_rows(&view, 80, 24, 3);
+    for row in &rows {
+        assert!(row.starts_with(" + From"), "{row}");
+    }
+}
+
+#[test]
+fn the_favorites_say_when_there_are_none() {
+    let view = favorites_of(&[]);
+    let (rows, layout) = screen(&view, 80, 24);
+    let shown = rows.join("\n");
+    has(&shown, "Favorites");
+    has(
+        &shown,
+        "There are no favorites. m in the search's list marks the selected deal's two stations, \
+         and M goes back to it",
+    );
+    assert_eq!(layout.table, 0);
+}
+
+#[test]
+fn a_favorite_that_is_gone_is_red_and_crossed_out_in_the_terminal_and_in_the_page() {
+    use ratatui::style::{Color, Modifier};
+    let mut view = favorites_of(&[0, 1, 2]);
+    // Found gone by a search; its row is the deal from before.
+    view.favorites.edit(1).gone = true;
+    for page in [false, true] {
+        let buffer = buffer_in(&view, page, 120, 40);
+        let kept = |text| cells_of(&buffer, text);
+        let cells = kept(" + From1");
+        assert!(cells.len() >= 15);
+        for cell in cells {
+            let crossed = cell.modifier.contains(Modifier::CROSSED_OUT);
+            assert!(crossed && cell.fg == Color::Red, "{cell:?}, page {page}");
+        }
+        // Another favorite is neither red nor crossed out.
+        for cell in kept(" + From2") {
+            assert!(!cell.modifier.contains(Modifier::CROSSED_OUT));
+            assert_ne!(cell.fg, Color::Red);
+        }
+        let first = kept(" + From0");
+        assert!(
+            first
+                .iter()
+                .all(|cell| cell.modifier.contains(Modifier::REVERSED))
+        );
+    }
+    // The details say so first.
+    view.on_key(letter('j'));
+    let shown = text_in(&view, false, 120, 40);
+    has(
+        &shown,
+        "Gone: the last search that covered these two stations found no deal between them",
+    );
+}
+
+#[test]
+fn a_gone_favorite_that_is_selected_is_crossed_out_and_reversed() {
+    use ratatui::style::Modifier;
+    let mut view = favorites_of(&[0]);
+    view.favorites.edit(0).gone = true;
+    for page in [false, true] {
+        let buffer = buffer_in(&view, page, 120, 40);
+        for cell in cells_of(&buffer, " + From0") {
+            let both = Modifier::CROSSED_OUT | Modifier::REVERSED;
+            assert!(cell.modifier.contains(both), "{cell:?}");
+        }
+    }
+}
+
+#[test]
+fn a_favorite_the_last_search_did_not_cover_is_marked_and_says_what_r_does() {
+    let mut view = favorites_of(&[0, 1]);
+    fn answer(view: &mut App) -> &mut Answer {
+        view.answers.get_mut(&row(1).pair()).unwrap()
+    }
+    answer(&mut view).covered = false;
+    let rows = table_rows(&view, 80, 24, 2);
+    assert!(rows[0].starts_with(" + From0"), "{}", rows[0]);
+    assert!(rows[1].starts_with("?+ From1"), "{}", rows[1]);
+    // Its row is the deal last found, and the details say what r does.
+    view.on_key(letter('j'));
+    let shown = text_in(&view, false, 120, 40);
+    has(&shown, "Not covered by the last search");
+    has(
+        &shown,
+        "r fetches the books it lacks, whole, and finds the deal between them",
+    );
+    has(&shown, "First Item 1");
+    // The mark of a re-check gives way to it, and comes back once it is covered.
+    answer(&mut view).row.checked = Some(checked(State::Changed));
+    assert!(table_rows(&view, 80, 24, 2)[1].starts_with("?+ From1"));
+    answer(&mut view).covered = true;
+    assert!(table_rows(&view, 80, 24, 2)[1].starts_with("*+ From1"));
+    has_not(&text_in(&view, false, 120, 40), "Not covered");
+    // The help says what ? is.
+    view.on_key(letter('?'));
+    has(
+        &text_in(&view, false, 120, 100),
+        "In the favorites, ? in its place says the last search did not cover the favorite's two \
+         stations.",
+    );
+}
+
+#[test]
+fn a_favorite_with_its_figures_alone_shows_them_with_no_cost_and_no_items() {
+    let mut view = with_favorites(&[]);
+    view.favorites.mark(favorite(4));
+    view.on_key(letter('M'));
+    let shown = text_in(&view, false, 120, 40);
+    has(&shown, "?+ Source4 Sink4 2 ? 1.23k ? 46.0M 23.0M ? 5h");
+    has(&shown, "From Source4");
+    has(&shown, "To Sink4");
+    has(
+        &shown,
+        "Last seen 5h ago: profit 46.0M (23.0M per jump), 1,234.0 m3. No deal between them is in \
+         memory, so there are no items",
+    );
+    has_not(&shown, "Route");
+}
+
+#[test]
+fn an_age_from_a_hand_edited_file_does_not_overflow() {
+    for (seen, now_shown) in [(i64::MIN, false), (i64::MAX, true)] {
+        let mut view = with_favorites(&[]);
+        let mut kept = favorite(0);
+        kept.figures.seen = seen;
+        view.favorites.mark(kept);
+        view.on_key(letter('M'));
+        // A time in the future shows as 0s; against the far past the difference saturates.
+        let shown = text_in(&view, false, 120, 40);
+        assert_eq!(
+            flat(&shown).contains("Last seen 0s ago"),
+            now_shown,
+            "{shown}"
+        );
+        has(&shown, "Last seen");
+    }
+}
+
+#[test]
+fn a_control_character_in_a_name_from_the_file_is_replaced_before_it_is_drawn() {
+    let mut view = with_favorites(&[]);
+    let mut changed = favorite(0);
+    changed.from_name = "Evil\u{1b}[2J\u{1b}]52;c;AAAA\u{7}".to_string();
+    changed.to_name = "Tab\there\r\n\u{85}x".to_string();
+    view.favorites.mark(changed);
+    view.on_key(letter('M'));
+    for page in [false, true] {
+        let buffer = buffer_in(&view, page, 120, 40);
+        let symbols: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(
+            !symbols.chars().any(char::is_control),
+            "page {page}: {symbols:?}"
+        );
+        assert!(symbols.contains("Evil\u{fffd}[2J\u{fffd}]52;c;AAAA\u{fffd}"));
+        assert!(symbols.contains("Tab\u{fffd}here\u{fffd}\u{fffd}\u{fffd}x"));
+    }
+}
+
+#[test]
+fn a_favorite_without_a_name_is_shown_by_its_system_and_id() {
+    let mut view = with_favorites(&[]);
+    let mut kept = favorite(0);
+    kept.from_name.clear();
+    view.favorites.mark(kept);
+    view.on_key(letter('M'));
+    let shown = text_in(&view, false, 120, 40);
+    has(&shown, "From system 0 (station 60000000)");
+}
+
+#[test]
+fn the_favorites_scroll_to_the_selected_one_and_report_their_size() {
+    let mut view = app(6);
+    for number in 0..30 {
+        let mut favorite = favorite(0);
+        favorite.from.location += 1_000_000 * number;
+        favorite.from_name = format!("Source{number}");
+        view.favorites.mark(favorite);
+    }
+    view.on_key(letter('M'));
+    let (rows, layout) = screen(&view, 80, 24);
+    assert!(layout.table > 0 && layout.table < 30, "{layout:?}");
+    has(&rows.join("\n"), "Favorites, 1 of 30");
+    has(&rows.join("\n"), "Source0 ");
+    has_not(&rows.join("\n"), "Source29 ");
+    view.on_key(key(KeyCode::End));
+    let (rows, _) = screen(&view, 80, 24);
+    has(&rows.join("\n"), "Favorites, 30 of 30");
+    has(&rows.join("\n"), "Source29 ");
+    has_not(&rows.join("\n"), "Source0 ");
+}
+
+#[test]
+fn the_help_lists_the_favorite_keys() {
+    let mut help = app(3);
+    help.on_key(letter('?'));
+    for page in [false, true] {
+        let shown = text_in(&help, page, 120, 100);
+        has(
+            &shown,
+            "m mark the selected deal's two stations as a favorite",
+        );
+        has(
+            &shown,
+            "M the favorites in place of this list, and M again comes back",
+        );
+        has(
+            &shown,
+            "One the last search did not cover is marked ? and keeps what was seen last",
+        );
+        has(
+            &shown,
+            "There, Tab, e, r, c, C, /, n, N and the moves do as here",
+        );
+        has(&shown, "m and d remove it; K and J move it up and down");
+        has(&shown, "f, v, u, s, S, F, b and i come back to this list");
+        has(&shown, "Esc stop a scan, a re-check, i, or r on a favorite");
+        has(
+            &shown,
+            "A + after that mark says the deal's two stations are a favorite.",
+        );
+    }
+    assert!(HELP_KEYS.iter().any(|(keys, _)| *keys == "m"));
+    assert!(HELP_KEYS.iter().any(|(keys, _)| *keys == "M"));
+    // The sort keys stay in the help, though the footer gave their place up.
+    has(&text_in(&help, true, 120, 100), "s next sort");
+    has(&text_in(&help, true, 120, 100), "S turn the list round");
 }

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::deals::change::{Change, Figures};
+use crate::favorites::Favorite;
 use crate::tui::row::Checked;
 
 const COLUMNS: [&str; 5] = ["units", "buy up to", "sell down to", "profit", "m3"];
@@ -9,10 +10,13 @@ const COLUMNS: [&str; 5] = ["units", "buy up to", "sell down to", "profit", "m3"
 /// Draws the details and returns how many rows they have and how many are on screen.
 pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App, now: i64) -> (usize, usize) {
     let width = usize::from(area.width);
-    let lines = match app.selected_row() {
-        Some(row) => lines(row, width, now),
+    let mut lines = match app.selected_favorite() {
+        Some(favorite) => favorite_lines(app, favorite, width),
         None => Vec::new(),
     };
+    if let Some(row) = app.selected_row() {
+        lines.extend(self::lines(row, width, now));
+    }
     let visible = usize::from(area.height).saturating_sub(1);
     let rows = lines.len();
     let scroll = app.detail_scroll.min(rows.saturating_sub(visible));
@@ -32,8 +36,36 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App, now: i64) -> (usize
     (rows, visible)
 }
 
+/// What the details say first of a favorite that the last search did not cover, or found gone
+/// (ADR 0031).
+fn favorite_lines(app: &App, favorite: &Favorite, width: usize) -> Vec<Styled> {
+    let text = match (app.is_covered(favorite), favorite.gone) {
+        (false, _) => (
+            "Not covered by the last search: its places, securities, jumps, or structures leave \
+             these two stations out, or it lacks their books. What is below is from when they were \
+             last seen. r fetches the books it lacks, whole, and finds the deal between them",
+            Style::new().yellow().bold(),
+        ),
+        (true, true) => (
+            "Gone: the last search that covered these two stations found no deal between them. \
+             What is below is from before, and cannot be counted on now",
+            Style::new().red().bold(),
+        ),
+        (true, false) => return Vec::new(),
+    };
+    let mut lines: Vec<Styled> = wrap(text.0, width, 0)
+        .into_iter()
+        .map(|row| (row, text.1))
+        .collect();
+    lines.push((String::new(), Style::new()));
+    lines
+}
+
 /// Every row of the details. Nothing in them is cut.
 pub(super) fn lines(row: &Row, width: usize, now: i64) -> Vec<Styled> {
+    if !row.has_deal() {
+        return figures_lines(row, width, now);
+    }
     let plain = Style::new();
     let bold = Style::new().bold();
     let deal = &row.deal;
@@ -90,14 +122,7 @@ pub(super) fn lines(row: &Row, width: usize, now: i64) -> Vec<Styled> {
     }
     add(String::new(), 0, plain);
     lines.extend(items(row, width));
-    lines.push((String::new(), plain));
-    lines.push(("Route".to_string(), bold));
-    let systems = row.route.iter().enumerate().map(|(index, (name, level))| {
-        let arrow = if index == 0 { "" } else { "> " };
-        format!("{arrow}{name} {}", super::security(*level))
-    });
-    let route = wrap_parts(systems, width, 2);
-    lines.extend(route.into_iter().map(|row| (row, plain)));
+    lines.extend(route(row, width));
     if !row.others.is_empty() {
         lines.push((String::new(), plain));
         lines.push(("Other delivery places, as of the search".to_string(), bold));
@@ -113,6 +138,67 @@ pub(super) fn lines(row: &Row, width: usize, now: i64) -> Vec<Styled> {
             let rows = wrap(&text, width, 2);
             lines.extend(rows.into_iter().map(|row| (row, plain)));
         }
+    }
+    lines
+}
+
+/// The route of a row, after an empty row.
+fn route(row: &Row, width: usize) -> Vec<Styled> {
+    let plain = Style::new();
+    let mut lines = vec![
+        (String::new(), plain),
+        ("Route".to_string(), Style::new().bold()),
+    ];
+    let systems = row.route.iter().enumerate().map(|(index, (name, level))| {
+        let arrow = if index == 0 { "" } else { "> " };
+        format!("{arrow}{name} {}", super::security(*level))
+    });
+    let route = wrap_parts(systems, width, 2);
+    lines.extend(route.into_iter().map(|row| (row, plain)));
+    lines
+}
+
+/// The details of a favorite's row without a deal: its stations, the figures last seen, and the
+/// route. Its age is from the file, which may have any, so it saturates.
+fn figures_lines(row: &Row, width: usize, now: i64) -> Vec<Styled> {
+    let deal = &row.deal;
+    let bold = Style::new().bold();
+    let seen = deal.as_of.map_or("at an unknown time".to_string(), |at| {
+        format!("{} ago", age(now.saturating_sub(at)))
+    });
+    let security = row
+        .lowest_security()
+        .map_or("unknown".to_string(), security);
+    let entries = [
+        (format!("From {}", row.from), 5, bold),
+        (format!("To   {}", row.to), 5, bold),
+        (
+            format!("{} jumps, lowest security {security}", deal.jumps),
+            2,
+            Style::new(),
+        ),
+        (
+            format!(
+                "Last seen {seen}: profit {} ({} per jump), {} m3. No deal between them is in \
+                 memory, so there are no items",
+                short(deal.profit),
+                short(deal.per_jump()),
+                format_number(deal.volume, 1)
+            ),
+            2,
+            Style::new(),
+        ),
+    ];
+    let mut lines: Vec<Styled> = Vec::new();
+    for (text, indent, style) in entries {
+        lines.extend(
+            wrap(&text, width, indent)
+                .into_iter()
+                .map(|row| (row, style)),
+        );
+    }
+    if !row.route.is_empty() {
+        lines.extend(route(row, width));
     }
     lines
 }

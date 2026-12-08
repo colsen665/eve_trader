@@ -3,10 +3,12 @@
 
 use super::app::{Action, App, Job};
 use super::form::FormKind;
-use super::row::{Results, Row, State};
+use super::row::{Answer, Results, Row, State};
+use crate::deals::{Deal, Spot};
 use crate::engine::{Engine, Loaded, Plan, Refreshed, Step, blocking, spent_text};
-use crate::esi::markets::orders_path;
+use crate::esi::markets::{Side, orders_path};
 use crate::esi::{Budget, ErrorLimit, Freshness, Spent, unix_now};
+use crate::favorites::{self, Favorite, Favorites, Finding};
 use crate::format::{format_number, short};
 use crate::interest::{self, Refresh};
 use crate::market::outage::Unavailable;
@@ -82,6 +84,24 @@ struct Pending {
     both: Option<BothWays>,
 }
 
+/// What a search is made with: the settings that are shown, what they parse to, and the favorites
+/// as they were when it started, whose pairs it answers for (ADR 0031).
+struct Ask {
+    settings: Settings,
+    options: Options,
+    favorites: Vec<Favorite>,
+}
+
+impl Ask {
+    fn new(settings: Settings, options: Options, favorites: &Favorites) -> Self {
+        Self {
+            settings,
+            options,
+            favorites: favorites.to_vec(),
+        }
+    }
+}
+
 /// What was fetched, which jobs search and change in turn.
 type Data = Arc<RwLock<Loaded>>;
 
@@ -90,14 +110,19 @@ pub(super) enum Event {
     Step(Step),
     /// A scan is in.
     Loaded(Data),
+    /// What a search found of the favorites: the figures of those it covered, and the row of
+    /// each. Sent before its results, and applied to the favorites as they are when it arrives.
+    Checked(Vec<Finding>, Vec<Answer>),
     /// A search is done, with what to say about it.
     Found(Box<Results>, String),
     /// Station names were fetched, or could not be, with why.
     Named(Option<String>),
     /// How many listings of a re-check are in.
     Listings(usize),
+    /// How many requests of a fetch of the items of interest, or for a favorite, are answered, and
+    /// how many there are.
+    Requests(usize, usize),
     Rechecked {
-        index: usize,
         row: Box<Row>,
         said: String,
         problem: bool,
@@ -138,7 +163,7 @@ impl Reporter {
 
 pub(super) struct Session {
     pub engine: Arc<Engine>,
-    /// Where settings are kept.
+    /// Where the settings and the favorites are kept.
     settings: SharedTextStore,
     sender: UnboundedSender<Message>,
     run: u64,
@@ -234,6 +259,11 @@ impl Session {
                 Event::Log(line) => app.push_log(line),
                 Event::Step(step) => app.on_step(step),
                 Event::Loaded(data) => self.incoming = Some(data),
+                Event::Checked(findings, answers) => {
+                    if app.answered(&findings, answers) {
+                        self.keep_favorites(app);
+                    }
+                }
                 Event::Found(results, said) => {
                     // Only now, so the deals on screen never go with orders they are not from.
                     self.data = self.incoming.take().or(self.data.take());
@@ -248,13 +278,11 @@ impl Session {
                 }
                 Event::Named(failed) => self.named(app, failed),
                 Event::Listings(done) => app.rechecking.0 = done,
-                Event::Rechecked {
-                    index,
-                    row,
-                    said,
-                    problem,
-                } => {
-                    app.rechecked(index, *row, said, problem);
+                Event::Requests(done, total) => app.rechecking = (done, total),
+                Event::Rechecked { row, said, problem } => {
+                    if app.rechecked(*row, said, problem) {
+                        self.keep_favorites(app);
+                    }
                     // Its row is from before the re-check, and names can have arrived since.
                     self.rename(app);
                 }
@@ -274,11 +302,41 @@ impl Session {
         if let Some(results) = &mut app.results {
             results.rename(&self.engine);
         }
+        let renamed = {
+            let (names, statics) = (self.engine.names.lock().unwrap(), &self.engine.statics);
+            for answer in app.answers.values_mut() {
+                answer.row.rename(&self.engine, &names);
+            }
+            app.favorites
+                .rename(|spot| names.known_label(spot, statics))
+        };
+        if renamed {
+            self.keep_favorites(app);
+        }
     }
 
-    /// Fetches the names that the list lacks, after the fetch that is running.
+    /// Keeps the favorites for next time. A failure costs only that.
+    fn keep_favorites(&self, app: &mut App) {
+        if let Err(error) = favorites::save_to(&*self.settings, &app.favorites) {
+            app.push_log(format!("The favorites could not be saved: {error}"));
+        }
+    }
+
+    /// Forgets that `r` fetched the books of a pair that is no longer a favorite. While a job holds
+    /// what is in memory, the pair stays; a search answers only for the favorites' pairs.
+    fn forget_pairs(&self, app: &App) {
+        if let Some(data) = &self.data
+            && let Ok(mut loaded) = data.try_write()
+        {
+            let favorite =
+                |(from, to): &(Spot, Spot)| app.favorites.contains(from.location, to.location);
+            loaded.fetched_for.retain(favorite);
+        }
+    }
+
+    /// Fetches the names that the list and the favorites lack, after the fetch that is running.
     fn fetch_names(&mut self, app: &App) {
-        let deals = app.results.as_ref().map_or(Vec::new(), Results::deals);
+        let deals = shown_deals(app);
         if !self.engine.lacks_names(&deals) {
             return;
         }
@@ -305,8 +363,8 @@ impl Session {
         if std::mem::take(&mut self.naming_again) {
             self.fetch_names(app);
         } else if let Some(error) = failed
+            && self.engine.lacks_names(&shown_deals(app))
             && let Some(results) = &mut app.results
-            && self.engine.lacks_names(&results.deals())
         {
             let warning = format!("station names could not be fetched: {error}");
             results.warnings.push(warning);
@@ -316,6 +374,16 @@ impl Session {
     pub fn perform(&mut self, app: &mut App, action: Action) {
         match action {
             Action::None | Action::Quit | Action::Send | Action::SendName(_) => {}
+            Action::Mark => {
+                if app.mark(unix_now()) {
+                    self.keep_favorites(app);
+                    self.forget_pairs(app);
+                }
+            }
+            Action::SaveFavorites => {
+                self.keep_favorites(app);
+                self.forget_pairs(app);
+            }
             Action::Apply => self.apply(app),
             Action::Scan => self.rescan(app),
             Action::Search => self.search(app),
@@ -460,12 +528,13 @@ impl Session {
     fn scan(&mut self, app: &mut App, options: Options, plan: Plan, freshness: Freshness) {
         let title = format!("Scanning {}", books(plan.books.len()));
         app.started(Job::Scan, title, plan.books.len());
-        let (engine, settings) = (self.engine.clone(), app.settings.clone());
+        let engine = self.engine.clone();
+        let ask = Ask::new(app.settings.clone(), options, &app.favorites);
         self.start(|reporter| async move {
             let report = reporter.clone();
             let before = engine.order_tokens();
             let loaded = engine
-                .load(options.query.clone(), plan, freshness, |step| {
+                .load(ask.options.query.clone(), plan, freshness, |step| {
                     report.send(Event::Step(step));
                 })
                 .await;
@@ -484,7 +553,7 @@ impl Session {
             let (worker, held) = (engine.clone(), data.clone());
             let (scored, problem) = blocking(move || {
                 let loaded = held.read().unwrap();
-                worker.rescore(&loaded, &options.params, unix_now())
+                worker.rescore(&loaded, &ask.options.params, unix_now())
             })
             .await;
             reporter.send(Event::Log(scored.clone()));
@@ -492,7 +561,7 @@ impl Session {
                 true => vec![scored],
                 false => Vec::new(),
             };
-            search_with(engine, data, settings, options, reporter, "", notes).await;
+            search_with(engine, data, ask, reporter, "", notes).await;
         });
     }
 
@@ -531,9 +600,10 @@ impl Session {
         );
         app.started(Job::Interest, title, requests);
         let engine = self.engine.clone();
+        let ask = Ask::new(settings, options, &app.favorites);
         self.start(|reporter| async move {
             let report = reporter.clone();
-            let on = |done| report.send(Event::Listings(done));
+            let on = |done, total| report.send(Event::Requests(done, total));
             let before = engine.order_tokens();
             let found = engine
                 .refresh(&data, &refresh, Freshness::Revalidate, on)
@@ -547,7 +617,7 @@ impl Session {
                 reporter.send(Event::Log(problem.clone()));
             }
             let said = said_of_refresh(&refresh, &found);
-            search(engine, data, settings, options, reporter, &said).await;
+            search(engine, data, ask, reporter, &said).await;
         });
     }
 
@@ -569,12 +639,13 @@ impl Session {
     fn search_in(&mut self, app: &mut App, data: Data, options: Options) {
         let with_asks = options.params.bids.needs_asks();
         let missing = self.engine.missing(&data.read().unwrap(), with_asks);
-        let (engine, settings) = (self.engine.clone(), app.settings.clone());
+        let engine = self.engine.clone();
+        let ask = Ask::new(app.settings.clone(), options, &app.favorites);
         if missing.is_empty() {
             app.started(Job::Search, "Searching".to_string(), 0);
             self.start(|reporter| async move {
                 let said = "Nothing was fetched";
-                search(engine, data, settings, options, reporter, said).await;
+                search(engine, data, ask, reporter, said).await;
             });
             return;
         }
@@ -593,16 +664,33 @@ impl Session {
             if let Err(unavailable) = extended {
                 return reporter.send(Event::Unavailable(unavailable));
             }
-            search(engine, data, settings, options, reporter, &said).await;
+            search(engine, data, ask, reporter, &said).await;
         });
     }
 
+    /// `r`: re-checks the selected deal. In the favorites, a favorite that what is in memory does
+    /// not answer for has the books it lacks fetched instead (ADR 0031).
     fn recheck(&mut self, app: &mut App) {
-        let (Some(index), Some(data)) = (app.selected_index(), self.data.clone()) else {
+        let (Some(data), Some(results)) = (self.data.clone(), &app.results) else {
             return;
         };
-        let Some(results) = &app.results else { return };
-        let (options, row) = (results.options.clone(), results.rows[index].clone());
+        let Some(row) = app.selected_row().cloned() else {
+            return;
+        };
+        let options = results.options.clone();
+        if let Some(favorite) = app.selected_favorite() {
+            if !app.is_covered(favorite) {
+                let favorite = favorite.clone();
+                return self.fetch_favorite(app, data, &favorite);
+            }
+            if !row.has_deal() {
+                let text = favorite.pair_text();
+                return app.complain(format!(
+                    "The last search found no deal for {text}, so there are no items to re-check. \
+                     u scans again"
+                ));
+            }
+        }
         let listings = self.engine.listings(&row.deal, &options.params).len();
         let items = row.deal.lines.len();
         let title = format!(
@@ -623,12 +711,102 @@ impl Session {
             let row = row.rechecked(found, &options, &engine, unix_now());
             let (said, problem) = said_of(&row, items);
             reporter.send(Event::Rechecked {
-                index,
                 row: Box::new(row),
                 said,
                 problem,
             });
         });
+    }
+
+    /// `r` on a favorite that what is in memory does not answer for: fetches, whole, the books its
+    /// pair lacks under the settings on screen into what is in memory, as `i` fetches books, and
+    /// searches it again, which answers for the pair from then on (ADR 0031). Where the search's
+    /// route security, jumps, or structures do not allow the way between its stations, nothing is
+    /// fetched.
+    fn fetch_favorite(&mut self, app: &mut App, data: Data, favorite: &Favorite) {
+        let Some(results) = &app.results else {
+            return;
+        };
+        let (options, settings) = (results.options.clone(), results.settings.clone());
+        let (from, to) = (favorite.from, favorite.to);
+        let text = favorite.pair_text();
+        let with_asks = options.params.bids.needs_asks();
+        let (refresh, allowed) = {
+            let loaded = data.read().unwrap();
+            let books = self.engine.pair_books(&loaded, from, to, with_asks);
+            let pages = |&(region, side): &(i32, Side)| {
+                let book = loaded
+                    .books
+                    .iter()
+                    .find(|it| (it.region, it.side) == (region, side));
+                (region, side, book.map_or(1, |book| book.pages))
+            };
+            let books = books.iter().map(pages).collect();
+            let refresh = Refresh {
+                books,
+                ..Refresh::default()
+            };
+            (refresh, self.engine.allows(&loaded, from, to))
+        };
+        if !allowed {
+            return app.complain(format!(
+                "The route security, jumps, or structures of the search do not allow the way for \
+                 {text}. f changes them"
+            ));
+        }
+        data.write().unwrap().fetched_for.insert((from, to));
+        let asked = refresh.books.len();
+        let title = match asked {
+            0 => format!("Finding the deal for {text} in memory"),
+            count => format!("Fetching {} for {text}", self::books(count)),
+        };
+        app.started(Job::Favorite, title, refresh.requests());
+        let engine = self.engine.clone();
+        let ask = Ask::new(settings, options, &app.favorites);
+        self.start(|reporter| async move {
+            let fetched = match refresh.is_empty() {
+                true => Refreshed::default(),
+                false => {
+                    let report = reporter.clone();
+                    let on = |done, total| report.send(Event::Requests(done, total));
+                    let before = engine.order_tokens();
+                    let found = engine
+                        .refresh(&data, &refresh, Freshness::Revalidate, on)
+                        .await;
+                    reporter.spent(&engine, before, "the fetch for a favorite");
+                    match found {
+                        Ok(found) => found,
+                        Err(unavailable) => return reporter.send(Event::Unavailable(unavailable)),
+                    }
+                }
+            };
+            for problem in &fetched.problems {
+                reporter.send(Event::Log(problem.clone()));
+            }
+            let said = said_of_fetch(asked, fetched.books, &text);
+            search(engine, data, ask, reporter, &said).await;
+        });
+    }
+}
+
+/// The deals on screen: those of the search's list and of the favorites' rows, whose names are
+/// looked up.
+fn shown_deals(app: &App) -> Vec<Deal> {
+    let mut deals = app.results.as_ref().map_or(Vec::new(), Results::deals);
+    let rows = app.answers.values().map(|answer| &answer.row);
+    deals.extend(
+        rows.filter(|row| row.has_deal())
+            .map(|row| row.deal.clone()),
+    );
+    deals
+}
+
+/// What to say about `r` on a favorite that fetched `fetched` of the `asked` books for `pair`.
+fn said_of_fetch(asked: usize, fetched: usize, pair: &str) -> String {
+    match asked {
+        0 => format!("The books for {pair} were in memory"),
+        asked if fetched == asked => format!("Fetched {} for {pair}", books(fetched)),
+        asked => format!("Fetched {fetched} of {} for {pair}, see w", books(asked)),
     }
 }
 
@@ -677,35 +855,36 @@ fn said_of_refresh(refresh: &Refresh, found: &Refreshed) -> String {
 }
 
 /// Searches and reports what is found, with the names that are known.
-async fn search(
-    engine: Arc<Engine>,
-    data: Data,
-    settings: Settings,
-    options: Options,
-    reporter: Reporter,
-    said: &str,
-) {
-    search_with(engine, data, settings, options, reporter, said, Vec::new()).await;
+async fn search(engine: Arc<Engine>, data: Data, ask: Ask, reporter: Reporter, said: &str) {
+    search_with(engine, data, ask, reporter, said, Vec::new()).await;
 }
 
 /// Searches and reports what is found, with `notes` among the warnings.
 async fn search_with(
     engine: Arc<Engine>,
     data: Data,
-    settings: Settings,
-    options: Options,
+    ask: Ask,
     reporter: Reporter,
     said: &str,
     notes: Vec<String>,
 ) {
     let started = Instant::now();
     let (worker, held) = (engine.clone(), data.clone());
-    let results = blocking(move || {
+    let (results, findings, answers) = blocking(move || {
+        let Ask {
+            settings,
+            options,
+            favorites,
+        } = ask;
         let names = worker.names.lock().unwrap();
         let loaded = held.read().unwrap();
-        let mut results = Results::find(&worker, &loaded, &names, &settings, &options, unix_now());
+        let (now, favorites) = (unix_now(), &favorites);
+        let found = Results::find_with(
+            &worker, &loaded, &names, &settings, &options, now, favorites,
+        );
+        let (mut results, findings, answers) = found;
         results.warnings.extend(notes);
-        results
+        (results, findings, answers)
     })
     .await;
     let mut line = format!(
@@ -716,6 +895,9 @@ async fn search_with(
     );
     if !said.is_empty() {
         line = format!("{said}. {line}");
+    }
+    if !answers.is_empty() {
+        reporter.send(Event::Checked(findings, answers));
     }
     reporter.send(Event::Found(Box::new(results), line));
 }

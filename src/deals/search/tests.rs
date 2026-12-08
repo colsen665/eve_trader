@@ -1229,7 +1229,28 @@ fn a_pair_filled_by_itself_is_the_deal_the_search_found() {
             structures: true,
             ..Query::default()
         };
-        for deal in setup.search(&query, &params).deals {
+        // The same pairs asked for with the search, from its own index, give the same deals,
+        // those that the list does not hold too: the other places of a row, and a pair without
+        // a market.
+        let found = setup.search(&query, &params);
+        let mut pairs: Vec<(Spot, Spot)> = Vec::new();
+        for deal in &found.deals {
+            pairs.push((deal.from, deal.to));
+            pairs.extend(deal.others.iter().map(|other| (deal.from, other.to)));
+            pairs.push((deal.to, deal.from));
+        }
+        let ends = Ends::find(&query, &setup.graph, &setup.statics);
+        let (again, answers) = search_with(&setup.market(), &query, &ends, &params, &pairs);
+        assert_eq!(again, found, "round {round}");
+        // And from one index of the pairs' own ends.
+        let each = between_each(&setup.market(), &query, &params, &pairs);
+        assert_eq!(each.len(), pairs.len());
+        for (((from, to), answer), each) in pairs.iter().zip(answers).zip(each) {
+            let alone = between(&setup.market(), &query, &params, *from, *to);
+            assert_eq!(answer, alone, "round {round}");
+            assert_eq!(each, alone, "round {round}");
+        }
+        for deal in found.deals {
             let alone = between(&setup.market(), &query, &params, deal.from, deal.to);
             let expected = Deal {
                 others: Vec::new(),

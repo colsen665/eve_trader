@@ -26,6 +26,7 @@ use super::session::{Event, Message, Session};
 use super::ui;
 use crate::engine::Engine;
 use crate::esi::unix_now;
+use crate::favorites;
 use crate::options::Settings;
 use crate::saved;
 use crate::static_data::StaticData;
@@ -47,8 +48,8 @@ impl View {
     /// The view over `statics`, with a client made from `config`, which says where ESI responses
     /// are kept, and the settings, station names, and items of interest kept in `texts`. The
     /// client's log goes to the view's log, as in the terminal. `notes` are what the page found
-    /// before it, such as why it fell back to memory. They go to the log and, after the note of
-    /// the saved settings, to the opening form's note (`App::opening_notes`).
+    /// before it, such as why it fell back to memory. They go to the log and, after the notes of
+    /// the saved settings and favorites, to the opening form's note (`App::opening_notes`).
     // The client and the engine are not `Send` in the browser, where the response store is not, so
     // the `Arc`s only share them on the page's one thread. They are `Arc`s because the engine and
     // the session take them on both targets.
@@ -66,8 +67,8 @@ impl View {
         } else {
             saved.settings
         };
-        let mut app = App::new(settings);
-        app.opening_notes(saved.note.into_iter().chain(notes).collect());
+        let kept = favorites::load_from(&*texts);
+        let app = App::opened(settings, saved.note, kept, notes);
         let (sender, receiver) = mpsc::unbounded_channel();
         let log = sender.clone();
         let client = EsiClient::new(EsiConfig {

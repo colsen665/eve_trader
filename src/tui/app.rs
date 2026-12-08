@@ -4,13 +4,14 @@
 use super::form::{Form, FormKind};
 use super::keys::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use super::order;
-use super::row::{Results, Row};
+use super::row::{self, Answer, Results, Row};
 use crate::deals::SortKey;
 use crate::engine::Step;
+use crate::favorites::{Favorite, Favorites, Finding, Kept, Marked};
 use crate::market::fetch::Progress;
 use crate::market::outage::Unavailable;
 use crate::options::{Field, Settings};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 /// How many log lines are kept.
 const LOG: usize = 100;
@@ -40,6 +41,11 @@ pub enum Action {
     /// (ADR 0028). The session keeps what it replaced, and does nothing with no deal selected
     /// and nothing to put back.
     Both,
+    /// Mark the selected deal's two stations as a favorite, or take the mark off (ADR 0031). The
+    /// session keeps the favorites, with the time for a deal that has none of its own.
+    Mark,
+    /// The favorites were changed in their list: keep them.
+    SaveFavorites,
 }
 
 /// An end of a deal.
@@ -62,6 +68,19 @@ pub enum Job {
     /// The items of interest are fetched into what is in memory, which is then searched. The list
     /// stays on screen until then.
     Interest,
+    /// The books a favorite lacks are fetched into what is in memory, and the deal between its
+    /// stations is found there (ADR 0031). The list stays on screen.
+    Favorite,
+}
+
+/// Which list the table shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Listing {
+    /// What the search found.
+    #[default]
+    Deals,
+    /// The favorites in their order, each with the deal last found between its stations (ADR 0031).
+    Favorites,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -149,6 +168,16 @@ pub struct App {
     /// The text last searched for.
     pub find: String,
     pub log: VecDeque<String>,
+    /// The station pairs kept between runs (ADR 0031). The session keeps them in the store.
+    pub favorites: Favorites,
+    /// Which list the table shows. `selected` and `detail_scroll` are those of that list.
+    pub listing: Listing,
+    /// Where the other list was left: its position and the scroll of its details.
+    away: (usize, usize),
+    /// What each favorite is shown with in the favorites, by the locations of its two stations: the
+    /// row of the deal last found between them, or else of its figures, and whether what is in
+    /// memory answers for them (ADR 0031).
+    pub answers: BTreeMap<(i64, i64), Answer>,
     /// The form a running scan was started from, to return to when it is stopped or fails.
     applied_form: Option<Form>,
 }
@@ -160,6 +189,21 @@ impl App {
             settings,
             ..Self::default()
         }
+    }
+
+    /// The view before its first frame: the `settings` it starts from, the `note` that saving them
+    /// left, the favorites that were `kept` and their note, and what else was found (`notes`, as
+    /// for [`opening_notes`](Self::opening_notes)).
+    pub fn opened(
+        settings: Settings,
+        note: Option<String>,
+        kept: Kept,
+        notes: Vec<String>,
+    ) -> Self {
+        let mut app = Self::new(settings);
+        app.favorites = kept.favorites;
+        app.opening_notes(note.into_iter().chain(kept.note).chain(notes).collect());
+        app
     }
 
     /// Takes in how the last frame was laid out.
@@ -190,15 +234,33 @@ impl App {
         matches!(self.job, Some(Job::Scan | Job::Extend))
     }
 
+    /// The rows of the search's list.
     fn rows(&self) -> &[Row] {
         self.results.as_ref().map_or(&[], |results| &results.rows)
     }
 
-    /// The row at a position of the table, which `S` turns round.
-    pub fn row_at(&self, position: usize) -> Option<&Row> {
-        self.rows().get(self.index(position)?)
+    /// How many rows the list on screen has.
+    pub fn count(&self) -> usize {
+        match self.listing {
+            Listing::Deals => self.rows().len(),
+            Listing::Favorites => self.favorites.len(),
+        }
     }
 
+    /// The row at a position of the table: of the search's list, which `S` turns round, or of the
+    /// favorites, in their order.
+    pub fn row_at(&self, position: usize) -> Option<&Row> {
+        match self.listing {
+            Listing::Deals => self.rows().get(self.index(position)?),
+            Listing::Favorites => {
+                let favorite = self.favorites.get(position)?;
+                let answer = self.answers.get(&pair_of(favorite));
+                answer.map(|answer| &answer.row)
+            }
+        }
+    }
+
+    /// The place in the search's list at a position of its table, and the other way round.
     fn index(&self, position: usize) -> Option<usize> {
         let count = self.rows().len();
         (position < count).then(|| match self.reversed {
@@ -211,9 +273,77 @@ impl App {
         self.row_at(self.selected)
     }
 
-    /// The place of the selected deal in the list, best first.
+    /// The place of the selected deal in the search's list, best first. `None` in the favorites.
     pub fn selected_index(&self) -> Option<usize> {
-        self.index(self.selected)
+        match self.listing {
+            Listing::Deals => self.index(self.selected),
+            Listing::Favorites => None,
+        }
+    }
+
+    /// The selected favorite, when the favorites are shown.
+    pub fn selected_favorite(&self) -> Option<&Favorite> {
+        match self.listing {
+            Listing::Deals => None,
+            Listing::Favorites => self.favorites.get(self.selected),
+        }
+    }
+
+    /// Whether what is in memory answers for a favorite's two stations: the last search covered
+    /// them, or had the books that `r` fetched for them.
+    pub fn is_covered(&self, favorite: &Favorite) -> bool {
+        let answer = self.answers.get(&pair_of(favorite));
+        answer.is_some_and(|answer| answer.covered)
+    }
+
+    /// Shows `listing`, where it was left.
+    fn switch(&mut self, listing: Listing) {
+        if self.listing == listing {
+            return;
+        }
+        let here = (self.selected, self.detail_scroll);
+        (self.selected, self.detail_scroll) = std::mem::replace(&mut self.away, here);
+        self.listing = listing;
+        if listing == Listing::Favorites {
+            self.fill_favorite_rows();
+        }
+        self.selected = self.selected.min(self.count().saturating_sub(1));
+    }
+
+    /// Gives each favorite without a row the row of its figures, which nothing in memory answers
+    /// for yet.
+    fn fill_favorite_rows(&mut self) {
+        for favorite in self.favorites.iter() {
+            let answer = || Answer {
+                row: Row::of_favorite(favorite),
+                covered: false,
+            };
+            self.answers.entry(pair_of(favorite)).or_insert_with(answer);
+        }
+    }
+
+    /// Takes in what a search found of the favorites: the figures of `findings`, and for each of
+    /// `answers` that is still a favorite its row and whether memory answers for it. A row without
+    /// a deal does not replace one with a deal, which stays to show what it was. Returns whether
+    /// the favorites changed, so whether to keep them.
+    pub fn answered(&mut self, findings: &[Finding], answers: Vec<Answer>) -> bool {
+        let changed = self.favorites.apply(findings);
+        for answer in answers {
+            let pair = answer.pair();
+            if !self.favorites.contains(pair.0, pair.1) {
+                continue;
+            }
+            match self.answers.get_mut(&pair) {
+                Some(kept) if kept.row.has_deal() && !answer.row.has_deal() => {
+                    kept.covered = answer.covered;
+                }
+                _ => {
+                    self.answers.insert(pair, answer);
+                }
+            }
+        }
+        self.fill_favorite_rows();
+        changed
     }
 
     // What the part that fetches reports.
@@ -232,7 +362,7 @@ impl App {
                     ..Scan::default()
                 };
             }
-            Job::Recheck | Job::Interest => self.rechecking = (0, parts),
+            Job::Recheck | Job::Interest | Job::Favorite => self.rechecking = (0, parts),
             Job::Search => {}
         }
         if job != Job::Recheck {
@@ -241,7 +371,7 @@ impl App {
         self.overlay = Overlay::None;
         self.job = Some(job);
         self.status = match job {
-            Job::Search | Job::Recheck | Job::Interest => Some((title, false)),
+            Job::Search | Job::Recheck | Job::Interest | Job::Favorite => Some((title, false)),
             Job::Scan | Job::Extend => None,
         };
     }
@@ -257,25 +387,39 @@ impl App {
         self.job = None;
         self.form = None;
         self.applied_form = None;
-        self.selected = 0;
-        self.detail_scroll = 0;
+        match self.listing {
+            Listing::Deals => (self.selected, self.detail_scroll) = (0, 0),
+            Listing::Favorites => self.away = (0, 0),
+        }
         let status = self.without_order(status);
         self.say(status);
     }
 
-    pub fn rechecked(&mut self, index: usize, row: Row, status: String, problem: bool) {
+    /// A re-check is done. Its row replaces the one of the same pair in the search's list, and the
+    /// row of the favorite of its two stations, whose figures it gives as a search would (ADR
+    /// 0031). Returns whether the favorites changed, so whether to keep them.
+    pub fn rechecked(&mut self, row: Row, status: String, problem: bool) -> bool {
         self.job = None;
         self.detail_scroll = 0;
-        let status = match self.selected_index() == Some(index) {
+        let pair = row.pair();
+        let status = match self.selected_row().map(Row::pair) == Some(pair) {
             true => self.without_order(status),
             false => status,
         };
         self.status = Some((status, problem));
         if let Some(results) = &mut self.results
-            && let Some(slot) = results.rows.get_mut(index)
+            && let Some(slot) = results.rows.iter_mut().find(|slot| slot.pair() == pair)
         {
-            *slot = row;
+            *slot = row.clone();
         }
+        if !self.favorites.contains(pair.0, pair.1) {
+            return false;
+        }
+        let findings: Vec<Finding> = row::finding(&row).into_iter().collect();
+        // A favorite is re-checked where memory answers for it.
+        let covered = self.answers.get(&pair).is_none_or(|kept| kept.covered);
+        self.answers.insert(pair, Answer { row, covered });
+        self.favorites.apply(&findings)
     }
 
     /// Closes the window of an order whose deal is replaced, and adds that to what is said. So what
@@ -297,7 +441,6 @@ impl App {
     /// used and the stores that fell back to memory. The log keeps each line, and the opening form
     /// shows them joined, since the log cannot be opened from it (`w` types in a field). Typing in
     /// a field clears the form's note, and the log keeps them.
-    #[cfg(any(test, target_arch = "wasm32"))]
     pub fn opening_notes(&mut self, lines: Vec<String>) {
         if let Some(form) = &mut self.form {
             form.note = (!lines.is_empty()).then(|| lines.join(". "));
@@ -405,16 +548,115 @@ impl App {
 
     fn popup_key(&mut self, code: KeyCode) {
         let (rows, visible) = self.layout.popup;
-        match code {
-            KeyCode::Down | KeyCode::Char('j') => self.popup_scroll += 1,
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.popup_scroll = self.popup_scroll.saturating_sub(1);
-            }
-            KeyCode::PageDown => self.popup_scroll += visible,
-            KeyCode::PageUp => self.popup_scroll = self.popup_scroll.saturating_sub(visible),
-            _ => self.overlay = Overlay::None,
+        match moved(
+            code,
+            self.popup_scroll,
+            rows.saturating_sub(visible),
+            visible,
+            false,
+        ) {
+            Some(scroll) => self.popup_scroll = scroll,
+            None => self.overlay = Overlay::None,
         }
-        self.popup_scroll = self.popup_scroll.min(rows.saturating_sub(visible));
+    }
+
+    /// Marks the selected deal's two stations as a favorite, or takes the mark off, with the
+    /// figures and names of the deal on screen. `now` stands for the age of a deal that has none.
+    /// Returns whether the favorites changed. In the favorites, `m` is [`Self::remove_favorite`].
+    pub fn mark(&mut self, now: i64) -> bool {
+        let Some(row) = self.selected_row().cloned() else {
+            return false;
+        };
+        let favorite = Favorite::from_deal(&row.deal, row.from.clone(), row.to.clone(), now);
+        let pair = favorite.pair_text();
+        let said = match self.favorites.toggle(favorite) {
+            Marked::Added => {
+                // The search on screen found it, so what is in memory answers for it.
+                let answer = Answer { row, covered: true };
+                self.answers.insert(answer.pair(), answer);
+                format!("Marked as a favorite: {pair}")
+            }
+            Marked::Removed => {
+                self.answers.remove(&row.pair());
+                format!("Took the mark off: {pair}")
+            }
+        };
+        self.say(said);
+        true
+    }
+
+    /// The keys that do in the favorites what they do not do in the search's list (ADR 0031):
+    /// `M` goes back to the list; the keys that change the search go back to it and do there what
+    /// they do; `m` and `d` remove the selected favorite, and `K` and `J` move it; `Enter` selects
+    /// its deal in the list. `None` for a key that does here what it does in the list.
+    fn favorites_key(&mut self, code: KeyCode) -> Option<Action> {
+        match code {
+            KeyCode::Char('M') => self.switch(Listing::Deals),
+            KeyCode::Char('f' | 'v' | 'u' | 's' | 'S' | 'F' | 'b' | 'i') => {
+                self.switch(Listing::Deals);
+                return None;
+            }
+            KeyCode::Char('m') => return Some(self.remove_favorite("Took the mark off")),
+            KeyCode::Char('d') => return Some(self.remove_favorite("Removed from the favorites")),
+            KeyCode::Char(key @ ('K' | 'J')) => return Some(self.move_favorite(key == 'K')),
+            KeyCode::Enter => {
+                self.show_favorite(self.selected);
+            }
+            _ => return None,
+        }
+        Some(Action::None)
+    }
+
+    /// Takes the selected favorite out, says so with `said` and its pair, and asks to keep the
+    /// favorites. Its row goes, and the one after it is selected.
+    fn remove_favorite(&mut self, said: &str) -> Action {
+        let Some(gone) = self.favorites.remove(self.selected) else {
+            self.complain("There is no favorite to remove");
+            return Action::None;
+        };
+        self.say(format!("{said}: {}", gone.pair_text()));
+        self.answers.remove(&pair_of(&gone));
+        self.selected = self.selected.min(self.count().saturating_sub(1));
+        self.detail_scroll = 0;
+        Action::SaveFavorites
+    }
+
+    /// Moves the selected favorite one place up, or down, with the selection, and asks to keep the
+    /// favorites. Nothing at either end.
+    fn move_favorite(&mut self, up: bool) -> Action {
+        let moved = match up {
+            true => self.favorites.move_up(self.selected),
+            false => self.favorites.move_down(self.selected),
+        };
+        match moved {
+            Some(to) => {
+                self.selected = to;
+                Action::SaveFavorites
+            }
+            None => Action::None,
+        }
+    }
+
+    /// Selects the deal of the favorite at `index` in the search's list, and shows that list, when
+    /// the list has a deal between its two stations; otherwise says that it has none. Returns
+    /// whether it selected one.
+    fn show_favorite(&mut self, index: usize) -> bool {
+        let Some(favorite) = self.favorites.get(index) else {
+            return false;
+        };
+        let pair = pair_of(favorite);
+        let text = favorite.pair_text();
+        let found = self.rows().iter().position(|row| row.pair() == pair);
+        // The position of that place, which `S` turns round.
+        let Some(position) = found.and_then(|place| self.index(place)) else {
+            self.complain(format!("The search's list has no deal for {text}"));
+            return false;
+        };
+        self.switch(Listing::Deals);
+        self.focus = Pane::Deals;
+        self.select(position);
+        self.say(format!("Selected the deal for {text}"));
+        true
     }
 
     fn find_key(&mut self, code: KeyCode, control: bool, mut text: String) -> Action {
@@ -448,6 +690,11 @@ impl App {
                 _ => Action::None,
             };
         }
+        if self.listing == Listing::Favorites
+            && let Some(action) = self.favorites_key(code)
+        {
+            return action;
+        }
         match code {
             KeyCode::Char('q') => return Action::Quit,
             KeyCode::Char('?') => self.open(Overlay::Help),
@@ -455,7 +702,7 @@ impl App {
             KeyCode::Char('e') => self.open_order(),
             KeyCode::Char('/') => self.open(Overlay::Find(String::new())),
             KeyCode::Char('n') => self.look_on(1),
-            KeyCode::Char('N') => self.look_on(self.rows().len().saturating_sub(1)),
+            KeyCode::Char('N') => self.look_on(self.count().saturating_sub(1)),
             KeyCode::Tab | KeyCode::BackTab => {
                 self.focus = match self.focus {
                     Pane::Deals => Pane::Details,
@@ -480,6 +727,11 @@ impl App {
             KeyCode::Char('r') if self.selected_row().is_some() => return Action::Recheck,
             // With no deal selected it still restores the places from before the last `b`.
             KeyCode::Char('b') => return Action::Both,
+            // A mark touches the favorites only. It starts no search and moves no row, so a job
+            // that is running does not stand in its way.
+            KeyCode::Char('m') if self.selected_row().is_some() => return Action::Mark,
+            KeyCode::Char('m') => self.complain("There is no deal to mark"),
+            KeyCode::Char('M') => self.switch(Listing::Favorites),
             KeyCode::Char('c') if self.selected_row().is_some() => {
                 return Action::SendName(End::From);
             }
@@ -504,13 +756,14 @@ impl App {
 
     /// Whether a job that fetches runs with the list on screen.
     fn is_fetching(&self) -> bool {
-        matches!(self.job, Some(Job::Recheck | Job::Interest))
+        matches!(self.job, Some(Job::Recheck | Job::Interest | Job::Favorite))
     }
 
     fn busy(&self) -> &'static str {
         match self.job {
             Some(Job::Recheck) => "A re-check is running. Esc stops it",
             Some(Job::Interest) => "The items of interest are being fetched. Esc stops it",
+            Some(Job::Favorite) => "The books of a favorite are being fetched. Esc stops it",
             _ => "A search is running",
         }
     }
@@ -521,11 +774,24 @@ impl App {
     }
 
     /// Opens the window of the selected deal's order, unless its figures are known not to hold.
+    /// A favorite that is gone, or has no deal in memory, has none to order.
     fn open_order(&mut self) {
-        match self.selected_row().map(order::refusal) {
-            Some(None) => self.open(Overlay::Order(None)),
-            Some(Some(why)) => self.complain(why),
-            None => self.complain("There is no deal to order"),
+        let gone = self
+            .selected_favorite()
+            .is_some_and(|favorite| favorite.gone);
+        let refusal = match self.selected_row() {
+            None => Some("There is no deal to order"),
+            Some(_) if gone => {
+                Some("Not exported: the last search found it gone, and its figures are from before")
+            }
+            Some(row) if !row.has_deal() => {
+                Some("No deal between these two stations is in memory. r fetches what it lacks")
+            }
+            Some(row) => order::refusal(row),
+        };
+        match refusal {
+            None => self.open(Overlay::Order(None)),
+            Some(why) => self.complain(why),
         }
     }
 
@@ -534,14 +800,10 @@ impl App {
     }
 
     fn move_key(&mut self, code: KeyCode) {
-        let (down, up) = (
-            |at: usize, by: usize| at.saturating_add(by),
-            |at: usize, by: usize| at.saturating_sub(by),
-        );
         let (position, last, page) = match self.focus {
             Pane::Deals => (
                 self.selected,
-                self.rows().len().saturating_sub(1),
+                self.count().saturating_sub(1),
                 self.layout.table,
             ),
             Pane::Details => {
@@ -549,20 +811,12 @@ impl App {
                 (self.detail_scroll, rows.saturating_sub(visible), visible)
             }
         };
-        let page = page.max(1);
-        let moved = match code {
-            KeyCode::Down | KeyCode::Char('j') => down(position, 1),
-            KeyCode::Up | KeyCode::Char('k') => up(position, 1),
-            KeyCode::PageDown => down(position, page),
-            KeyCode::PageUp => up(position, page),
-            KeyCode::Home => 0,
-            KeyCode::End => last,
-            _ => return,
-        }
-        .min(last);
+        let Some(to) = moved(code, position, last, page.max(1), true) else {
+            return;
+        };
         match self.focus {
-            Pane::Deals => self.select(moved),
-            Pane::Details => self.detail_scroll = moved,
+            Pane::Deals => self.select(to),
+            Pane::Details => self.detail_scroll = to,
         }
     }
 
@@ -579,7 +833,7 @@ impl App {
             self.complain("Nothing to look for. / asks for it");
             return;
         }
-        let count = self.rows().len().max(1);
+        let count = self.count().max(1);
         self.look((self.selected + by) % count, by == 1);
     }
 
@@ -588,7 +842,7 @@ impl App {
         if self.find.is_empty() {
             return;
         }
-        let count = self.rows().len();
+        let count = self.count();
         let matching: Vec<usize> = (0..count)
             .filter(|&position| {
                 self.row_at(position)
@@ -616,6 +870,27 @@ impl App {
             None => self.complain(format!("No deal has '{}' in a name", self.find)),
         }
     }
+}
+
+/// Where a key moves a position in a pane or a window that has `last` as its last, and `page` rows
+/// to a page: one up or down, a page, and with `ends` to the first or the last. `None` for any
+/// other key.
+fn moved(code: KeyCode, at: usize, last: usize, page: usize, ends: bool) -> Option<usize> {
+    let to = match code {
+        KeyCode::Down | KeyCode::Char('j') => at.saturating_add(1),
+        KeyCode::Up | KeyCode::Char('k') => at.saturating_sub(1),
+        KeyCode::PageDown => at.saturating_add(page),
+        KeyCode::PageUp => at.saturating_sub(page),
+        KeyCode::Home if ends => 0,
+        KeyCode::End if ends => last,
+        _ => return None,
+    };
+    Some(to.min(last))
+}
+
+/// The locations of a favorite's two stations.
+fn pair_of(favorite: &Favorite) -> (i64, i64) {
+    (favorite.from.location, favorite.to.location)
 }
 
 /// The sort after the one that is set.
