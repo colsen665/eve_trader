@@ -18,14 +18,17 @@ checked).
 ## Decision
 - The program logs in to EVE's SSO with PKCE and the waypoint scope only. In the terminal, the
   browser is sent to the login page and the callback is answered on a loopback port fixed by the
-  registration (plan). The application is registered by the user.
+  registration (plan). The application is registered by the user. Its client ID is kept in a
+  local, gitignored file, not in the repository (chosen by the user on 2026-12-08), so a build from
+  the published code needs an application of its own.
 - The refresh token is kept in the data directory, readable by the user alone, and a key or option
   logs out and deletes it (plan). The access token is held in memory only.
 - A key in the list sets the selected deal as one entry: its source station, clearing the other
   waypoints, then its destination station. Chosen by the user.
-- A key in the favorites window sets every favorite as waypoints, in the window's order, source then
-  destination of each, with a station that repeats the one before it left out. Chosen by the user
-  for the list from the favorites; plan for the order.
+- A key in the favorites list (ADR 0031, which replaced the window) sets every favorite as
+  waypoints, in the favorites' order, source then destination of each, with a station that repeats
+  the one before it left out. Chosen by the user for the list from the favorites; plan for the
+  order.
 - The terminal comes first; the page follows in its own task, with its own security review (plan).
 
 ## Consequences

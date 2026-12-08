@@ -39,7 +39,7 @@ implements, in `docs/decisions/`.
 | [0029](docs/decisions/0029-npc-buy-orders-left-out.md) | NPC buy orders left out unless asked for | user on 2026-12-08 for leaving them out entirely by default, checking how they are identified, and the rule: over 90 days and in the owner's trades; plan for the rest | Accepted |
 | [0030](docs/decisions/0030-contracts-as-a-source.md) | Public contracts as a source | user on 2026-12-08 for contracts, items no buy order takes valued at 0, carrying what pays, the viable volume, and the item list; plan for the rest, to be confirmed after P11-2 | Accepted |
 | [0031](docs/decisions/0031-favorites.md) | Favorites | user on 2026-12-08 for station pairs, the window, the red strike-out until removal, the favorites as the list with the deal keys, and `r` fetching what an uncovered favorite lacks; plan for the rest | Accepted |
-| [0032](docs/decisions/0032-eve-login-and-waypoints.md) | EVE login and waypoints | user on 2026-12-08 for the login, a deal as one entry, and the favorites as waypoints; plan for the rest | Accepted |
+| [0032](docs/decisions/0032-eve-login-and-waypoints.md) | EVE login and waypoints | user on 2026-12-08 for the login, a deal as one entry, the favorites as waypoints, and the client ID in a local file; plan for the rest | Accepted |
 
 ## To verify against ESI
 
@@ -1597,8 +1597,9 @@ out in red while their deal is gone until removed (0031). Tasks follow `docs/orc
 Chosen by the user on 2026-12-08: an EVE login sets the autopilot through ESI, a deal's from and to
 as one entry, and the favorites as a list of waypoints (0032). Needs from the user before P13-1: an
 application registered on EVE's developer site with the scope `esi-ui.write_waypoint.v1` and a
-loopback callback, its client ID, and whether the client ID is tracked in the repository or kept in a
-local file. Tasks follow `docs/orchestration.md`.
+loopback callback, and its client ID. Chosen by the user on 2026-12-08: the client ID is kept in a
+local, gitignored file, not in the repository; the application is to be registered later, so the
+phase waits on it. Tasks follow `docs/orchestration.md`.
 
 - [ ] P13-1 EVE login in the terminal (0032)
       Depends on: none. Areas: a new `src/sso.rs` (PKCE, the authorize URL, the loopback callback,
@@ -1610,14 +1611,17 @@ local file. Tasks follow `docs/orchestration.md`.
       a refresh when the access token has expired, a refused refresh asking to log in again, the
       refresh token file written readable by the user alone and deleted by `--logout`; the README
       and `--help` tests; the Quick CI row.
-      Marks: full CI, security review, needs the client ID and where it is kept from the user.
+      Marks: full CI, security review, needs the client ID and the callback's port from the user
+      (kept in a local, gitignored file, chosen by the user on 2026-12-08; where the program looks
+      for it, and what it says when it is missing, is plan).
       Decision: may need one, 0032 updated.
       Text from the SSO is untrusted: the character's name goes to the screen only after control
       characters are taken out. The callback listener binds the loopback address only, answers one
       request, and ends. No request goes to the real SSO in tests.
 - [ ] P13-2 Waypoints from a deal and from the favorites (0032, 0031)
-      Depends on: P13-1, P12-2. Areas: `src/esi/` (the authorized `POST`), `src/tui/app.rs` and
-      `src/tui/session.rs` (keys, the job), the favorites window, the help, the footer, `README.md`
+      Depends on: P13-1, P12-4. Areas: `src/esi/` (the authorized `POST`), `src/tui/app.rs` and
+      `src/tui/session.rs` (keys, the job), the favorites list (P12-4 replaced the window), the help,
+      the footer, `README.md`
       (keys). Model: Sonnet/high.
       Acceptance: tests against the local test server that a deal sends its source with the other
       waypoints cleared and then its destination; that the favorites send every station in order,
@@ -1626,7 +1630,7 @@ local file. Tasks follow `docs/orchestration.md`.
       help and the footer; the Quick CI row.
       Marks: full CI. Decision: none (0032).
       Keys chosen from those free and reported (`w` is taken by the log; proposed: `g` in the list
-      and in the favorites window).
+      and in the favorites list).
 - [ ] P13-3 Login and waypoints in the page (0032, 0027)
       Depends on: P13-2. Areas: `web/src/`, `src/sso.rs` (the redirect flow), `src/esi/browser_store.rs`,
       `README.md` (*The page*). Model: Opus/high.
