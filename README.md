@@ -27,9 +27,14 @@ Rust 1.88 or newer. That minimum is inferred from the language features, and onl
 was tried.
 
 On its first run the program downloads CCP's static data export, which it gives as about 100 MB, and
-keeps what it needs of it: regions, systems, stargates, NPC stations, and the items with their
-packaged volumes. `--update-static` downloads it again. Nothing updates it otherwise, so an item
-newer than the kept copy is counted as unlisted and left out until then.
+keeps what it needs of it: regions, systems, stargates, NPC stations with the corporation that owns
+each, the types each NPC corporation supplies and demands (only which of the two, not the export's
+number), and the items with their packaged volumes. The search reads the corporations' trades to
+tell NPC orders from players' ([ADR 0029](docs/decisions/0029-npc-buy-orders-left-out.md)).
+`--update-static` downloads it again.
+Nothing updates it otherwise, so an item newer than the kept copy is counted as unlisted and left
+out until then. A kept file from a build with another layout is not read, so the first start of a
+build that keeps the corporations' trades downloads the export again.
 
 The static data can also be extracted without running the program:
 
@@ -39,7 +44,11 @@ cargo run --release --example extract_static_data -- <out-dir>
 
 It downloads the same export and writes only `static_data.json`, the file described under Files, as
 plain JSON into `<out-dir>`, then prints its path and size. The page (below) fetches that file and
-builds the static data from its text; compression is left to the server that serves it.
+builds the static data from its text; compression is left to the server that serves it. The file
+grew when the owners and the trades were added, and its real size is not measured. On 2026-12-06 the
+file before was 2,565,585 bytes, and the 0.4 MB gzipped given for the page predates the addition.
+Counted from the export of 2026-12-07, the addition is estimated at about 150 KB, from 5,211 station
+owners and 17,874 trade entries: an estimate from counts, not a measured file.
 
 ### The page
 
@@ -212,7 +221,7 @@ Keys of the list, which `?` also shows:
 | Key | What it does |
 | --- | --- |
 | `f` | The filter form: what is fetched and carried. With the same places, securities, jumps, and structures it searches what is in memory, and otherwise it scans |
-| `v` | The display form: the bid filters and how many hauls are listed. It searches what is in memory, and fetches only the destination's sell orders when a filter compares with them |
+| `v` | The display form: the bid filters, whether NPC buy orders take part, and how many hauls are listed. It searches what is in memory, and fetches only the destination's sell orders when a filter compares with them |
 | `u` | Scan again with the settings on screen, asking ESI about every page |
 | `r` | Re-check the selected haul: fetch only its items, and show what changed |
 | `b` | Both ways: sets From to the selected haul's destination system and then its source system, and To to the source and then the destination, by name, and scans from the cache, or searches what is in memory where the places are those in memory, as `f` does. `b` again, while From and To are still what it set, puts the earlier ones back, with no haul selected too |
@@ -287,6 +296,15 @@ settings could have found, and only a scan finds new items. In the view's detail
 interest has an `i` before its name.
 
 `--scan-stats` scans and prints what it fetched and what it cost, without searching.
+It also counts the orders as downloaded, buy and sell apart and with nothing left out: by
+duration (each value over 90 days, and the orders of 90 days or fewer together), by NPC station or
+structure, and how many over 90 days are partly filled. For each duration over 90 days, and for
+orders in NPC stations of exactly 90 days, it lists the five orders with the lowest IDs: type,
+station, price, quantity left, issue date, and the range of a buy order, to find them in the
+type's market window in game. It also counts, per side, the orders over 90 days in NPC stations that
+their station owner's trades do not list on that side, which the program takes to be players'
+orders, so that the check of the rule can be run again. That an order over 90 days is an NPC's is
+unverified.
 
 ### Options
 
@@ -310,6 +328,7 @@ interest has an `i` before its name.
 | `--min-volume UNITS` | The least units on the buy orders within 10% of an item's best bid |
 | `--max-spread PERCENT` | The most the lowest ask may be above the best bid, in percent of the bid |
 | `--min-imbalance PERCENT` | The least units bid less units offered, each within 10% of the best, from -100 to 100 |
+| `--include-npc-orders` | Let NPC buy orders take part: sell to them, and count them in the bid filters. Left out by default |
 | `--hide-flagged` | Leave flagged orders and items out of every cargo |
 | `--sort KEY` | `jump`, `profit`, `roi`, or `m3`. `jump` by default |
 | `--depth N` | How many hauls to list. 10 by default, at most 1000 |
@@ -328,8 +347,21 @@ interest has an `i` before its name.
 
 Amounts take `k`, `M`, `B`, and `T`, such as `1.5M`. The bid filters, from `--skip-bids` to `--min-imbalance`, are off
 unless set. They leave an item's best bid out of its price until the bids behind it pass, and never
-look at what is bought. A buy order lasting over 90 days is taken to be an NPC's that stays, which
-is **unverified**, and is not left out. `--max-spread` and `--min-imbalance` also fetch the destination's sell orders.
+look at what is bought. `--max-spread` and `--min-imbalance` also fetch the destination's sell orders.
+
+An order is taken to be an NPC's when it lasts over 90 days and the corporation that owns its
+station lists its type in its trades, as demand for a buy order and as supply for a sell order
+([ADR 0029](docs/decisions/0029-npc-buy-orders-left-out.md)). A buy order that lasts over 90 days and
+is outside its owner's trades counts as a player's. NPC buy orders are left out of the search
+entirely by default: no cargo is sold to them, and they count towards none of the bid filters, the
+`1` flag, or the spread and imbalance figures. `--include-npc-orders`, or *NPC buy orders* in the
+display form (`v`), brings them back: they are then never left out by a bid filter, and count towards
+the figures of the other bids. NPC sell orders are always bought from. Changing the setting searches
+what is in memory and fetches nothing, and it is kept with the other settings, off where a saved file
+lacks it. A re-check that finds a haul left out by it says so, as "NPC buy orders left out (v)", alone or
+with the flag toggle and the bid filters; the figures it shows for the haul are those with them let in.
+That the rule picks NPC orders outside The Forge, and that NPC buy orders stay available
+to sell to, are **unverified**.
 
 A displayed security rounds as the game shows it, so a system of 0.45 passes a floor of 0.5.
 
@@ -416,8 +448,11 @@ These are assumptions the results depend on that have not been checked in the ga
   taken from CCP's text and **unverified**.
 - That the tax of the delivery station applies when a bid placed elsewhere is filled there, and not
   that of the station where it was placed: **unverified**.
-- That buy orders lasting over 90 days are NPC orders that stay available: **unverified**. The bid
-  filters never leave them out.
+- That orders lasting over 90 days at a station whose owner lists their type are NPC orders, outside
+  The Forge: **unverified**. It was checked in The Forge on 2026-12-08, where every order lasting 365
+  days was in its owner's list, and a few by their issuer in game. Where a long-lived order is outside
+  its owner's list the program takes it to be a player's. Whether NPC buy orders stay available to sell
+  to is **unverified** in game; with `--include-npc-orders` the bid filters never leave them out.
 - Whether a buy order's range in jumps counts a path through another region: **unverified**. The
   program counts the gate distance on the full stargate graph, limited to the order's region.
 - Whether a ranged buy order placed in a structure can be filled from an NPC station: **unverified**.

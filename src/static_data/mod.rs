@@ -11,6 +11,7 @@ pub use error::StaticDataError;
 pub use security::{SecurityFilter, displayed_security};
 
 use std::collections::{BTreeSet, HashMap};
+use std::num::NonZeroI32;
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,12 +35,30 @@ pub struct Item {
     pub volume: f64,
 }
 
+/// An NPC station.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Station {
+    system: i32,
+    /// The owning corporation, if the export names one.
+    owner: Option<NonZeroI32>,
+}
+
+/// The types an NPC corporation sells (supply, matched to NPC sell orders) and buys (demand,
+/// matched to NPC buy orders), each sorted for a binary search (ADR 0029).
+#[derive(Debug, Clone, Default)]
+struct Trades {
+    supply: Vec<i32>,
+    demand: Vec<i32>,
+}
+
 /// The default is empty: every lookup misses.
 #[derive(Debug, Clone, Default)]
 pub struct StaticData {
     regions: HashMap<i32, String>,
     systems: HashMap<i32, System>,
-    station_systems: HashMap<i64, i32>,
+    stations: HashMap<i64, Station>,
+    /// By corporation, for those that trade.
+    trades: HashMap<i32, Trades>,
     items: HashMap<i32, Item>,
 }
 
@@ -85,7 +104,7 @@ impl StaticData {
             neighbours.entry(from).or_default().insert(to);
         }
         let mut stations: HashMap<i32, BTreeSet<i64>> = HashMap::new();
-        for (station, system) in &file.stations {
+        for (station, system, _) in &file.stations {
             stations.entry(*system).or_default().insert(*station);
         }
         let systems = file
@@ -114,7 +133,23 @@ impl StaticData {
         Self {
             regions: file.regions.into_iter().collect(),
             systems,
-            station_systems: file.stations.into_iter().collect(),
+            stations: file
+                .stations
+                .into_iter()
+                .map(|(id, system, owner)| {
+                    let owner = NonZeroI32::new(owner);
+                    (id, Station { system, owner })
+                })
+                .collect(),
+            trades: file
+                .trades
+                .into_iter()
+                .map(|(corporation, mut supply, mut demand)| {
+                    supply.sort_unstable();
+                    demand.sort_unstable();
+                    (corporation, Trades { supply, demand })
+                })
+                .collect(),
             items: file
                 .types
                 .into_iter()
@@ -165,7 +200,25 @@ impl StaticData {
     }
 
     pub fn station_system(&self, station: i64) -> Option<i32> {
-        self.station_systems.get(&station).copied()
+        self.stations.get(&station).map(|station| station.system)
+    }
+
+    /// Whether the corporation that owns this NPC station lists the type the way an NPC order of
+    /// that side is matched: as demand for a buy order (`buy`), as supply for a sell order. False
+    /// for a structure, an unknown station, a station whose owner is not named, an owner that
+    /// lists nothing, and a type it lists on the other side or not at all (ADR 0029).
+    pub fn trades_as_npc(&self, station: i64, type_id: i32, buy: bool) -> bool {
+        let Some(owner) = self
+            .stations
+            .get(&station)
+            .and_then(|station| station.owner)
+        else {
+            return false;
+        };
+        self.trades.get(&owner.get()).is_some_and(|trades| {
+            let types = if buy { &trades.demand } else { &trades.supply };
+            types.binary_search(&type_id).is_ok()
+        })
     }
 
     pub fn item(&self, type_id: i32) -> Option<&Item> {
@@ -181,7 +234,7 @@ impl StaticData {
                 .values()
                 .map(|system| system.neighbours.len())
                 .sum(),
-            stations: self.station_systems.len(),
+            stations: self.stations.len(),
             items: self.items.len(),
         }
     }
@@ -216,12 +269,88 @@ mod tests {
         let jita = data.system(30000142).unwrap();
         assert_eq!(jita.security, 9, "0.9459 is displayed as 0.9");
         assert_eq!(jita.neighbours, [30000144]);
-        assert_eq!(jita.stations, [60003760]);
+        assert_eq!(jita.stations, [60003760, 60003762]);
         assert_eq!(data.system_by_name("jITA"), Some(30000142));
         assert_eq!(data.region_by_name("the forge"), Some(10000002));
         assert_eq!(data.station_system(60003760), Some(30000142));
         assert_eq!(data.item(34).unwrap().volume, 0.01);
         assert_eq!(data.item(35), None);
+    }
+
+    #[test]
+    fn a_station_owner_supplies_or_demands_what_it_trades() {
+        let data = StaticData::from_file(sample());
+        // The owner of 60003760 sells 3587 and buys 3643; 34 is listed as 0, which is neither.
+        assert!(
+            data.trades_as_npc(60003760, 3587, false),
+            "supply, a sell order"
+        );
+        assert!(
+            !data.trades_as_npc(60003760, 3587, true),
+            "supply, a buy order"
+        );
+        assert!(
+            data.trades_as_npc(60003760, 3643, true),
+            "demand, a buy order"
+        );
+        assert!(
+            !data.trades_as_npc(60003760, 3643, false),
+            "demand, a sell order"
+        );
+        for buy in [false, true] {
+            assert!(!data.trades_as_npc(60003760, 34, buy), "a trade of 0");
+            assert!(
+                !data.trades_as_npc(60003760, 35, buy),
+                "a type it does not trade"
+            );
+            assert!(
+                !data.trades_as_npc(1_000_000_000_001, 3587, buy),
+                "a structure"
+            );
+            assert!(!StaticData::default().trades_as_npc(60003760, 3587, buy));
+        }
+        // Another station's owner trades the type 3587 as supply only.
+        assert!(data.trades_as_npc(60003761, 3587, false));
+        assert!(
+            !data.trades_as_npc(60003761, 3643, true),
+            "its owner's, not another's"
+        );
+    }
+
+    #[test]
+    fn the_types_are_found_wherever_they_stand_in_the_list() {
+        let mut file = sample();
+        file.trades = vec![(1000035, vec![9, 3, 7, 1], vec![8, 2])];
+        let data = StaticData::from_file(file);
+        for id in [1, 3, 7, 9] {
+            assert!(data.trades_as_npc(60003760, id, false), "{id}");
+        }
+        for id in [2, 8] {
+            assert!(data.trades_as_npc(60003760, id, true), "{id}");
+        }
+        assert!(!data.trades_as_npc(60003760, 5, false) && !data.trades_as_npc(60003760, 5, true));
+    }
+
+    #[test]
+    fn a_station_whose_owner_lists_nothing_or_is_not_named_has_no_trade() {
+        let mut file = sample();
+        file.stations.push((60003763, 30000142, 1000005));
+        let data = StaticData::from_file(file);
+        // 1000005 is in the export without trades; 60003762 has no `ownerID` in the archive.
+        for buy in [false, true] {
+            assert!(
+                !data.trades_as_npc(60003763, 3587, buy),
+                "an owner with no trades"
+            );
+            assert!(!data.trades_as_npc(60003762, 3587, buy), "no owner named");
+        }
+    }
+
+    #[test]
+    fn the_file_keeps_the_sign_and_not_the_number() {
+        let text = serde_json::to_string(&sample()).unwrap();
+        assert!(text.contains(r#""trades":[[1000035,[3587],[3643]],[1000004,[3587],[]]]"#));
+        assert!(!text.contains("0.25") && !text.contains("0.5379"), "{text}");
     }
 
     #[test]
@@ -241,7 +370,8 @@ mod tests {
         let from_text = StaticData::from_text(&text).unwrap();
         assert_eq!(from_text.regions, loaded.regions);
         assert_eq!(from_text.systems, loaded.systems);
-        assert_eq!(from_text.station_systems, loaded.station_systems);
+        assert_eq!(from_text.stations, loaded.stations);
+        assert_eq!(from_text.trades.len(), loaded.trades.len());
         assert_eq!(from_text.items, loaded.items);
         assert!(!from_text.items.is_empty() && !from_text.systems.is_empty());
         let _ = std::fs::remove_dir_all(dir);
@@ -261,6 +391,17 @@ mod tests {
             version: file::VERSION - 1,
             ..sample()
         };
+        // The case `older` and the test below miss: a real kept file of version 2 has stations of
+        // two elements, so it fails to parse before the version is read. It is not read either way,
+        // which makes the program download the export (`main` does when `load` gives `None`).
+        let version_2 = r#"{"version":2,"regions":[],"systems":[],"gates":[],
+            "stations":[[60003760,30000142]],"types":[]}"#;
+        assert!(StaticData::from_text(version_2).is_err());
+        let dir = scratch_dir("static_version_2");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(file::path(&dir), version_2).unwrap();
+        assert!(StaticData::load(&dir).is_none());
+        let _ = std::fs::remove_dir_all(dir);
         let text = serde_json::to_string(&older).unwrap();
         let error = StaticData::from_text(&text).unwrap_err();
         assert!(

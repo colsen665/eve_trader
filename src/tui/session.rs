@@ -764,7 +764,7 @@ fn said_of(row: &Row, items: usize) -> (String, bool) {
             let (by, too) = match &checked.without {
                 Some(it) if it.meets_minimums => (it.by.name(), ""),
                 Some(it) => (it.by.name(), ". Below the minimums too"),
-                None => ("", ""),
+                None => (String::new(), ""),
             };
             (
                 format!("{done}, still profitable, but your filters leave it out: {by}{too}"),

@@ -1,15 +1,17 @@
 use eve_trader::cli::{self, Args};
 use eve_trader::engine::{Engine, NOTHING_MATCHES, Step, spent_text};
 use eve_trader::esi::cache::Cache;
-use eve_trader::esi::markets::Side;
+use eve_trader::esi::markets::{MarketOrder, Side};
 use eve_trader::esi::{Freshness, LogSink, unix_now};
 use eve_trader::format::format_number;
 use eve_trader::graph::Graph;
 use eve_trader::interest::{class, class_text};
+use eve_trader::market::durations::Durations;
 use eve_trader::market::fetch::{Progress, older_pages, scan};
 use eve_trader::market::outage::Watch;
 use eve_trader::market::query::Ends;
 use eve_trader::market::snapshot::Snapshot;
+use eve_trader::names::StationNames;
 use eve_trader::options::{Options, Settings};
 use eve_trader::report::Report;
 use eve_trader::tui;
@@ -341,6 +343,18 @@ async fn scan_stats(args: &Args, paths: &Paths, statics: &StaticData) -> Result<
         count(snapshot.left_out.of_unknown_types),
         count(snapshot.left_out.unknown_types.len())
     );
+    // Counted over the books as downloaded, so nothing is filtered. A station's name is shown when
+    // an earlier run has fetched it, else its system and ID.
+    let station_names = StationNames::load(&paths.data);
+    let durations = Durations::count(&books, statics);
+    let type_name = |id: i32| statics.item(id).map_or("?", |item| &item.name).to_string();
+    let place =
+        |order: &MarketOrder| station_names.label(order.location_id, order.system_id, statics);
+    for (title, side) in [(Side::Sell, &durations.sells), (Side::Buy, &durations.buys)] {
+        for line in side.lines(title.as_str(), &type_name, &place) {
+            println!("{line}");
+        }
+    }
     let pages: u32 = books.iter().map(|book| book.pages).sum();
     let mixed = books.iter().filter(|book| book.mixed).count();
     println!(

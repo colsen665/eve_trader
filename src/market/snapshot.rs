@@ -91,8 +91,15 @@ impl Snapshot {
             self.left_out.of_unknown_types += 1;
             self.left_out.unknown_types.insert(order.type_id);
         } else {
-            let orders = self.side_mut(side).entry(order.type_id).or_default();
-            orders.push(*order);
+            // The one place an order is classified: the search reads the flag (ADR 0029).
+            let order = MarketOrder {
+                npc: order.is_npc_on(statics, side),
+                ..*order
+            };
+            self.side_mut(side)
+                .entry(order.type_id)
+                .or_default()
+                .push(order);
         }
     }
 
@@ -226,7 +233,7 @@ fn sort(orders: &mut [MarketOrder], side: Side) {
 mod tests {
     use super::*;
     use crate::esi::markets::{FIRST_STRUCTURE_ID, OrderRange};
-    use crate::graph::tests::world;
+    use crate::graph::tests::{traded_world, world};
     use crate::market::reach::tests::order;
 
     fn with(id: i64, type_id: i32, location_id: i64, price: f64) -> MarketOrder {
@@ -267,6 +274,34 @@ mod tests {
         assert_eq!(ids(&snapshot.buys), [1, 2, 3]);
         assert_eq!(snapshot.as_of[&(1, Side::Buy)], 5);
         assert_eq!(snapshot.types_on_both_sides(), 1);
+    }
+
+    #[test]
+    fn an_order_is_classified_as_an_npcs_once_when_it_enters_the_snapshot() {
+        // The owner of every station supplies type 1 and demands type 2.
+        let statics = traded_world(&[(1, 0.9, 1)], &[], &[1], &[2]);
+        let long = |id, type_id, duration| MarketOrder {
+            duration,
+            ..with(id, type_id, 60_000_001, 5.0)
+        };
+        let sells = vec![long(1, 1, 365), long(2, 1, 90), long(3, 2, 365)];
+        let buys = vec![long(4, 2, 365), long(5, 2, 90), long(6, 1, 365)];
+        let books = [book(Side::Sell, sells), book(Side::Buy, buys)];
+        let mut snapshot = Snapshot::new(&books, false, &statics);
+        let npcs = |snapshot: &Snapshot| {
+            let of = |orders: &ByType| -> Vec<i64> {
+                let found = orders.values().flatten().filter(|order| order.npc);
+                found.map(|order| order.order_id).collect()
+            };
+            (of(&snapshot.sells), of(&snapshot.buys))
+        };
+        assert_eq!(npcs(&snapshot), (vec![1], vec![4]));
+        // A re-check puts the orders of a type in again, and they are classified too.
+        let again = [long(7, 2, 365), long(8, 2, 30)];
+        let mut fresh = book(Side::Buy, again.to_vec());
+        fresh.as_of = Some(50);
+        snapshot.replace_type(&fresh, 2, false, &statics);
+        assert_eq!(npcs(&snapshot), (vec![1], vec![7]));
     }
 
     #[test]

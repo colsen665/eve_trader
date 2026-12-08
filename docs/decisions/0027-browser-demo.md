@@ -76,7 +76,8 @@ The repository is published (user, 2026-12-06), at https://github.com/colsen665/
   binaryen with `curl --proto '=https' --tlsv1.2 --retry 3`; and fails the build when the extracted
   `static_data.json` is outside 1,000,000 to 16,000,000 bytes, is not JSON, or has fewer than 50
   regions, 4,000 systems, 7,000 gate records, 2,500 stations, or 10,000 types (on 2026-12-06: 114,
-  8,490, 13,982, 5,211, and 27,515, in 2,565,585 bytes).
+  8,490, 13,982, 5,211, and 27,515, in 2,565,585 bytes). P10-5 added a floor of 60 corporations with
+  trades, since 184 were counted in the export of 2026-12-07.
 - Two settings of the repository are required, since a pushed branch can change the workflow file
   but not them: Pages with GitHub Actions as its source, and the `github-pages` environment with a
   deployment branch rule that allows `master` alone. The rule keeps a push to another branch from

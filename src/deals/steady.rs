@@ -89,8 +89,9 @@ impl Asks {
 /// those below it count towards the figures.
 ///
 /// The best bid is left out until what is behind the next one meets the thresholds, so an item with
-/// steady buyers is kept when someone overbids. A long-lived order is never left out. It counts
-/// towards the figures of the others.
+/// steady buyers is kept when someone overbids. An NPC order, which is among `bids` only with
+/// `--include-npc-orders` (ADR 0029), is never left out. It counts towards the figures of the
+/// others.
 pub fn steady<'a>(
     bids: &[&'a MarketOrder],
     asks: Option<Asks>,
@@ -100,11 +101,11 @@ pub fn steady<'a>(
     let mut kept = bids.to_vec();
     let mut skip = filter.skip;
     kept.retain(|order| {
-        let skipped = skip > 0 && !order.is_long_lived();
+        let skipped = skip > 0 && !order.npc;
         skip -= usize::from(skipped);
         !skipped
     });
-    while let Some(index) = kept.iter().position(|order| !order.is_long_lived()) {
+    while let Some(index) = kept.iter().position(|order| !order.npc) {
         let best = kept[index].price;
         if best <= floor || filter.passes(best, &kept, asks) {
             break;
@@ -140,7 +141,7 @@ mod tests {
     }
 
     fn npc(mut book: Vec<MarketOrder>, index: usize) -> Vec<MarketOrder> {
-        book[index].duration = 365;
+        book[index].npc = true;
         book
     }
 
@@ -249,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_lived_order_is_never_left_out() {
+    fn an_npc_order_is_never_left_out() {
         let book = npc(book(&[(500.0, 1), (400.0, 1), (300.0, 1)]), 1);
         let skip = BidFilter { skip: 2, ..NONE };
         assert_eq!(prices(&book, None, skip, 0.0), [400.0]);
@@ -263,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_lived_order_stands_behind_the_others() {
+    fn an_npc_order_stands_behind_the_others() {
         let book = npc(book(&[(100.0, 1), (95.0, 1)]), 1);
         assert_eq!(
             prices(

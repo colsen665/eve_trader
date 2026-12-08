@@ -2,7 +2,7 @@
 
 use super::markets::{MarketOrder, OrderRange, Side};
 use super::test_server::{Reply, Request, Server};
-use crate::graph::tests::world;
+use crate::graph::tests::traded_world;
 use crate::static_data::StaticData;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -55,9 +55,17 @@ pub(crate) struct TestMarket {
 
 /// 1 - 2 - 3 in region 1 and 3 - 4 to region 2, all high security, each with one station.
 pub(crate) fn statics() -> StaticData {
-    world(
+    traded_statics(&[], &[])
+}
+
+/// `statics`, where the owner of every station supplies the types `supply` and demands the types
+/// `demand` (ADR 0029).
+pub(crate) fn traded_statics(supply: &[i32], demand: &[i32]) -> StaticData {
+    traded_world(
         &[(1, 0.9, 1), (2, 0.9, 1), (3, 0.7, 1), (4, 0.6, 2)],
         &[(1, 2), (2, 3), (3, 4)],
+        supply,
+        demand,
     )
 }
 
@@ -81,6 +89,8 @@ pub(crate) fn order(
         duration: 90,
         range: OrderRange::Station,
         is_buy_order: side == Side::Buy,
+        partly_filled: false,
+        npc: false,
     }
 }
 

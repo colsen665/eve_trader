@@ -190,6 +190,39 @@ pub(crate) mod tests {
         stations: i64,
         names: &[(i32, &str)],
     ) -> StaticData {
+        built_world(systems, gates, stations, names, &[], &[])
+    }
+
+    /// `world`, where the corporation that owns every station supplies the types `supply` and
+    /// demands the types `demand`, which is what makes a long-lived order an NPC's (ADR 0029).
+    pub(crate) fn traded_world(
+        systems: &[(i32, f64, i32)],
+        gates: &[(i32, i32)],
+        supply: &[i32],
+        demand: &[i32],
+    ) -> StaticData {
+        built_world(systems, gates, 1, &[], supply, demand)
+    }
+
+    /// `crowded_world` with the trades of `traded_world`.
+    pub(crate) fn crowded_traded_world(
+        systems: &[(i32, f64, i32)],
+        gates: &[(i32, i32)],
+        stations: i64,
+        supply: &[i32],
+        demand: &[i32],
+    ) -> StaticData {
+        built_world(systems, gates, stations, &[], supply, demand)
+    }
+
+    fn built_world(
+        systems: &[(i32, f64, i32)],
+        gates: &[(i32, i32)],
+        stations: i64,
+        names: &[(i32, &str)],
+        supply: &[i32],
+        demand: &[i32],
+    ) -> StaticData {
         let name = |id: i32| match names.iter().find(|(named, _)| *named == id) {
             Some((_, name)) => name.to_string(),
             None => format!("S{id}"),
@@ -207,14 +240,14 @@ pub(crate) mod tests {
         let gates: Vec<(i32, i32)> = gates.iter().flat_map(|&(a, b)| [(a, b), (b, a)]).collect();
         let stations: Vec<_> = systems
             .iter()
-            .flat_map(|s| (0..stations).map(move |number| (station(s.0, number), s.0)))
+            .flat_map(|s| (0..stations).map(move |number| (station(s.0, number), s.0, 1_000_000)))
             .collect();
         let types: Vec<_> = (1..=9)
             .map(|id| serde_json::json!({"id": id, "name": format!("T{id}"), "volume": 1.0}))
             .collect();
         StaticData::from_json(&serde_json::json!({
             "version": 2, "regions": regions, "systems": systems_json, "gates": gates,
-            "stations": stations, "types": types,
+            "stations": stations, "types": types, "trades": [[1_000_000, supply, demand]],
         }))
     }
 

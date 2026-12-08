@@ -4,7 +4,7 @@ use crate::deals::Limits;
 use crate::deals::steady::BidFilter;
 use crate::esi::cache::scratch_dir;
 use crate::esi::markets::FIRST_STRUCTURE_ID;
-use crate::esi::test_market::{TAKEN, TestMarket, order, statics};
+use crate::esi::test_market::{TAKEN, TestMarket, order, statics, traded_statics};
 use crate::graph::tests::world;
 use crate::market::query::{Place, parse_floor, parse_security};
 
@@ -22,6 +22,7 @@ fn params() -> Params {
         depth: 10,
         hide_flagged: false,
         bids: BidFilter::default(),
+        include_npc: false,
     }
 }
 
@@ -480,7 +481,7 @@ async fn a_haul_that_the_flag_toggle_leaves_out_is_not_gone() {
         .unwrap();
     assert_eq!(found.deal, None);
     let left_out = found.left_out.unwrap();
-    assert_eq!(left_out.by, Filter::Flags);
+    assert_eq!(left_out.by, Filter::FLAGS);
     assert_eq!(left_out.deal.profit, deal.profit);
     assert!(left_out.deal.flags.new);
     assert_eq!(market.targets(before).len(), 4, "nothing more is asked for");
@@ -490,6 +491,149 @@ async fn a_haul_that_the_flag_toggle_leaves_out_is_not_gone() {
         .await
         .unwrap();
     assert!(found.deal.is_some() && found.left_out.is_none());
+}
+
+/// `two_bids_each`, where the owner of every station demands items 1 and 2 and every buy order
+/// lasts 365 days, so that each is an NPC's. The deal is the one found with them let in.
+async fn npc_bids() -> (TestMarket, Arc<Engine>, Arc<RwLock<Loaded>>, Deal) {
+    let market = TestMarket::start().await;
+    market.change(|state| {
+        let second = [
+            order(24, Side::Buy, 1, 4, 19.0, 80),
+            order(25, Side::Buy, 2, 4, 14.0, 80),
+        ];
+        state.orders.extend(second.map(|order| (2, order)));
+        for (_, order) in &mut state.orders {
+            if order.is_buy_order {
+                order.duration = 365;
+            }
+        }
+    });
+    let query = Query {
+        from: Place::System(1).into(),
+        to: Place::System(4).into(),
+        ..Query::default()
+    };
+    let statics = traded_statics(&[], &[1, 2]);
+    let (engine, data) = loaded_with(&market, query, statics, &STATIONS).await;
+    let deal = first(&engine, &data, &with_npcs());
+    (market, engine, data, deal)
+}
+
+fn with_npcs() -> Params {
+    Params {
+        include_npc: true,
+        ..params()
+    }
+}
+
+#[tokio::test]
+async fn a_haul_whose_buyers_are_npcs_is_not_gone_and_says_so() {
+    let (market, engine, data, deal) = npc_bids().await;
+    market.change(|state| state.modified = Some(TAKEN + 300));
+    let before = market.server.requests().len();
+    let found = engine
+        .recheck(&data, &params(), &deal, |_| ())
+        .await
+        .unwrap();
+    assert_eq!(found.deal, None, "NPC buy orders are left out");
+    let left_out = found.left_out.unwrap();
+    assert_eq!(left_out.by, Filter::NPC);
+    assert_eq!(left_out.by.name(), "NPC buy orders left out (v)");
+    assert_eq!(left_out.deal.profit, deal.profit);
+    assert_eq!(
+        market.targets(before).len(),
+        4,
+        "counted in memory, nothing more is asked for"
+    );
+    // With them let in it is an ordinary deal, and nothing is left out.
+    let found = engine
+        .recheck(&data, &with_npcs(), &deal, |_| ())
+        .await
+        .unwrap();
+    assert!(found.deal.is_some() && found.left_out.is_none());
+}
+
+#[tokio::test]
+async fn npc_buy_orders_are_named_with_the_others_only_when_the_haul_needs_them_lifted() {
+    let (market, engine, data, deal) = npc_bids().await;
+    // Flagged for being new as well: lifting either of the two alone leaves the haul out.
+    make_new(&market, &[1, 2]);
+    let found = engine
+        .recheck(&data, &hiding(), &deal, |_| ())
+        .await
+        .unwrap();
+    assert_eq!(found.deal, None);
+    let left_out = found.left_out.unwrap();
+    assert_eq!(left_out.by, Filter::of(true, false, true));
+    assert_eq!(left_out.by.name(), "flags (F) and NPC buy orders (v)");
+    // With the NPC orders let in, the flags alone are named.
+    let found = engine
+        .recheck(
+            &data,
+            &Params {
+                include_npc: true,
+                ..hiding()
+            },
+            &deal,
+            |_| (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(found.left_out.unwrap().by, Filter::FLAGS);
+}
+
+#[tokio::test]
+async fn what_is_left_out_is_counted_with_as_few_fills_as_the_causes_need() {
+    use std::cell::Cell;
+    let (_market, _engine, _data, deal) = npc_bids().await;
+    let all = Params {
+        hide_flagged: true,
+        include_npc: false,
+        ..skipping(params(), 1)
+    };
+    // Nothing applies, so nothing is filled.
+    let none = Params {
+        include_npc: true,
+        ..params()
+    };
+    let fills = Cell::new(0);
+    let counted = |lifted: &Params| {
+        fills.set(fills.get() + 1);
+        Some(Deal {
+            profit: lifted.min_profit,
+            ..deal.clone()
+        })
+    };
+    assert_eq!(left_out(None, &none, &counted), None);
+    assert_eq!(fills.get(), 0);
+    // One applies, so one fill tells what it leaves out, and it is named without more.
+    fills.set(0);
+    let found = left_out(None, &params(), &counted).unwrap();
+    assert_eq!((found.by, fills.get()), (Filter::NPC, 1));
+    // All three apply, and any two lifted are enough: none is needed and none lifts it alone, so
+    // all are named.
+    let two = |lifted: &Params| {
+        let count = usize::from(!lifted.hide_flagged)
+            + usize::from(!lifted.bids.is_active())
+            + usize::from(lifted.include_npc);
+        (count >= 2).then(|| deal.clone())
+    };
+    assert_eq!(
+        left_out(None, &all, &two).unwrap().by,
+        Filter::of(true, true, true)
+    );
+    // Any one lifted is enough: each is named.
+    let one = |lifted: &Params| {
+        let count = usize::from(!lifted.hide_flagged)
+            + usize::from(!lifted.bids.is_active())
+            + usize::from(lifted.include_npc);
+        (count >= 1).then(|| deal.clone())
+    };
+    assert_eq!(
+        left_out(None, &all, &one).unwrap().by,
+        Filter::of(true, true, true)
+    );
 }
 
 #[tokio::test]
@@ -503,7 +647,7 @@ async fn a_haul_that_the_bid_filters_leave_out_is_not_gone() {
     let found = engine.recheck(&data, &params, &deal, |_| ()).await.unwrap();
     assert_eq!(found.deal, None);
     let left_out = found.left_out.unwrap();
-    assert_eq!(left_out.by, Filter::Bids);
+    assert_eq!(left_out.by, Filter::BIDS);
     assert_eq!(left_out.deal.profit, 80.0 * 10.0 + 40.0 * 5.0);
 }
 
@@ -521,21 +665,21 @@ async fn a_spread_that_leaves_a_haul_out_is_not_gone_either() {
     params.bids.max_spread = Some(10.0);
     let found = engine.recheck(&data, &params, &deal, |_| ()).await.unwrap();
     assert_eq!(found.deal, None);
-    assert_eq!(found.left_out.unwrap().by, Filter::Bids);
+    assert_eq!(found.left_out.unwrap().by, Filter::BIDS);
 }
 
 #[tokio::test]
 async fn what_leaves_a_haul_out_is_told_apart_when_both_are_set() {
     let cases: [(&[i32], usize, i64, Filter); 4] = [
         // The toggle alone hides every bid, and of the two there are the filter skips one.
-        (&[1, 2], 1, i64::MAX, Filter::Flags),
+        (&[1, 2], 1, i64::MAX, Filter::FLAGS),
         // Nothing is flagged, and the filter skips both.
-        (&[], 2, i64::MAX, Filter::Bids),
+        (&[], 2, i64::MAX, Filter::BIDS),
         // Each of them leaves out everything.
-        (&[1, 2], 2, i64::MAX, Filter::Both),
+        (&[1, 2], 2, i64::MAX, Filter::of(true, true, false)),
         // The toggle hides the first bids and the filter skips the only ones left. Either alone
         // would leave one.
-        (&[1, 2], 1, 24, Filter::Both),
+        (&[1, 2], 1, 24, Filter::of(true, true, false)),
     ];
     for (types, skip, new_below, by) in cases {
         let (market, engine, data, deal) = two_bids_each().await;
@@ -608,7 +752,7 @@ async fn a_remainder_below_a_minimum_says_whether_the_filters_are_why() {
     let left_out = found.left_out.unwrap();
     assert_eq!(
         (left_out.by, left_out.deal.profit),
-        (Filter::Flags, deal.profit)
+        (Filter::FLAGS, deal.profit)
     );
     let found = engine
         .recheck(&data, &minimum(1e6), &deal, |_| ())
@@ -637,7 +781,7 @@ async fn both_filters_are_named_for_a_minimum_that_needs_both_lifted() {
     };
     let found = engine.recheck(&data, &params, &deal, |_| ()).await.unwrap();
     assert!(found.deal.is_some());
-    assert_eq!(found.left_out.unwrap().by, Filter::Both);
+    assert_eq!(found.left_out.unwrap().by, Filter::of(true, true, false));
 }
 
 #[tokio::test]
@@ -839,7 +983,7 @@ async fn what_is_left_out_is_told_with_the_tax_of_the_place() {
     let found = engine.recheck(&data, &skip, &deal, |_| ()).await.unwrap();
     assert_eq!(found.deal, None);
     let left_out = found.left_out.expect("still profitable without the filter");
-    assert_eq!((left_out.by, left_out.deal), (Filter::Bids, deal));
+    assert_eq!((left_out.by, left_out.deal), (Filter::BIDS, deal));
     let (engine, data) = half_tax(&market, &ENDED).await;
     let deal = first(&engine, &data, &taxed());
     let found = engine.recheck(&data, &skip, &deal, |_| ()).await.unwrap();

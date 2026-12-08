@@ -134,6 +134,8 @@ pub(crate) mod tests {
             duration: 90,
             range,
             is_buy_order: true,
+            partly_filled: false,
+            npc: false,
         }
     }
 

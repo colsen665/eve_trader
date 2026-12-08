@@ -1,7 +1,8 @@
 # How market orders are matched into hauls
 
-For a developer who will change the search, such as P10-3 (NPC buy orders left out by default) or
-P11-3 (contracts as a source). It follows the data from the downloaded books to the list of hauls.
+For a developer who will change the search, such as P11-3 (contracts as a source). P10-3 (NPC buy
+orders left out by default) is built since the commit below; where a passage was written before it,
+it is marked. It follows the data from the downloaded books to the list of hauls.
 The ADRs say why; this document says where and how. Code is cited as `path:line` or by function
 name, as of 2026-12-08. Line numbers go stale; the function names are the stable reference.
 
@@ -44,7 +45,7 @@ flowchart TD
     Q["Query: places, securities, max jumps, structures"] --> E["Ends::find: source and destination systems"]
     E --> B["Ends::books: region books to fetch"]
     B --> F["fetch: RegionBook per region and side"]
-    F --> S["Snapshot::new: orders by type, structures and unknown types left out"]
+    F --> S["Snapshot::new: orders by type, structures and unknown types left out, each order classified as an NPC's or not"]
     S --> I["Index::new: kinds, sources with offers, wanted systems, taxes"]
     I --> P["Index::pairs: bound per source station and delivery system"]
     P --> L["search loop: pairs by falling bound, in chunks of 64"]
@@ -286,16 +287,16 @@ multiplies, and that the place delivered to and not the order's station decides 
 **unverified** (ADR 0022). There is no broker's fee (ADR 0004). The Exordium "Safety tax" is not
 modelled (ADR 0004, **unverified**).
 
-### Bid filters and long-lived orders
+### Bid filters and NPC orders
 
 `fill_books` (`:826`) calls `steady` (`steady.rs:94`) on each book's bids before the fill. With the
 default `BidFilter` (all off), `steady` returns the bids above `floor` unchanged. With filters
 (ADR 0020):
 
-1. `--skip-bids N`: the N best bids that are not long-lived are removed.
-2. While the best remaining bid that is not long-lived is above `floor` and the bids fail
+1. `--skip-bids N`: the N best bids that are not NPC orders are removed.
+2. While the best remaining bid that is not an NPC order is above `floor` and the bids fail
    `BidFilter::passes` (`:42`), it is removed and the next is tried. `passes` counts the bids within
-   10% of that best price, long-lived ones and those below `floor` included:
+   10% of that best price, NPC orders and those below `floor` included:
    - `--min-bids`: at least N orders;
    - `--min-volume`: at least N units on them (a filter on the bids' depth, not the order field
      `min_volume`);
@@ -305,13 +306,39 @@ default `BidFilter` (all off), `steady` returns the bids above `floor` unchanged
    A figure that needs asks fails when the region has none.
 3. Bids at or below `floor` are dropped.
 
-Long-lived orders today: `MarketOrder::is_long_lived` (`src/esi/markets.rs:85`) is `duration > 90`
-days (`LONGEST_PLAYER_ORDER`, `:80`), taken to be an NPC's. It is used only in `steady` (and in the
-P10-1 counts of `src/market/durations.rs`): such a bid is never skipped, never removed as an
-overbid, counts towards the figures of the others, and is sold into like any other bid. That these
-are NPC orders that stay available is **unverified** (ADR 0020, ADR 0029, `TODO.md` *To verify in
-game*). ADR 0029 (accepted 2026-12-08) leaves them out by default; that is P10-3 and is not built:
-observed on 2026-12-08, the search uses them by default.
+NPC orders as built for P10-3 (observation, after 2026-12-08; ADR 0029, ADR 0020):
+
+- **Classification.** `MarketOrder::is_npc_on(statics, side)` (`src/esi/markets.rs`) is
+  `is_long_lived()` (`duration > 90`, `LONGEST_PLAYER_ORDER`) and `StaticData::trades_as_npc`: the
+  corporation that owns the order's station lists the type as demand for a buy order and as supply for
+  a sell order. A long-lived order outside the owner's list, at a structure, or at an unknown station
+  is a player's. `Snapshot::admit` (`snapshot.rs`) is the one place it is worked out, with the side of
+  the book the order is filed under, and stores it in `MarketOrder::npc`. `Snapshot::add`, `new` and
+  `replace_type` all go through `admit`, so a re-check classifies the orders it fetches too. The flag
+  fits in the record's padding, which stays 56 bytes (test `the_record_stays_56_bytes`).
+  `--scan-stats` counts the books as downloaded and calls `is_npc_on` itself (`durations.rs`).
+- **The read.** `Params::include_npc` (`src/deals/mod.rs`; `--include-npc-orders`, default off) and
+  `Params::sells_to(order)`, which is `include_npc || !order.npc`. `Index::new` builds each kind's
+  `buys` once as a `Vec<&MarketOrder>` of the orders `sells_to` admits, and everything after reads
+  that list: the best-bid bound that keeps an offer, the `wanted` systems and their units, the
+  `lone_regions` count behind the `1` flag, and `Index::items`, and through it `only_there`, `deal`
+  and the bid filters. So an NPC buy order is not sold to and counts towards none of the filters, nor
+  towards the single-buy-order flag (the user's decision of 2026-12-08). The list costs 8 bytes per
+  buy order per search (inference, from the pointer size). NPC sell orders are untouched.
+- **With the flag**, `steady` keeps its rule: an NPC bid is never skipped, never removed as an
+  overbid, counts towards the figures of the others, and is sold into like any other bid.
+- **Search in memory.** The flag is in `Params`, not `Query`, so changing it passes
+  `Session::in_memory` and searches what is held; it is on the display form (`v`).
+- **The notice.** A re-check's `left_out` (`src/engine.rs`) names what keeps a haul that is still
+  profitable from being carried. `Filter` is now three flags, `flags`, `bids` and `npc`, where
+  `npc` applies when `include_npc` is off. It fills once with everything lifted and, where more than
+  one applies, once for each one left in and once for each lifted alone, to name those the haul needs
+  lifted, else those that lift it alone, else all that apply. These are fills of the books in
+  memory; the re-check's requests are the same. With only the NPC exclusion applying, which is the
+  default, a re-check that finds a lost haul or one below the minimums costs one more fill.
+
+That these orders are NPC orders, outside The Forge, and that they stay available is **unverified**
+(ADR 0020, ADR 0029, `TODO.md` *To verify in game*).
 
 After a fill with a filter set, `unusable` (`:863`) finds bids the cargo leaves too few units for
 (below their minimum, sold best first) and bids the fill passed over above the last it used. They
@@ -453,7 +480,8 @@ Tests are in `src/deals/search/tests.rs` unless another file is named.
 | A haul never ends at its source station | `a_haul_never_ends_where_it_started` |
 | Merging at 80% of profit, by type and price, same source only | `a_cargo_that_differs_in_a_trifle_is_the_same_haul`, `a_cargo_that_differs_in_more_is_another_haul`, `another_order_at_the_same_price_is_the_same_haul_and_at_another_price_is_not`, `the_same_orders_from_another_source_are_another_haul` |
 | Reach: listing and asking agree; ranges stay in the region | `asking_about_one_system_agrees_with_listing_them`, `a_range_counts_jumps_through_another_region_but_does_not_reach_it` (`src/market/reach.rs`) |
-| Long-lived bids are never left out and stand behind others | `a_long_lived_order_is_never_left_out`, `a_long_lived_order_stands_behind_the_others` (`src/deals/steady.rs`) |
+| NPC bids are never left out and stand behind others | `an_npc_order_is_never_left_out`, `an_npc_order_stands_behind_the_others` (`src/deals/steady.rs`) |
+| NPC buy orders are in none of the search's reads without `--include-npc-orders`; a long-lived order outside its owner's trades is a player's | the `an_npc_bid_*` tests, `the_index_keeps_only_the_offers_a_usable_bid_can_pay_for` and `a_long_lived_order_outside_its_owners_trades_counts_as_a_players` (`src/deals/search/tests.rs`) |
 
 The fill's gap to exhaustive search recorded under Phase 3 in `TODO.md`, with no date given: on
 1,409 small random cases without minimum volumes, 1,390 exact, 99.88% of the best profit overall,
@@ -490,27 +518,19 @@ runs plus the single items, repeated when a minimum or a filter removes a bid.
 This section is inference from the code and the plans in `TODO.md` and ADR 0029 and 0030. It
 proposes where changes would go; it decides nothing.
 
-### P10-3: NPC buy orders out by default
+### P10-3: NPC buy orders out by default (built; observation)
 
-`TODO.md` says the NPC buy orders are taken out where the search reads a book, not when the snapshot
-is built, so that the flag can change without a scan. The places that read buy orders:
+This subsection was an inference before P10-3 and is now a description of what was built; see *Bid
+filters and NPC orders* above. Where the plan and the build differ: `TODO.md` said the NPC buy orders
+are taken out where the search reads a book, and they are, in one place, `Index::new`, which builds
+the list of usable buy orders per kind that every later read uses, instead of filtering at each read
+over `Kind::buys` (`Params::sells_to` is the one predicate). The classification is not in the search
+but in `Snapshot::admit`, once per order, and the `1` flag excludes them.
 
-1. `Index::new` (`search.rs:358`), where `wanted` is built: an NPC bid left in here raises a bound
-   but cannot be sold to, which keeps the result right and prunes less. Leaving it out keeps bounds
-   tight.
-2. `Index::items` (`:541`): the bids of an item for a pair. Filtering here removes them from
-   `only_there`, `deal`, and the bid filters at once, which is what ADR 0029 asks (neither sold to
-   nor counted). Since `Kind::buys` is a slice of the snapshot, a filter on iteration avoids a copy.
-3. `steady` (`steady.rs:94`): its `is_long_lived` exceptions matter only with
-   `--include-npc-orders`; without it no long-lived bid would reach it if step 2 filters them.
-4. `lone_regions` (`:923`): whether an NPC bid counts towards the `1` flag ("a single buy order in
-   the destination region") is not settled by ADR 0029. An open question for the task.
-5. `Params` (`src/deals/mod.rs:71`) is where the setting would live, beside `hide_flagged` and
-   `bids`, so that `search`, `between`, `alone`, and the re-check all see it.
-
-The random oracle tests in `src/deals/search/tests.rs` share the fill and `Reach` with the search,
-and their slow path builds bids itself (`every_deal`); they would need the same filter to stay a
-comparison.
+The random oracle tests in `src/deals/search/tests.rs` share the fill and `Reach` with the search.
+Their slow paths (`every_deal`, `book_of`, `has_order_alone`) apply `Params::sells_to` themselves,
+and the random worlds trade types 1 to 5, so that an order of 365 days is an NPC's. `random_params`
+leaves NPC orders out in a quarter of the rounds.
 
 ### P11-3: contracts bought whole
 
@@ -622,9 +642,8 @@ Observations on 2026-12-08:
 2. **What a pair is.** ADR 0012 describes the bound per source system and README *How hauls are
    found* says "each pair of systems". The code pairs a source station with a delivery system
    (`Pair`, the module comment of `search.rs`, `Found::pairs`), with one route search per station.
-3. **NPC buy orders.** ADR 0029 (accepted 2026-12-08) leaves them out by default. The code still uses
-   them by default and lets the bid filters pass them, as ADR 0020 says; P10-3 is open. ADR 0029 says
-   ADR 0020's statements about long-lived orders hold only with `--include-npc-orders`, once built.
+3. **NPC buy orders.** This difference is closed by P10-3: the code now leaves them out by default and
+   uses ADR 0029's rule (observation, after 2026-12-08).
 4. **Single items in the fill.** ADR 0013 says the hold is filled "with each single item alone". The
    code walks each item alone and offers only the most profitable of them, which gives the same result.
 5. **A refused minimum.** ADR 0013 says the bid is dropped and "that item is walked again". The code

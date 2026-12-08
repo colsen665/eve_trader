@@ -1,6 +1,6 @@
 //! The two forms: the filters, which decide what is fetched and carried, and the display form with
-//! the bid filters, which are applied to what is in memory. They hold text, and `Options` says what
-//! it means.
+//! the bid filters and whether NPC buy orders take part, which are applied to what is in memory.
+//! They hold text, and `Options` says what it means.
 
 use crate::options::{Field, Mistake, Settings};
 
@@ -34,6 +34,7 @@ impl FormKind {
                 Field::MinVolume,
                 Field::MaxSpread,
                 Field::MinImbalance,
+                Field::IncludeNpcOrders,
                 Field::Depth,
             ],
         }
@@ -179,6 +180,7 @@ pub fn label(field: Field) -> &'static str {
         Field::MinVolume => "Min volume",
         Field::MaxSpread => "Max spread %",
         Field::MinImbalance => "Min imbalance %",
+        Field::IncludeNpcOrders => "NPC buy orders",
         Field::Depth => "Depth",
         Field::HideFlagged => "Hide flagged",
         Field::Sort => "Sort",
@@ -205,6 +207,7 @@ pub fn hint(field: Field) -> &'static str {
         Field::MinVolume => "least units on those bids",
         Field::MaxSpread => "most the best ask is above the bid *",
         Field::MinImbalance => "bid less offered, -100 to 100 *",
+        Field::IncludeNpcOrders => "space toggles. No: left out",
         Field::Depth => "deals to list, to 1000. Blank: 10",
         Field::HideFlagged | Field::Sort => "",
     }
@@ -257,6 +260,35 @@ mod tests {
         assert!(form.is_on(Field::Structures), "only space toggles");
         form.type_char(' ');
         assert!(!form.settings(&base).has(Field::Structures));
+    }
+
+    #[test]
+    fn the_npc_flag_is_on_the_display_form_and_space_toggles_it() {
+        assert!(
+            FormKind::Display
+                .fields()
+                .contains(&Field::IncludeNpcOrders)
+        );
+        assert!(
+            !FormKind::Filters
+                .fields()
+                .contains(&Field::IncludeNpcOrders)
+        );
+        let base = Settings::default();
+        let mut form = Form::new(FormKind::Display, &base);
+        form.focus = Field::IncludeNpcOrders;
+        form.type_char('x');
+        assert!(!form.settings(&base).has(Field::IncludeNpcOrders));
+        form.type_char(' ');
+        let on = form.settings(&base);
+        assert!(on.has(Field::IncludeNpcOrders));
+        assert!(!on.has(Field::Structures), "no other flag moves");
+        // A form opened on settings that have it shows it on, and space turns it off.
+        let mut form = Form::new(FormKind::Display, &on);
+        assert!(form.is_on(Field::IncludeNpcOrders));
+        form.focus = Field::IncludeNpcOrders;
+        form.type_char(' ');
+        assert!(!form.settings(&on).has(Field::IncludeNpcOrders));
     }
 
     #[test]

@@ -67,28 +67,88 @@ pub enum Step {
     Grouping,
 }
 
-/// What keeps a haul from being carried, though it is profitable.
+/// What keeps a haul from being carried, though it is profitable: any of the three that apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Filter {
+pub struct Filter {
     /// Flagged orders and items are hidden.
-    Flags,
-    Bids,
-    /// Lifting one of them is not enough, or lifting either is.
-    Both,
+    pub flags: bool,
+    pub bids: bool,
+    /// NPC buy orders are left out (ADR 0029).
+    pub npc: bool,
 }
 
 impl Filter {
+    pub const FLAGS: Self = Self::of(true, false, false);
+    pub const BIDS: Self = Self::of(false, true, false);
+    pub const NPC: Self = Self::of(false, false, true);
+    const NONE: Self = Self::of(false, false, false);
+
+    pub const fn of(flags: bool, bids: bool, npc: bool) -> Self {
+        Self { flags, bids, npc }
+    }
+
+    fn count(self) -> usize {
+        usize::from(self.flags) + usize::from(self.bids) + usize::from(self.npc)
+    }
+
+    /// The ones it holds, each alone.
+    fn each(self) -> impl Iterator<Item = Self> {
+        let held = move |one: &Self| {
+            (one.flags && self.flags) || (one.bids && self.bids) || (one.npc && self.npc)
+        };
+        [Self::FLAGS, Self::BIDS, Self::NPC]
+            .into_iter()
+            .filter(held)
+    }
+
+    /// Both together.
+    fn with(self, other: Self) -> Self {
+        Self::of(
+            self.flags || other.flags,
+            self.bids || other.bids,
+            self.npc || other.npc,
+        )
+    }
+
+    /// The same without `other`.
+    fn without(self, other: Self) -> Self {
+        Self::of(
+            self.flags && !other.flags,
+            self.bids && !other.bids,
+            self.npc && !other.npc,
+        )
+    }
+
     /// What it is called in the view, with its key.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Flags => "flag toggle (F)",
-            Self::Bids => "bid filters (v)",
-            Self::Both => "flags (F) and bids (v)",
+    pub fn name(self) -> String {
+        if self == Self::FLAGS {
+            return "flag toggle (F)".to_string();
+        }
+        if self == Self::BIDS {
+            return "bid filters (v)".to_string();
+        }
+        if self == Self::NPC {
+            return "NPC buy orders left out (v)".to_string();
+        }
+        let mut parts = Vec::new();
+        if self.flags {
+            parts.push("flags (F)");
+        }
+        if self.bids {
+            parts.push("bids (v)");
+        }
+        if self.npc {
+            parts.push("NPC buy orders (v)");
+        }
+        match parts.split_last() {
+            Some((last, [])) => last.to_string(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+            None => String::new(),
         }
     }
 }
 
-/// A haul that the flag toggle and the bid filters leave out.
+/// A haul that the flag toggle, the bid filters, and leaving NPC buy orders out keep from being carried.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LeftOut {
     /// What it would be without both. It is not what can be carried under them.
@@ -716,40 +776,53 @@ fn without_minimums(params: Params) -> Params {
     }
 }
 
-/// What the flag toggle and the bid filters leave out, when without them there would be a haul and
-/// with them there is none, or when without them the minimums would be met and with them they are
-/// not.
+/// What the flag toggle, the bid filters, and leaving NPC buy orders out keep out, when without them
+/// there would be a haul and with them there is none, or when without them the minimums would be met
+/// and with them they are not.
+///
+/// Counted in memory, from `fill` alone: one fill with all of them lifted, and, where more than one
+/// applies, one for each of them lifted by itself and one for each left in.
 fn left_out(
     deal: Option<&Deal>,
     params: &Params,
     fill: &impl Fn(&Params) -> Option<Deal>,
 ) -> Option<LeftOut> {
-    let (hides, filters) = (params.hide_flagged, params.bids.is_active());
+    let active = Filter::of(
+        params.hide_flagged,
+        params.bids.is_active(),
+        !params.include_npc,
+    );
     let meets = |deal: &Deal| deal.meets_minimums(params);
-    if (!hides && !filters) || deal.is_some_and(meets) {
+    if active.count() == 0 || deal.is_some_and(meets) {
         return None;
     }
-    let lift = |flags: bool, bids: bool| {
+    let lift = |lifted: Filter| {
         let lifted = Params {
-            hide_flagged: params.hide_flagged && !flags,
-            bids: if bids {
+            hide_flagged: params.hide_flagged && !lifted.flags,
+            bids: if lifted.bids {
                 BidFilter::default()
             } else {
                 params.bids
             },
+            include_npc: params.include_npc || lifted.npc,
             ..without_minimums(*params)
         };
         fill(&lifted).filter(|found| deal.is_none() || meets(found))
     };
-    let without = lift(true, true)?;
-    let by = match (hides, filters) {
-        (true, false) => Filter::Flags,
-        (false, _) => Filter::Bids,
-        (true, true) => match (lift(true, false).is_some(), lift(false, true).is_some()) {
-            (true, false) => Filter::Flags,
-            (false, true) => Filter::Bids,
-            _ => Filter::Both,
-        },
+    let without = lift(active)?;
+    // The ones the haul needs lifted, else those that lift it alone, else all that apply.
+    let by = if active.count() == 1 {
+        active
+    } else {
+        let needed = |one: &Filter| lift(active.without(*one)).is_none();
+        let needed: Vec<Filter> = active.each().filter(needed).collect();
+        let alone: Vec<Filter> = active.each().filter(|one| lift(*one).is_some()).collect();
+        let join = |parts: &[Filter]| parts.iter().fold(Filter::NONE, |all, one| all.with(*one));
+        match (needed.is_empty(), alone.is_empty()) {
+            (false, _) => join(&needed),
+            (true, false) => join(&alone),
+            (true, true) => active,
+        }
     };
     Some(LeftOut { deal: without, by })
 }

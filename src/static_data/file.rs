@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 const FILE: &str = "static_data.json";
 
 /// Raised when a stored field changes meaning, so an older file is downloaded again.
-pub(super) const VERSION: u32 = 2;
+///
+/// 3: a station has its owner, and the file holds the corporations' trades (ADR 0029).
+pub(super) const VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct TypeRow {
@@ -26,9 +28,16 @@ pub(super) struct DataFile {
     pub(super) systems: Vec<(i32, String, f64, i32)>,
     /// Both directions of every stargate connection.
     pub(super) gates: Vec<(i32, i32)>,
-    /// Id and system.
-    pub(super) stations: Vec<(i64, i32)>,
+    /// Id, system, and the owning corporation, 0 where the export names none (shorter in the
+    /// file than `null`).
+    pub(super) stations: Vec<(i64, i32, i32)>,
     pub(super) types: Vec<TypeRow>,
+    /// Per corporation that trades: its id, the types it supplies (sells), and the types it
+    /// demands (buys). Only the sign of the export's number is kept, which is all the lookup needs
+    /// and far shorter than the number (`-0.5379809832199121`). The default lets a text without
+    /// the field reach the version check.
+    #[serde(default)]
+    pub(super) trades: Vec<(i32, Vec<i32>, Vec<i32>)>,
 }
 
 pub(super) fn path(data: &Path) -> PathBuf {

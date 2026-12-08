@@ -657,7 +657,7 @@ fn a_filtered_haul_says_by_what_and_that_its_figures_are_without_the_filters() {
             });
             all_details(&view, width)
         };
-        let text = show(Filter::Flags, true, "N", Vec::new());
+        let text = show(Filter::FLAGS, true, "N", Vec::new());
         has(
             &text,
             "Left out by: flag toggle (F). Only without your filters: profit 45.0M, cost 210M, \
@@ -668,14 +668,31 @@ fn a_filtered_haul_says_by_what_and_that_its_figures_are_without_the_filters() {
             "Before: profit 50.0M, cost 200M, 1,234.0 m3. Now: nothing that your filters allow",
         );
         has_not(&text, "gone");
-        let text = show(Filter::Bids, true, "", Vec::new());
+        let text = show(Filter::BIDS, true, "", Vec::new());
         has(&text, "Left out by: bid filters (v). Only without");
         has(
             &text,
             "1,300.0 m3 As it was before the re-check, and cannot be counted on now: From",
         );
         has_not(&text, "items, only without");
-        let text = show(Filter::Both, false, "", vec![("Wheat".into(), change)]);
+        let text = show(Filter::NPC, true, "", Vec::new());
+        has(
+            &text,
+            "Left out by: NPC buy orders left out (v). Only without your filters",
+        );
+        let text = show(Filter::of(false, true, true), true, "", Vec::new());
+        has(&text, "Left out by: bids (v) and NPC buy orders (v). Only");
+        let text = show(Filter::of(true, true, true), true, "", Vec::new());
+        has(
+            &text,
+            "Left out by: flags (F), bids (v) and NPC buy orders (v). Only",
+        );
+        let text = show(
+            Filter::of(true, true, false),
+            false,
+            "",
+            vec![("Wheat".into(), change)],
+        );
         has(&text, "Left out by: flags (F) and bids (v). Only without");
         has(
             &text,
@@ -692,7 +709,7 @@ fn a_filtered_haul_says_by_what_and_that_its_figures_are_without_the_filters() {
 fn a_haul_kept_below_the_minimums_by_a_filter_says_so() {
     let mut view = row(0);
     view.checked = Some(Checked {
-        without: without(Filter::Bids, true, ""),
+        without: without(Filter::BIDS, true, ""),
         ..checked(State::BelowMinimum)
     });
     let text = all_details(&view, 80);
@@ -1489,7 +1506,7 @@ fn failed_after(state: State) -> Checked {
             at: NOW - 300,
             changes: vec![("Wheat".to_string(), change)],
             without: match state {
-                State::Filtered => without(Filter::Flags, true, "N"),
+                State::Filtered => without(Filter::FLAGS, true, "N"),
                 _ => None,
             },
             problems: vec!["Iron: too old".to_string()],

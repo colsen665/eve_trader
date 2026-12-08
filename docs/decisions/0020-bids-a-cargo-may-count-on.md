@@ -19,8 +19,10 @@ passed the eve_lpstore filters were still at 51% to 66%, since one large order p
 - When an item fails, its best bid is left out and the next is tried, so an item with steady buyers
   stays when someone overbids. A figure that cannot be worked out fails its threshold.
 - A bid the cargo leaves too few units for is neither skipped nor counted as standing behind others.
-- An order lasting over 90 days is taken to be an NPC's, is never left out, and counts towards the
-  figures of the others.
+- With `--include-npc-orders`, an NPC buy order is never left out and counts towards the figures of
+  the others. Without it NPC buy orders are not in the search at all (ADR 0029). An order is an NPC's
+  by the rule of ADR 0029: it lasts over 90 days and its station's owner lists its type as demand.
+  This ADR's first version took any order over 90 days to be one.
 - What is bought is never filtered: a single cheap sell order is an opportunity.
 
 ## Consequences
@@ -28,8 +30,9 @@ passed the eve_lpstore filters were still at 51% to 66%, since one large order p
   Domain by the page counts of 2026-11-30.
 - Prices are cautious: a better bid that is still there is a bonus. The sale can then be worth more
   than `--collateral`, which is applied to the prices shown.
-- That orders of over 90 days are NPC orders and stay available is **unverified** in game. The data
-  support it: in 25 minutes none of 29,332 in The Forge was gone or partly filled (TODO). A price can
+- That NPC orders, as ADR 0029 identifies them, stay available is **unverified** in game, and holds
+  here only with `--include-npc-orders`. The data support it: in 25 minutes none of 29,332 orders of
+  over 90 days in The Forge was gone or partly filled (TODO). A price can
   move: one sale and one purchase of a unit coincided with changes of 0.19% and 0.11%, in the
   minute of the trade, with the volume full afterwards. With them, about a
   third of the items stay exposed to their best bid whatever the filter.

@@ -142,6 +142,7 @@ mod tests {
         }
         settings.set_flag(Field::Structures, true);
         settings.set_flag(Field::HideFlagged, true);
+        settings.set_flag(Field::IncludeNpcOrders, true);
         let missing = load(&dir, &statics());
         assert_eq!(missing, Saved::default(), "no file is not worth a note");
         save(&dir, &settings).unwrap();
@@ -199,6 +200,25 @@ mod tests {
     }
 
     #[test]
+    fn npc_buy_orders_are_left_out_where_the_file_does_not_say() {
+        let dir = scratch_dir("saved_npc");
+        // A file from before the setting, a setting that is on, and one that is off.
+        write(&dir, r#"{"structures": true, "to": "S1"}"#);
+        let saved = load(&dir, &statics());
+        assert!(!saved.settings.has(Field::IncludeNpcOrders));
+        assert_eq!(saved.note, None);
+        write(&dir, r#"{"include-npc-orders": true}"#);
+        assert!(load(&dir, &statics()).settings.has(Field::IncludeNpcOrders));
+        write(&dir, r#"{"include-npc-orders": false}"#);
+        assert!(!load(&dir, &statics()).settings.has(Field::IncludeNpcOrders));
+        write(&dir, r#"{"include-npc-orders": "yes"}"#);
+        let saved = load(&dir, &statics());
+        assert!(!saved.settings.has(Field::IncludeNpcOrders));
+        assert!(saved.note.unwrap().contains("include-npc-orders"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_file_of_another_version_is_read_for_what_it_has() {
         let dir = scratch_dir("saved_version");
         write(&dir, r#"{"to": "S1", "ehp": "100k"}"#);
@@ -243,9 +263,11 @@ mod tests {
         settings.set(Field::From, Some("S1"));
         settings.set(Field::Cargo, Some("60k"));
         settings.set_flag(Field::HideFlagged, true);
+        settings.set_flag(Field::IncludeNpcOrders, true);
         save_to(&store, &settings).unwrap();
         let text = store.get("settings.json").unwrap().unwrap();
         assert!(text.contains("\"hide-flagged\": true"), "{text}");
+        assert!(text.contains("\"include-npc-orders\": true"), "{text}");
         let read = load_from(&store, &statics());
         assert_eq!((read.settings, read.note), (settings.clone(), None));
         settings.set(Field::Cargo, None);

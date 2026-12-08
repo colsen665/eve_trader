@@ -1,7 +1,7 @@
 use super::*;
 use crate::esi::cache::scratch_dir;
 use crate::esi::markets::Side;
-use crate::esi::test_market::{TAKEN, TestMarket, order, statics};
+use crate::esi::test_market::{TAKEN, TestMarket, order, statics, traded_statics};
 use crate::graph::tests::named_world;
 use crate::interest::{Interest, Paid};
 use crate::market::fetch::Progress;
@@ -97,7 +97,11 @@ impl View {
 
     /// A view with the deals from system 1 to system 4 on screen.
     async fn with_deals(name: &str) -> Self {
-        let mut view = Self::new(name).await;
+        Self::with_deals_in(Self::new(name).await).await
+    }
+
+    /// The same for a view made already.
+    async fn with_deals_in(mut view: Self) -> Self {
         view.fill(Field::From, "S1");
         view.fill(Field::To, "S4");
         view.fill(Field::Cargo, "1000");
@@ -321,6 +325,59 @@ async fn a_sort_and_the_flag_toggle_search_in_memory() {
     let saved = view.saved();
     assert_eq!(saved.get(Field::Sort), Some("profit"));
     assert!(saved.has(Field::HideFlagged));
+}
+
+#[tokio::test]
+async fn the_npc_flag_searches_in_memory_and_is_saved() {
+    // The corporation that owns the stations demands items 1 to 3, so the bid for item 1 of 365 days
+    // is an NPC's.
+    let statics = traded_statics(&[1, 2, 3], &[1, 2, 3]);
+    let view = View::with_statics("npc", statics).await;
+    view.market.change(|state| {
+        let bid = state
+            .orders
+            .iter_mut()
+            .find(|(_, order)| order.order_id == 21);
+        bid.unwrap().1.duration = 365;
+    });
+    let mut view = View::with_deals_in(view).await;
+    let types = |view: &View| -> Vec<i32> {
+        let deal = &view.app.selected_row().unwrap().deal;
+        deal.lines.iter().map(|line| line.type_id).collect()
+    };
+    assert_eq!(types(&view), [2], "the NPC's bid is left out by default");
+    assert!(!view.saved().has(Field::IncludeNpcOrders));
+    let before = view.requests();
+    view.press(KeyCode::Char('v'));
+    {
+        let form = view.app.form.as_mut().unwrap();
+        form.focus = Field::IncludeNpcOrders;
+    }
+    view.type_text(" ");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Search), "not a scan");
+    view.idle().await;
+    assert!(
+        view.app
+            .results
+            .as_ref()
+            .unwrap()
+            .options
+            .params
+            .include_npc
+    );
+    assert_eq!(types(&view), [1, 2]);
+    assert_eq!(view.requests(), before, "nothing was fetched");
+    assert!(view.saved().has(Field::IncludeNpcOrders));
+    view.press(KeyCode::Char('v'));
+    view.app.form.as_mut().unwrap().focus = Field::IncludeNpcOrders;
+    view.type_text(" ");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Search));
+    view.idle().await;
+    assert_eq!(types(&view), [2]);
+    assert_eq!(view.requests(), before);
+    assert!(!view.saved().has(Field::IncludeNpcOrders));
 }
 
 #[tokio::test]
@@ -1306,7 +1363,7 @@ async fn a_haul_that_flags_hide_is_filtered_and_not_gone() {
     assert_eq!(checked.after, None);
     assert_eq!(row.deal, before, "what it was, and not what it would be");
     let without = checked.without.as_ref().unwrap();
-    assert_eq!(without.by, crate::engine::Filter::Flags);
+    assert_eq!(without.by, crate::engine::Filter::FLAGS);
     assert!(without.meets_minimums);
     assert_eq!(without.flags, "N");
     assert!(without.totals[0] > 0.0 && without.totals[0] < before.profit);
@@ -1366,6 +1423,41 @@ async fn a_haul_that_a_bid_filter_drops_is_filtered_and_says_so() {
         said.ends_with("leave it out: bid filters (v). Below the minimums too"),
         "{said}"
     );
+}
+
+#[tokio::test]
+async fn a_haul_whose_buyers_turned_out_to_be_npcs_is_filtered_and_says_so() {
+    let statics = traded_statics(&[], &[1, 2, 3]);
+    let mut view = View::with_deals_in(View::with_statics("filtered_npc", statics).await).await;
+    assert_eq!(view.app.selected_row().unwrap().deal.lines.len(), 2);
+    // Both items' only bids now last 365 days, which is what an NPC's do.
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 60);
+        for (_, order) in &mut state.orders {
+            if order.order_id == 21 || order.order_id == 22 {
+                order.duration = 365;
+            }
+        }
+    });
+    let before = view.requests();
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let checked = view.app.selected_row().unwrap().checked.clone().unwrap();
+    assert_eq!(checked.state, State::Filtered);
+    assert_eq!(checked.without.unwrap().by, crate::engine::Filter::NPC);
+    let said = view.status();
+    assert!(
+        said.ends_with("your filters leave it out: NPC buy orders left out (v)"),
+        "{said}"
+    );
+    assert_eq!(view.requests() - before, 4, "the re-check's own requests");
+    // With them let in, it is not left out by them.
+    view.press(KeyCode::Char('v'));
+    view.app.form.as_mut().unwrap().focus = Field::IncludeNpcOrders;
+    view.type_text(" ");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(view.app.selected_row().is_some());
 }
 
 #[tokio::test]
@@ -1897,7 +1989,7 @@ fn rechecked_by(view: &View, found: &[&str]) -> Row {
     let mut rechecked = row.clone();
     for (number, what) in found.iter().enumerate() {
         let left_out = crate::engine::LeftOut {
-            by: crate::engine::Filter::Flags,
+            by: crate::engine::Filter::FLAGS,
             deal: row.deal.clone(),
         };
         let found = crate::engine::Rechecked {

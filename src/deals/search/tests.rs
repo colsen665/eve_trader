@@ -3,7 +3,7 @@ use crate::deals::Limits;
 use crate::deals::steady::BidFilter;
 use crate::deals::tax::OwnTax;
 use crate::esi::markets::OrderRange;
-use crate::graph::tests::{ANY, crowded_world, world};
+use crate::graph::tests::{ANY, crowded_traded_world, crowded_world, traded_world};
 use crate::market::query::{Place, parse_floor};
 use crate::market::snapshot::RegionBook;
 use crate::static_data::SecurityFilter;
@@ -97,6 +97,8 @@ fn order(id: i64, type_id: i32, system: i32, price: f64, units: i32) -> MarketOr
         duration: 90,
         range: OrderRange::Station,
         is_buy_order: false,
+        partly_filled: false,
+        npc: false,
     }
 }
 
@@ -114,14 +116,26 @@ fn params() -> Params {
         depth: 10,
         hide_flagged: false,
         bids: BidFilter::default(),
+        include_npc: false,
     }
 }
 
 /// 1 - 2 - 3 in region 1, all high security. 3 - 4 leads to region 2.
 fn line() -> StaticData {
-    world(
+    traded_line(&[], &[])
+}
+
+/// The types of 1 to 5, which in `traded_line(&TYPES, &TYPES)` the owner of every station trades.
+const TYPES: [i32; 5] = [1, 2, 3, 4, 5];
+
+/// `line`, where the owner of every station supplies the types `supply` and demands the types
+/// `demand`, so that an order of those that lasts over 90 days is an NPC's (ADR 0029).
+fn traded_line(supply: &[i32], demand: &[i32]) -> StaticData {
+    traded_world(
         &[(1, 0.9, 1), (2, 0.9, 1), (3, 0.9, 1), (4, 0.9, 2)],
         &[(1, 2), (2, 3), (3, 4)],
+        supply,
+        demand,
     )
 }
 
@@ -380,7 +394,9 @@ fn random_world_of(rng: &mut StdRng, stations: i64) -> (StaticData, Vec<i32>) {
         gates.push((rng.gen_range(1..=count), rng.gen_range(1..=count)));
     }
     gates.retain(|(a, b)| a != b);
-    let statics = crowded_world(&systems, &gates, stations);
+    // Whatever lasts over 90 days is an NPC's.
+    let types = [1, 2, 3, 4, 5];
+    let statics = crowded_traded_world(&systems, &gates, stations, &types, &types);
     (statics, (1..=count).collect())
 }
 
@@ -467,6 +483,7 @@ fn every_deal(setup: &Setup, query: &Query, params: &Params) -> Vec<Deal> {
                     let mut bids: Vec<&MarketOrder> = buys
                         .iter()
                         .filter(|o| o.type_id == type_id && Reach::fills_at(o, to))
+                        .filter(|o| params.sells_to(o))
                         .filter(|o| {
                             let mut reached = false;
                             setup
@@ -612,6 +629,14 @@ fn with_bids(bids: BidFilter) -> Params {
     Params { bids, ..params() }
 }
 
+/// The default parameters with NPC buy orders let in or left out.
+fn params_npc(include_npc: bool) -> Params {
+    Params {
+        include_npc,
+        ..params()
+    }
+}
+
 fn orders_of(found: &Found) -> Vec<i64> {
     let lines = found.deals.iter().flat_map(|deal| &deal.lines);
     lines
@@ -676,11 +701,16 @@ fn a_bid_left_with_too_few_units_is_not_the_one_skipped() {
     ];
     buys[0].duration = 365;
     buys[1].min_volume = 5;
-    let setup = Setup::new(line(), vec![order(1, 1, 1, 10.0, 50)], buys);
+    let setup = Setup::new(
+        traded_line(&TYPES, &TYPES),
+        vec![order(1, 1, 1, 10.0, 50)],
+        buys,
+    );
     let mut params = with_bids(BidFilter {
         skip: 1,
         ..BidFilter::default()
     });
+    params.include_npc = true;
     params.limits.cargo = 10.0;
     assert_eq!(orders_of(&setup.search(&Query::default(), &params)), [2, 5]);
 }
@@ -698,14 +728,223 @@ fn a_bid_the_fill_passed_over_does_not_stand_behind_the_others() {
     ];
     buys[1].duration = 365;
     buys[2].min_volume = 5;
-    let setup = Setup::new(line(), vec![order(1, 1, 1, 10.0, 50)], buys);
+    let setup = Setup::new(
+        traded_line(&TYPES, &TYPES),
+        vec![order(1, 1, 1, 10.0, 50)],
+        buys,
+    );
     let mut params = with_bids(BidFilter {
         skip: 1,
         min_bids: 3,
         ..BidFilter::default()
     });
+    params.include_npc = true;
     params.limits.cargo = 10.0;
     assert_eq!(orders_of(&setup.search(&Query::default(), &params)), [3]);
+}
+
+/// An order that lasts 365 days, which in `traded_line(&TYPES, &TYPES)` is an NPC's.
+fn long(order: MarketOrder) -> MarketOrder {
+    MarketOrder {
+        duration: 365,
+        ..order
+    }
+}
+
+/// What a search finds with NPC buy orders left out (the default) and let in, with `filter`.
+fn without_and_with_npcs(setup: &Setup, filter: BidFilter) -> (Found, Found) {
+    let found = |include_npc| {
+        let params = Params {
+            include_npc,
+            ..with_bids(filter)
+        };
+        setup.search(&Query::default(), &params)
+    };
+    (found(false), found(true))
+}
+
+#[test]
+fn an_npc_bid_is_sold_to_only_with_the_flag() {
+    let sells = vec![order(1, 1, 1, 10.0, 50)];
+    let buys = vec![long(order(2, 1, 2, 50.0, 5)), order(3, 1, 2, 20.0, 5)];
+    let setup = Setup::new(traded_line(&TYPES, &TYPES), sells, buys);
+    let (default, with) = without_and_with_npcs(&setup, BidFilter::default());
+    assert_eq!(orders_of(&default), [3]);
+    assert_eq!(orders_of(&with), [2, 3]);
+    // A re-check and the search for one item alone read the orders as the search does.
+    let (from, to) = (default.deals[0].from, default.deals[0].to);
+    let between = |include_npc| {
+        let params = params_npc(include_npc);
+        super::between(&setup.market(), &Query::default(), &params, from, to).map(|deal| deal.sale)
+    };
+    assert_eq!((between(false), between(true)), (Some(100.0), Some(350.0)));
+    let query = Query::default();
+    let ends = Ends::find(&query, &setup.graph, &setup.statics);
+    let alone = |include_npc| {
+        let params = params_npc(include_npc);
+        super::alone(&setup.market(), &query, &ends, &params)[&1][0].sale
+    };
+    assert_eq!((alone(false), alone(true)), (100.0, 350.0));
+}
+
+#[test]
+fn an_item_only_an_npc_buys_has_no_deal_without_the_flag() {
+    let sells = vec![order(1, 1, 1, 10.0, 50)];
+    let setup = Setup::new(
+        traded_line(&TYPES, &TYPES),
+        sells,
+        vec![long(order(2, 1, 2, 50.0, 5))],
+    );
+    let (default, with) = without_and_with_npcs(&setup, BidFilter::default());
+    assert_eq!((default.deals.len(), orders_of(&with)), (0, vec![2]));
+}
+
+#[test]
+fn the_index_keeps_only_the_offers_a_usable_bid_can_pay_for() {
+    // Item 1 is for sale at 10 in system 1 and at 30 in system 2. An NPC bids 50 and a player 20,
+    // so without the flag only the first can be paid for.
+    let sells = vec![order(1, 1, 1, 10.0, 5), order(3, 1, 2, 30.0, 5)];
+    let buys = vec![long(order(2, 1, 4, 50.0, 5)), order(4, 1, 4, 20.0, 5)];
+    let setup = Setup::new(traded_line(&TYPES, &TYPES), sells, buys);
+    let query = Query::default();
+    let ends = Ends::find(&query, &setup.graph, &setup.statics);
+    let stations = |include_npc| -> Vec<i64> {
+        let params = params_npc(include_npc);
+        let index = Index::new(&setup.market(), &ends, &params);
+        let mut stations: Vec<i64> = index.sources.iter().map(|it| it.station).collect();
+        stations.sort_unstable();
+        stations
+    };
+    assert_eq!(stations(false), [60_000_001]);
+    assert_eq!(stations(true), [60_000_001, 60_000_002]);
+}
+
+#[test]
+fn an_npc_bid_does_not_count_towards_min_bids_without_the_flag() {
+    let buys = vec![
+        order(3, 1, 2, 20.0, 5),
+        long(order(5, 1, 2, 19.5, 5)),
+        order(4, 1, 2, 19.0, 5),
+    ];
+    let setup = Setup::new(
+        traded_line(&TYPES, &TYPES),
+        vec![order(1, 1, 1, 10.0, 50)],
+        buys,
+    );
+    let filter = BidFilter {
+        min_bids: 3,
+        ..BidFilter::default()
+    };
+    let (default, with) = without_and_with_npcs(&setup, filter);
+    assert_eq!(default.deals.len(), 0, "two players are not three");
+    assert_eq!(orders_of(&with), [3, 5, 4]);
+}
+
+#[test]
+fn an_npc_bid_does_not_count_towards_min_volume_without_the_flag() {
+    let buys = vec![order(3, 1, 2, 20.0, 5), long(order(5, 1, 2, 19.0, 100))];
+    let setup = Setup::new(
+        traded_line(&TYPES, &TYPES),
+        vec![order(1, 1, 1, 10.0, 50)],
+        buys,
+    );
+    let filter = BidFilter {
+        min_volume: 50,
+        ..BidFilter::default()
+    };
+    let (default, with) = without_and_with_npcs(&setup, filter);
+    assert_eq!(default.deals.len(), 0);
+    assert_eq!(orders_of(&with), [3, 5]);
+}
+
+#[test]
+fn an_npc_bid_does_not_count_towards_max_spread_without_the_flag() {
+    // Only an NPC buys, so nothing is left to measure a spread from without the flag.
+    let sells = vec![order(1, 1, 1, 10.0, 5), order(3, 1, 4, 30.0, 5)];
+    let setup = Setup::new(
+        traded_line(&TYPES, &TYPES),
+        sells,
+        vec![long(order(2, 1, 4, 20.0, 5))],
+    );
+    let filter = BidFilter {
+        max_spread: Some(0.0),
+        ..BidFilter::default()
+    };
+    let (default, with) = without_and_with_npcs(&setup, filter);
+    assert_eq!((default.deals.len(), orders_of(&with)), (0, vec![2]));
+}
+
+#[test]
+fn an_npc_bid_does_not_count_towards_min_imbalance_without_the_flag() {
+    // 5 units are bid by a player and 10 offered in the destination's region, which is -33%. An NPC's
+    // 30 units make it +56%.
+    let sells = vec![order(1, 1, 1, 10.0, 50), order(3, 1, 4, 25.0, 10)];
+    let buys = vec![order(2, 1, 4, 20.0, 5), long(order(4, 1, 4, 19.0, 30))];
+    let setup = Setup::new(traded_line(&TYPES, &TYPES), sells, buys);
+    let filter = BidFilter {
+        min_imbalance: Some(0.0),
+        ..BidFilter::default()
+    };
+    let (default, with) = without_and_with_npcs(&setup, filter);
+    assert_eq!(default.deals.len(), 0);
+    assert_eq!(orders_of(&with), [2, 4]);
+}
+
+#[test]
+fn an_npc_bid_is_not_a_second_buy_order_for_the_single_buy_order_flag_without_the_flag() {
+    let buys = vec![long(order(2, 1, 2, 50.0, 5)), order(3, 1, 2, 20.0, 5)];
+    let setup = Setup::new(
+        traded_line(&TYPES, &TYPES),
+        vec![order(1, 1, 1, 10.0, 50)],
+        buys,
+    );
+    let found = |include_npc| {
+        let params = Params {
+            hide_flagged: true,
+            include_npc,
+            ..params()
+        };
+        orders_of(&setup.search(&Query::default(), &params))
+    };
+    // The player's is the only buy order of the region, which hiding flagged orders leaves out.
+    assert_eq!(found(false), [0; 0]);
+    assert_eq!(found(true), [2, 3]);
+}
+
+#[test]
+fn an_npc_sell_order_is_bought_from_either_way() {
+    let sells = vec![long(order(1, 1, 1, 10.0, 50))];
+    let buys = vec![order(2, 1, 2, 20.0, 5)];
+    let setup = Setup::new(traded_line(&TYPES, &TYPES), sells, buys);
+    assert!(setup.snapshot.sells[&1][0].npc, "it is an NPC's");
+    let (default, with) = without_and_with_npcs(&setup, BidFilter::default());
+    for found in [default, with] {
+        assert_eq!(found.deals.len(), 1);
+        assert_eq!(found.deals[0].cost, 50.0);
+    }
+}
+
+#[test]
+fn a_long_lived_order_outside_its_owners_trades_counts_as_a_players() {
+    // `line` trades nothing, so the order of 365 days is a player's: sold to by default, and the
+    // bid that --skip-bids skips.
+    let buys = vec![long(order(2, 1, 2, 50.0, 5)), order(3, 1, 2, 20.0, 5)];
+    let setup = Setup::new(line(), vec![order(1, 1, 1, 10.0, 50)], buys);
+    assert!(!setup.snapshot.buys[&1][0].npc);
+    let (default, _) = without_and_with_npcs(&setup, BidFilter::default());
+    assert_eq!(orders_of(&default), [2, 3]);
+    let skip = BidFilter {
+        skip: 1,
+        ..BidFilter::default()
+    };
+    let (default, with) = without_and_with_npcs(&setup, skip);
+    assert_eq!((orders_of(&default), orders_of(&with)), (vec![3], vec![3]));
+    // The owner lists the type as supply only, which is not what a buy order is matched to.
+    let supply_only = traded_line(&[1], &[]);
+    let buys = vec![long(order(2, 1, 2, 50.0, 5)), order(3, 1, 2, 20.0, 5)];
+    let setup = Setup::new(supply_only, vec![order(1, 1, 1, 10.0, 50)], buys);
+    let (default, _) = without_and_with_npcs(&setup, BidFilter::default());
+    assert_eq!(orders_of(&default), [2, 3]);
 }
 
 #[test]
@@ -804,6 +1043,7 @@ fn what_a_cargo_counts_on_does_not_depend_on_its_best_bids() {
         let setup = Setup::new(statics, sells, buys);
         let filter = random_filter(&mut rng);
         let mut params = with_bids(filter);
+        params.include_npc = round % 2 == 0;
         params.limits.cargo = rng.gen_range(5.0..80.0);
         params.sort = SortKey::ALL[round % SortKey::ALL.len()];
         let query = Query {
@@ -839,6 +1079,7 @@ fn what_a_cargo_counts_on_does_not_depend_on_its_best_bids() {
                 .iter()
                 .filter(|order| setup.reach.reaches(order, place))
                 .filter(|order| Reach::fills_at(order, deal.to.location))
+                .filter(|order| params.sells_to(order))
                 .filter(|order| order.min_volume.min(order.volume_remain) as u64 <= line.units)
                 .collect();
             usable.sort_by(|a, b| b.price.total_cmp(&a.price));
@@ -850,8 +1091,7 @@ fn what_a_cargo_counts_on_does_not_depend_on_its_best_bids() {
                 left -= if can { count } else { 0 };
                 can
             });
-            let players: Vec<&&MarketOrder> =
-                usable.iter().filter(|order| order.duration <= 90).collect();
+            let players: Vec<&&MarketOrder> = usable.iter().filter(|order| !order.npc).collect();
             let used = |id: i64| line.bids.iter().any(|sold| sold.order_id == id);
             for best in players.iter().take(filter.skip) {
                 assert!(
@@ -863,7 +1103,7 @@ fn what_a_cargo_counts_on_does_not_depend_on_its_best_bids() {
                 continue;
             };
             let behind = usable.iter().filter(|order| {
-                let better_player = order.duration <= 90 && order.price > top.price;
+                let better_player = !order.npc && order.price > top.price;
                 order.price >= top.price * 0.9 && !better_player
             });
             let (count, volume) = behind.fold((0, 0), |sum, order| {
@@ -955,6 +1195,7 @@ fn the_pruned_search_finds_what_evaluating_every_pair_finds() {
             depth: rng.gen_range(1..8),
             hide_flagged: false,
             bids: BidFilter::default(),
+            include_npc: false,
         };
         let expected = every_deal(&setup, &query, &params);
         found_any += usize::from(!expected.is_empty());
@@ -1414,6 +1655,9 @@ fn random_params(rng: &mut StdRng, round: usize) -> Params {
         depth: rng.gen_range(1..8),
         hide_flagged: false,
         bids: BidFilter::default(),
+        // A quarter of the rounds leave NPC buy orders out, the rest let them in.
+        // A quarter of the rounds leave NPC buy orders out, the rest let them in.
+        include_npc: !(round / SortKey::ALL.len()).is_multiple_of(4),
     }
 }
 
@@ -1451,20 +1695,22 @@ fn own_others(deal: &Deal) -> Vec<(i64, f64)> {
 const SIZES: [usize; 4] = [1, 2, 7, CHUNK];
 
 /// Whether a place has a buy order that can be filled nowhere else.
-fn has_order_alone(setup: &Setup, place: i64) -> bool {
+fn has_order_alone(setup: &Setup, params: &Params, place: i64) -> bool {
     let mut buys = setup.snapshot.buys.values().flatten();
-    buys.any(|order| order.location_id == place && order.range == OrderRange::Station)
+    buys.any(|order| {
+        (params.sells_to(order)) && order.location_id == place && order.range == OrderRange::Station
+    })
 }
 
 /// Whether a station stands for its system since the first one has orders of its own: it has none
 /// that only it can fill, and the first with the usual tax, other than the source, has some.
-fn stands_for_the_first(setup: &Setup, from: i64, to: Spot) -> bool {
+fn stands_for_the_first(setup: &Setup, params: &Params, from: i64, to: Spot) -> bool {
     let taxed = |place: i64| setup.tax(1.0, place) != 1.0;
     let stations = &setup.statics.system(to.system).unwrap().stations;
     let mut usual = stations.iter().filter(|&&it| it != from && !taxed(it));
     let first = usual.next().copied().unwrap_or(to.location);
     let station = to.location < FIRST_STRUCTURE_ID && !taxed(to.location);
-    station && !has_order_alone(setup, to.location) && has_order_alone(setup, first)
+    station && !has_order_alone(setup, params, to.location) && has_order_alone(setup, params, first)
 }
 
 /// What each place of a row is compared by: its system, its tax, and the profit. Places that are the
@@ -1553,7 +1799,7 @@ fn compare(
             let spots = deal.others.iter().map(|it| it.to);
             tested.stood += spots
                 .chain([deal.to])
-                .filter(|&to| stands_for_the_first(setup, deal.from.location, to))
+                .filter(|&to| stands_for_the_first(setup, params, deal.from.location, to))
                 .count();
             tested.rows += 1;
             tested.own += usize::from(deal.own_tax.is_some());
@@ -1646,7 +1892,7 @@ fn with_taxes_by_station_filters_and_flags_act_as_if_the_tax_were_everywhere() {
 fn with_taxes_by_station_a_pair_filled_by_itself_is_the_deal_the_search_found() {
     let mut rng = StdRng::seed_from_u64(41);
     let (mut own, mut usual, mut places, mut stood) = (0, 0, 0, 0);
-    for round in 0..200 {
+    for round in 0..300 {
         let setup = random_taxes(&mut rng);
         let query = random_query(&mut rng);
         let params = Params {
@@ -1667,7 +1913,7 @@ fn with_taxes_by_station_a_pair_filled_by_itself_is_the_deal_the_search_found() 
             let spots = deal.others.iter().map(|it| it.to);
             stood += spots
                 .chain([deal.to])
-                .filter(|&to| stands_for_the_first(&setup, deal.from.location, to))
+                .filter(|&to| stands_for_the_first(&setup, &params, deal.from.location, to))
                 .count();
             match deal.own_tax {
                 Some(_) => own += 1,
@@ -2270,13 +2516,13 @@ fn book_of(setup: &Setup, params: &Params, from: i64, to: Spot) -> (Vec<i64>, u6
             true => ask / (1.0 - tax),
             false => ask / (1.0 - tax) * 0.9,
         };
-        let in_region = buys
-            .iter()
-            .filter(|it| region(it.system_id) == region(to.system));
+        // NPC buy orders are not there for the search unless asked for.
+        let buys = || buys.iter().filter(|it| params.sells_to(it));
+        let in_region = buys().filter(|it| region(it.system_id) == region(to.system));
         let lone = in_region.count() == 1;
         let average = setup.averages.get(type_id).copied();
         let mut orders: Vec<&MarketOrder> = Vec::new();
-        for order in buys.iter().filter(|order| order.price > least) {
+        for order in buys().filter(|order| order.price > least) {
             let far = average.is_some_and(|average| order.price > 3.0 * average);
             let structure = from.max(order.location_id) >= FIRST_STRUCTURE_ID;
             let flagged = lone || far || structure || NOW - order.issued < 3600;

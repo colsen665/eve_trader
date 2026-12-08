@@ -36,7 +36,7 @@ implements, in `docs/decisions/`.
 | [0026](docs/decisions/0026-stop-when-esi-does-not-answer.md) | Stop when ESI does not answer | user on 2026-12-02 for stopping the whole job, what is said, the jobs covered, the window in which the downtime is named, and a request keeping its turn; plan for the threshold and what counts as an answer | Accepted |
 | [0027](docs/decisions/0027-browser-demo.md) | A browser demo with Ratzilla | user on 2026-12-05 for the demo, taking eve_lpstore's decisions, the scan scope, and the deploy; plan for the rest | Accepted |
 | [0028](docs/decisions/0028-both-ways.md) | Lists of places, and `b` for both ways | user on 2026-12-06 for the key, the lists, what is listed, the toggle, the cached scan, the order of the places, restoring with no deal, and saving when a scan answers; plan for the rest | Accepted |
-| [0029](docs/decisions/0029-npc-buy-orders-left-out.md) | NPC buy orders left out unless asked for | user on 2026-12-08 for leaving them out entirely by default and checking how they are identified; plan for the rest | Accepted |
+| [0029](docs/decisions/0029-npc-buy-orders-left-out.md) | NPC buy orders left out unless asked for | user on 2026-12-08 for leaving them out entirely by default, checking how they are identified, and the rule: over 90 days and in the owner's trades; plan for the rest | Accepted |
 | [0030](docs/decisions/0030-contracts-as-a-source.md) | Public contracts as a source | user on 2026-12-08 for contracts, items no buy order takes valued at 0, carrying what pays, the viable volume, and the item list; plan for the rest, to be confirmed after P11-2 | Accepted |
 | [0031](docs/decisions/0031-favorites.md) | Favorites | user on 2026-12-08 for station pairs, the window, and the red strike-out until removal; plan for the rest | Accepted |
 | [0032](docs/decisions/0032-eve-login-and-waypoints.md) | EVE login and waypoints | user on 2026-12-08 for the login, a deal as one entry, and the favorites as waypoints; plan for the rest | Accepted |
@@ -128,9 +128,14 @@ These need a person at the client. Each is an assumption the results depend on.
       corporation, also fits: ESI then showed the order under the same order ID with its volume
       full, a new issue time, and its price up by 0.19%. So the sale and a new issue time and price
       fall in the same minute, and the volume was full afterwards
-- [ ] How NPC orders are identified (0029): whether every order lasting over 90 days is an NPC's,
+- [x] How NPC orders are identified (0029): whether every order lasting over 90 days is an NPC's,
       whether any NPC order lasts 90 days or less, and whether a player can place one over 90 days.
-      Chosen by the user on 2026-12-08 to be checked before `--include-npc-orders` is built. P10-2
+      Chosen by the user on 2026-12-08 to be checked before `--include-npc-orders` is built. Checked
+      on 2026-12-08 in The Forge (P10-2): only 90 days or fewer and 365 days occur; every 365-day
+      order is of a type its station's owner lists as supply (sell) or demand (buy) in the static
+      data, and the two looked up in game were NPC corporations' while two 90-day orders were
+      players'. Whether an NPC order of 90 days or fewer exists was not seen either way, and other
+      regions were not looked at
 - [ ] Whether an item in a contract that is assembled, damaged, or a blueprint copy can be sold to a
       buy order, and the room an assembled item takes (0030). The plan values blueprint copies at 0
 - [ ] Whether a waypoint set through ESI reaches the client, for a station and for a list (0032). P13-4
@@ -1200,7 +1205,7 @@ Chosen by the user on 2026-12-08: NPC buy orders are left out by default, entire
 `--include-npc-orders` brings them back, once how NPC orders are identified has been checked (0029).
 Tasks follow `docs/orchestration.md`.
 
-- [ ] P10-1 Order durations in `--scan-stats` (0029, 0020)
+- [x] P10-1 Order durations in `--scan-stats` (0029, 0020)
       Depends on: none. Areas: `src/main.rs` (where `--scan-stats` prints), `src/market/`
       (counting over the snapshot), `README.md` (`--scan-stats`). Model: Sonnet/medium.
       Acceptance: a test on a hand-built snapshot for each count below; the Quick CI row.
@@ -1210,7 +1215,22 @@ Tasks follow `docs/orchestration.md`.
       those over 90 days were partly filled (`volume_remain` below `volume_total`). Up to 5 order
       IDs per duration over 90, with their type and station, are printed for P10-2 to look up in
       game. Nothing is filtered yet.
-- [ ] P10-2 How NPC orders are identified (0029)
+      Done 2026-12-08. Counted in `src/market/durations.rs` over the books as downloaded, before
+      structure orders are left out, by the side each order states. Each sample is the order
+      itself, printed with its ID, type, station (a name only where an earlier run fetched it),
+      price, units left, whether partly filled, the range for buy orders, and the day issued, since
+      the client finds an order by price and quantity, not by ID. Up to 5 orders of exactly 90 days
+      at NPC stations are also listed per side, for P10-2. The split uses `is_long_lived`, whose
+      limit `LONGEST_PLAYER_ORDER` is now public. `MarketOrder` gained `partly_filled`, worked out
+      on reading (`#[serde(from = "RawOrder")]`) rather than keeping `volume_total`: 56 bytes a
+      record with it, 64 with `volume_total` (measured by the agent); the 56 before the change is
+      inferred from the layout. So the total volume is not printed. Quick CI row: 608 tests, 10 of
+      them added. Reviews: `/simplify`'s findings acted on (one rule for 90 days, one map per
+      duration, counts derived, grouped digits); `/code-review low` returned nothing after about 4
+      s and one tool call, so its result is not counted (harness suspected), and a read-only
+      reviewer on Sonnet/medium took its place by the user's choice of 2026-12-08: no findings. No
+      live scan was run.
+- [x] P10-2 How NPC orders are identified (0029)
       Depends on: P10-1. Areas: `TODO.md` (the orchestrator records it), ADR 0029 if the rule moves.
       Model: n/a.
       Acceptance: the counts and what was seen in game, recorded here and under *To verify in game*.
@@ -1219,25 +1239,116 @@ Tasks follow `docs/orchestration.md`.
       updated.
       If a duration over 90 days holds player orders, or NPC orders appear at 90 days or less, the
       rule changes before P10-3 and the change is put to the user in a dialog.
-- [ ] P10-3 `--include-npc-orders` (0029, 0020)
-      Depends on: P10-2. Areas: `src/esi/markets.rs` (`is_long_lived` or its successor),
+      Done 2026-12-08. Run by the user with the release build of 38234a1: `--scan-stats --from
+      "The Forge" --to "The Forge"`, 419 pages, 838 tokens. Observed: only two durations, 90 days
+      or fewer and 365 days. 26,322 sell and 3,010 buy orders last 365 days, the same counts as on
+      2026-12-01; all at NPC stations, none partly filled; the 365-day buy orders sampled were
+      issued that day. Of the rest, 256,515 sell and 132,871 buy orders. In game, by the user: a
+      365-day buy order (Soil, Jita IV - Moon 6 - Hyasyoda Corporation Refinery) and a 365-day sell
+      order (Small Remote Shield Booster I Blueprint, Jita IV - Moon 6 - Ytiri Storage) were issued
+      by NPC corporations; a 90-day sell order (Osprey Navy Issue, Jita 4-4) and a 90-day buy
+      order (Gravimetric ECM I, Niyabainen VIII - Moon 16) by players.
+      The static data export of 2026-12-07 has `corporationTrades` in `npcCorporations.jsonl`, a
+      type ID and a number, for 184 of 283 corporations; it is not extracted by this program.
+      Matched against the cached Forge books (420,754 orders, against 418,718 printed by the scan;
+      the difference is not explained): every 365-day order is at a station whose owner lists its
+      type, every sell with a positive number and every buy with a negative one. In game, by the
+      user: Hyasyoda Corporation's Market Activity lists Soil under demand (its number −0.54) and
+      Ytiri's lists the blueprint under supply (+0.25), so a positive number is supply and a
+      negative one demand. 596 buy and 1,706 sell orders of 90 days or fewer are also of types their
+      station's owner trades, so the list confirms an NPC order and does not find one by itself.
+      Order IDs of 365-day orders run from 911,203,230 to 7,487,406,294; a low block seen in the
+      samples is not a rule. Also observed: The Forge's region orders held no sell order in a
+      structure and 32,868 buy orders in structures; why there are no sell orders is not known.
+- [x] P10-5 Corporations' trades in the static data (0029, 0018)
+      Depends on: P10-2. Areas: `src/static_data/` (`sde.rs` reads `npcCorporations.jsonl` and the
+      owner of each station in `npcStations.jsonl`; `file.rs` and its `VERSION`; `mod.rs` a lookup),
+      `examples/extract_static_data.rs` if it needs a change, `README.md` (*Files*, what the static
+      data holds, its size). Model: Sonnet/high.
+      Acceptance: tests that the archive of `sde.rs`'s tests with corporations and stations gives
+      each station's owner and each corporation's trades with their sign; that a type is supply or
+      demand of a station's owner, or neither, for a station whose owner has no trades, and for a
+      structure; that a kept file of the old version is refused, so the export is downloaded again;
+      that the extracted file's size is measured and reported; the Quick CI row.
+      Marks: full CI. Decision: none (0029).
+      Added on 2026-12-08 after P10-2, when the user chose the rule of over 90 days and in the
+      owner's trades. Keep only the sign or the number per type, whichever is smaller in the kept
+      file, and say which. A lookup such as `StaticData::trade(station, type) -> Option<Trade>`
+      (supply or demand) for P10-3. Not run against the real archive by an agent; the user's next
+      start downloads it.
+      Done 2026-12-08. The kept static data (version 3) holds each NPC station's owner and, per
+      corporation with trades, two sorted lists of type IDs, supply and demand; only the sign is
+      kept, the number is not. `StaticData::trades_as_npc(station, type_id, buy)` says whether the
+      owner lists the type as demand for a buy order or supply for a sell order; static data does not
+      know `MarketOrder`, so P10-3 combines it with the duration. A kept version-2 file fails to
+      parse and is downloaded again at start (read in `src/main.rs`, tested); the page refuses it
+      too. Counted by the orchestrator in the export of 2026-12-07: 17,874 trade entries, 2,866
+      demand, none zero, no type twice in one corporation; all 5,211 stations name an owner (186
+      owners). The real file's growth is estimated from those counts at about 150 KB on 2.6 MB,
+      not measured. The deploy workflow's check gains a floor of 60 corporations with trades (ADR
+      0027 updated). Quick CI row on the task's branch: 688 tests and the example's 4. Reviews:
+      read-only correctness on Sonnet/medium: none; `/simplify`'s findings acted on (one lookup
+      with the side, one station map, sorted lists for about 75 KB instead of a map of about 420 KB
+      by the reviewer's estimate).
+- [x] P10-3 `--include-npc-orders` (0029, 0020)
+      Depends on: P10-2, P10-5. Areas: `src/esi/markets.rs` (`is_long_lived` or its successor),
+      `src/market/durations.rs` and `src/main.rs` (`--scan-stats`),
       `src/deals/steady.rs`, `src/deals/search.rs`, `src/options.rs`, `src/cli.rs` (the option
       table and `--help`), `src/saved.rs`, the filters form, `README.md` (options, the form,
       *Unverified*), ADR 0020 (what holds only with the flag). Model: Sonnet/high.
       Acceptance: search tests that an NPC bid is not sold to and is not counted by `--min-bids`,
       `--min-volume`, `--max-spread` or `--min-imbalance` without the flag, and is with it, as ADR
-      0020 has it; that an NPC sell order is bought from either way; option tests from the command
+      0020 has it; that an NPC sell order is bought from either way; that a long-lived order
+      outside its owner's trades counts as a player's; option tests from the command
       line, the form and saved text, and a saved file without the key keeping the default; that a
       change of the flag searches memory and does not scan; the README and `--help` tests; the Quick
       CI row; mutations of the new code, each caught by a failing test, recorded here.
       Marks: full CI. Decision: none (0029).
       The NPC buy orders are taken out where the search reads a book, not when the snapshot is
-      built, so the flag can change without a scan.
-- [ ] P10-4 NPC buy orders in a live view (0029)
+      built, so the flag can change without a scan. An NPC order is one lasting over 90 days whose
+      type its station's owner lists as demand (buy) or supply (sell), through P10-5's lookup; the
+      rule replaces `is_long_lived` wherever the program takes an order to be an NPC's, ADR 0020's
+      filters included (chosen by the user on 2026-12-08, the rest plan). `--scan-stats` counts the
+      long-lived orders outside their owner's list, so the check can be run again.
+      Done 2026-12-08. Each order is classified once, in `Snapshot::admit` (`MarketOrder.npc`, set
+      by `is_npc_on(statics, side)` from the book's side; the record stays 56 bytes); the search
+      only reads it. `Index::new` builds the usable buy list once per kind through
+      `Params::sells_to`, and the best-bid bound, `wanted`, the `1` flag's count and `items()` read
+      only that list. `steady.rs` reads `npc` in place of `is_long_lived`, which stays for the
+      duration split of `--scan-stats`. The flag is `--include-npc-orders`, saved as
+      `include-npc-orders` (off where the file lacks it), on the display form (`v`) as "NPC buy
+      orders"; a change searches in memory with no request (session test). Chosen by the user on
+      2026-12-08: the flag on `v`, not the filters form (it is applied to the orders in memory, as
+      the bid filters are); NPC buy orders, when left out, not counted for the `1` flag; and the
+      re-check's "Left out by" notice names them (`NPC buy orders left out (v)`, alone or joined
+      with the flags and bid filters), counted from the books in memory with no request (one extra
+      fill when only the NPC exclusion applies). `--scan-stats` prints per side the orders over 90
+      days in NPC stations outside their owner's trades. Correction, in the agent's first report:
+      the randomized tax oracles were said to leave NPC bids out in a quarter of the rounds; they
+      always let them in. Fixed; they now do. Quick CI row on the task's branch: 710 tests and the
+      example's 4; `trunk build` (dev, empty `web/data`) passed. Mutations: 26 of the first version
+      caught; 23 after the review fixes caught (a test-input mutant of `random_params` survives,
+      since the oracles apply the same `sells_to`); 17 of the notice, 16 caught, one equivalent
+      survivor (trying a cause that does not apply). Reviews: read-only correctness on
+      Sonnet/medium: none; `/simplify`'s findings acted on (one usable list in `Index::new`, the
+      side from the book, shared test worlds and helpers). The notice was added after both reviews
+      and is left to the cross-task review. ADRs 0020 and 0029 and `docs/design/order-matching.md`
+      updated.
+- [x] P10-4 NPC buy orders in a live view (0029)
       Depends on: P10-3. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
       Acceptance: what was seen, recorded here.
       Marks: exit; user-run, in the terminal view and the page: the list without and with the flag
       in the form, and a deal that changed between the two. Decision: none.
+      Done 2026-12-08, run by the user on a release build of `c11a629`. The first start downloaded
+      the static data again (version 3): 2,712,775 bytes, 147,193 (5.7%) more than version 2's
+      2,565,582, against the estimate of about 150 KB; 427,752 bytes gzipped at level 9; 184
+      corporations with 17,874 trade entries, and all 5,211 stations with an owner (measured by the
+      orchestrator on the written file). `--scan-stats --from "The Forge" --to "The Forge"`: 26,322
+      sell and 3,010 buy orders over 90 days, all at NPC stations, none partly filled, and 0 on
+      either side outside their owner's trades, so the rule of P10-2 held on a second scan. The
+      view: reported by the user as working ("P10-4 works") after the list was compared without
+      and with "NPC buy orders" on `v`; which deal changed, and whether the page was tried, was not
+      said, so the page's form is unverified here.
 
 ### Phase 11: Contracts as a source
 

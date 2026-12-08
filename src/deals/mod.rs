@@ -82,6 +82,17 @@ pub struct Params {
     pub hide_flagged: bool,
     /// Which bids a cargo may count on.
     pub bids: BidFilter,
+    /// Lets NPC buy orders take part (ADR 0029). Without it they are neither sold to nor counted
+    /// by the bid filters. NPC sell orders are always used.
+    pub include_npc: bool,
+}
+
+impl Params {
+    /// Whether a buy order may be sold to and counted by the bid filters: an NPC's only with
+    /// `include_npc` (ADR 0029).
+    pub fn sells_to(&self, order: &crate::esi::markets::MarketOrder) -> bool {
+        self.include_npc || !order.npc
+    }
 }
 
 /// One item of a cargo.

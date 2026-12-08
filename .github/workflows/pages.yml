@@ -79,7 +79,8 @@ jobs:
       # The file is deployed as it is, so one that is cut short or nearly empty stops the build here.
       # On 2026-12-06 it had 2,565,585 bytes, 114 regions, 8,490 systems, 13,982 gate records (both
       # directions), 5,211 stations, and 27,515 types. The bounds are about 0.4 and 6 times the size,
-      # and between a third and a half of each count.
+      # and between a third and a half of each count. The corporations with trades (ADR 0029) were
+      # counted at 184 in the export of 2026-12-07, not in an extracted file; their floor is 60.
       - name: Check the static data
         run: |
           python3 -I - web/data/static_data.json <<'EOF'
@@ -93,7 +94,8 @@ jobs:
                   data = json.load(file)
           except ValueError as error:
               sys.exit(f"{path}: not JSON: {error}")
-          least = {"regions": 50, "systems": 4000, "gates": 7000, "stations": 2500, "types": 10000}
+          least = {"regions": 50, "systems": 4000, "gates": 7000, "stations": 2500, "types": 10000,
+                   "trades": 60}
           for key, low in least.items():
               found = data.get(key) if isinstance(data, dict) else None
               count = len(found) if isinstance(found, list) else 0

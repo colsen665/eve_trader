@@ -86,9 +86,11 @@ fn notes(form: &Form, width: usize) -> Vec<Styled> {
     if form.kind == FormKind::Display {
         add("", grey);
         add(
-            "Each is off while it is blank. A best bid is left out of the prices until the ones \
-             behind it pass, and what is bought is never filtered. Orders lasting over 90 days are \
-             taken to be NPC orders, which is not verified in game, and are never left out.",
+            "Each filter is off while it is blank. A best bid is left out of the prices until the \
+             ones behind it pass, and what is bought is never filtered. NPC buy orders, taken to \
+             be those lasting over 90 days whose station's owner demands the type, which is not \
+             verified in game outside The Forge, are left out entirely unless NPC buy orders is \
+             on, and then are never filtered.",
             grey,
         );
         add(

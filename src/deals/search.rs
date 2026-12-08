@@ -76,7 +76,10 @@ struct Kind<'a> {
     type_id: i32,
     volume: f64,
     sells: &'a [MarketOrder],
-    buys: &'a [MarketOrder],
+    /// The buy orders the search may sell to, highest first: NPC buy orders only with
+    /// `include_npc` (ADR 0029). Everything below reads this list, so this is the one place that
+    /// decides.
+    buys: Vec<&'a MarketOrder>,
     /// The delivery systems with a buyer, by the most that is left of a sale there.
     wanted: Vec<Wanted>,
     /// The regions with exactly one buy order.
@@ -314,11 +317,13 @@ impl<'a> Index<'a> {
         let built: Vec<Built> = types
             .into_par_iter()
             .filter_map(|(&type_id, sells)| {
-                let buys = market.snapshot.buys.get(&type_id)?;
+                let all = market.snapshot.buys.get(&type_id)?;
                 let volume = market.statics.item(type_id)?.volume;
                 if volume > params.limits.cargo {
                     return None;
                 }
+                let buys: Vec<&MarketOrder> =
+                    all.iter().filter(|order| params.sells_to(order)).collect();
                 let highest = buys.first()?.price * most;
                 let mut offers = Vec::new();
                 let mut start = 0;
@@ -364,13 +369,14 @@ impl<'a> Index<'a> {
                     .collect();
                 wanted
                     .sort_unstable_by(|a, b| b.net.total_cmp(&a.net).then(a.system.cmp(&b.system)));
+                let lone_buy = lone_regions(buys.iter().copied(), market.graph);
                 let kind = Kind {
                     type_id,
                     volume,
                     sells,
                     buys,
                     wanted,
-                    lone_buy: lone_regions(buys, market.graph),
+                    lone_buy,
                     asks: match params.bids.needs_asks() {
                         true => asks_by_region(sells, market.graph),
                         false => HashMap::new(),
@@ -498,6 +504,7 @@ impl<'a> Index<'a> {
             let buys: Vec<&MarketOrder> = kind
                 .buys
                 .iter()
+                .copied()
                 .take_while(|order| order.price * keep > lowest_bid(offer.ask, params))
                 .filter(|order| market.reach.reaches(order, system))
                 .collect();
@@ -877,7 +884,7 @@ fn order_flags(order: &MarketOrder, average: Option<f64>, now: i64) -> Flags {
 }
 
 /// The regions with exactly one of the orders.
-fn lone_regions(orders: &[MarketOrder], graph: &Graph) -> BTreeSet<i32> {
+fn lone_regions<'a>(orders: impl Iterator<Item = &'a MarketOrder>, graph: &Graph) -> BTreeSet<i32> {
     let mut counts: HashMap<i32, usize> = HashMap::new();
     for order in orders {
         if let Some(number) = graph.number(order.system_id) {

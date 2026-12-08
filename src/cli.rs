@@ -117,6 +117,10 @@ const OPTIONS: &[Spec] = &[
         "The least units bid less units offered, each within 10% of the best, -100 to 100",
     ),
     flag(
+        "--include-npc-orders",
+        "Sell to NPC buy orders too, and count them in the bid filters. Left out by default",
+    ),
+    flag(
         "--hide-flagged",
         "Leave suspicious items out of every cargo",
     ),
@@ -264,9 +268,12 @@ const NOTES: &[&str] = &[
      level, and half of it at Amarr VIII (Oris) - Emperor Family Academy before 2027-05-10, by \
      CCP's notes and not verified in game.",
     "The bid filters leave a best bid out of the prices until the ones behind it pass, and never \
-     look at what is bought. Each is off unless set. Orders lasting over 90 days are taken to be \
-     NPC orders that stay, which is not verified in game, and are not filtered. Spread and \
-     imbalance also fetch the destination's sell orders.",
+     look at what is bought. Each is off unless set. NPC buy orders are left out, entirely, unless \
+     --include-npc-orders is given: an order lasting over 90 days at a station whose owning \
+     corporation lists its type as demand is taken to be one, which is not verified in game \
+     outside The Forge. With the flag they are never filtered and count towards the figures of \
+     the others. NPC sell orders are always used. Spread and imbalance also fetch the \
+     destination's sell orders.",
     "--verbose prints where the static data, the cache, and the settings are kept.",
 ];
 

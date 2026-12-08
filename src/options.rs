@@ -40,6 +40,7 @@ pub enum Field {
     MinVolume,
     MaxSpread,
     MinImbalance,
+    IncludeNpcOrders,
     MaxJumps,
     Depth,
     SkipBids,
@@ -50,7 +51,7 @@ pub enum Field {
 
 impl Field {
     /// In the order mistakes are reported.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::From,
         Self::To,
         Self::FromSecurity,
@@ -66,6 +67,7 @@ impl Field {
         Self::MinVolume,
         Self::MaxSpread,
         Self::MinImbalance,
+        Self::IncludeNpcOrders,
         Self::MaxJumps,
         Self::Depth,
         Self::SkipBids,
@@ -92,6 +94,7 @@ impl Field {
             Self::MinVolume => "--min-volume",
             Self::MaxSpread => "--max-spread",
             Self::MinImbalance => "--min-imbalance",
+            Self::IncludeNpcOrders => "--include-npc-orders",
             Self::MaxJumps => "--max-jumps",
             Self::Depth => "--depth",
             Self::SkipBids => "--skip-bids",
@@ -103,7 +106,10 @@ impl Field {
 
     /// Whether it is either set or not, and has no text of its own.
     pub fn is_flag(self) -> bool {
-        matches!(self, Self::Structures | Self::HideFlagged)
+        matches!(
+            self,
+            Self::Structures | Self::HideFlagged | Self::IncludeNpcOrders
+        )
     }
 }
 
@@ -238,6 +244,7 @@ impl Options {
                 depth: DEFAULT_DEPTH,
                 hide_flagged: false,
                 bids: BidFilter::default(),
+                include_npc: false,
             },
         };
         let mut mistakes: Vec<Mistake> = Field::ALL
@@ -320,6 +327,10 @@ impl Options {
                 params.hide_flagged = true;
                 Ok(())
             }
+            Field::IncludeNpcOrders => {
+                params.include_npc = true;
+                Ok(())
+            }
         };
         read.map_err(Problem::Invalid)
     }
@@ -377,6 +388,7 @@ mod tests {
             "--accounting",
             "5",
             "--hide-flagged",
+            "--include-npc-orders",
             "--sort",
             "roi",
             "--depth",
@@ -402,6 +414,24 @@ mod tests {
             (params.sort, params.depth, params.hide_flagged),
             (SortKey::Roi, 3, true)
         );
+        assert!(params.include_npc);
+    }
+
+    #[test]
+    fn npc_buy_orders_are_left_out_unless_the_flag_is_set() {
+        let left_out = read(&["--cargo", "1"]).unwrap().params;
+        assert!(!left_out.include_npc);
+        let mut settings = Settings::default();
+        settings.set(Field::Cargo, Some("1"));
+        settings.set_flag(Field::IncludeNpcOrders, true);
+        let statics = world(&[(1, 0.9, 1)], &[]);
+        let options = Options::parse(&settings, &statics, true).unwrap();
+        assert!(options.params.include_npc);
+        // A flag takes no text, and a value given to it is refused.
+        let given = ["--include-npc-orders=yes".to_string()];
+        assert!(Args::parse(given).is_err());
+        assert!(Field::IncludeNpcOrders.is_flag());
+        assert_eq!(Field::IncludeNpcOrders.option(), "--include-npc-orders");
     }
 
     #[test]
@@ -549,7 +579,7 @@ mod tests {
                 "regions": [[10000002, first], [10000043, second]],
                 "systems": [[1, "S1", 0.9, 10000002], [2, "S2", 0.9, 10000043]],
                 "gates": [[1, 2], [2, 1]],
-                "stations": [[60_000_001, 1], [60_000_002, 2]],
+                "stations": [[60_000_001, 1, 1_000_001], [60_000_002, 2, 1_000_002]],
                 "types": [{"id": 1, "name": "T1", "volume": 1.0}],
             }))
         };

@@ -38,7 +38,9 @@ pub(super) const LIMITS: Limits = Limits {
     // The largest file was about 156 MB unpacked, so about six times that.
     entry: 1 << 30,
     // No line length was measured. A line is one record, and the largest records, types with their
-    // names and descriptions in each language, are inferred to be well under 1 MB.
+    // names and descriptions in each language, are inferred to be well under 1 MB. A corporation's
+    // record holds its trades, 17,874 over 184 corporations on 2026-12-07, so at most that many
+    // entries of about 40 bytes, again under 1 MB.
     line: 16 << 20,
 };
 
@@ -46,6 +48,7 @@ const REGIONS: &str = "mapRegions.jsonl";
 const SYSTEMS: &str = "mapSolarSystems.jsonl";
 const STARGATES: &str = "mapStargates.jsonl";
 const STATIONS: &str = "npcStations.jsonl";
+const CORPORATIONS: &str = "npcCorporations.jsonl";
 const TYPES: &str = "types.jsonl";
 
 #[derive(Deserialize)]
@@ -91,6 +94,29 @@ struct Station {
     id: i64,
     #[serde(rename = "solarSystemID")]
     system: i32,
+    /// A corporation ID. Kept as 0 where missing (`file::DataFile::stations`).
+    #[serde(rename = "ownerID", default)]
+    owner: Option<i32>,
+}
+
+/// An NPC corporation. Most have no trades.
+#[derive(Deserialize)]
+struct Corporation {
+    #[serde(rename = "_key")]
+    id: i32,
+    #[serde(rename = "corporationTrades", default)]
+    trades: Vec<TradeRow>,
+}
+
+/// What a corporation trades in one type. A positive number is supply (the corporation sells it,
+/// matched to NPC sell orders) and a negative one demand (it buys it, matched to NPC buy orders),
+/// as the game's Market Activity shows (ADR 0029).
+#[derive(Deserialize)]
+struct TradeRow {
+    #[serde(rename = "_key")]
+    type_id: i32,
+    #[serde(rename = "_value")]
+    amount: f64,
 }
 
 #[derive(Deserialize)]
@@ -177,8 +203,28 @@ fn extract_within(archive: &[u8], limits: &Limits) -> Result<DataFile, StaticDat
         data.gates.push((gate.system, gate.destination.system));
     })?;
     records(&mut archive, limits, STATIONS, |station: Station| {
-        data.stations.push((station.id, station.system));
+        data.stations
+            .push((station.id, station.system, station.owner.unwrap_or(0)));
     })?;
+    // A trade of 0 is neither, and none was seen.
+    records(
+        &mut archive,
+        limits,
+        CORPORATIONS,
+        |corporation: Corporation| {
+            let (mut supply, mut demand) = (Vec::new(), Vec::new());
+            for trade in corporation.trades {
+                if trade.amount > 0.0 {
+                    supply.push(trade.type_id);
+                } else if trade.amount < 0.0 {
+                    demand.push(trade.type_id);
+                }
+            }
+            if !supply.is_empty() || !demand.is_empty() {
+                data.trades.push((corporation.id, supply, demand));
+            }
+        },
+    )?;
     // The packaged volume is the one that is hauled: a Rifter is 27,289 m³ assembled and 2,500 m³
     // packaged. The export leaves the volume out when it is 0, as it is for some crates. Types
     // without a market group are kept, since some of them have orders (ADR 0018).
@@ -270,7 +316,14 @@ pub(super) mod tests {
     use super::*;
     use std::io::Write;
 
-    /// An archive in the export's layout, with the fields and shapes it had on 2026-11-30.
+    /// Three corporations in the export's shape: one with supply and demand, one with supply only,
+    /// and one with no trades. The file is under 250 bytes, as the test of a file's size needs.
+    const CORPORATION_LINES: &str = r#"{"_key":1000035,"corporationTrades":[{"_key":3587,"_value":0.25},{"_key":3643,"_value":-0.5379809832199121},{"_key":34,"_value":0}]}
+{"_key":1000004,"corporationTrades":[{"_key":3587,"_value":0.25}]}
+{"_key":1000005}"#;
+
+    /// An archive in the export's layout, with the fields and shapes it had on 2026-11-30. The
+    /// owners and the corporations' trades are in the shape P10-2 saw on 2026-12-08.
     pub(crate) fn archive(types: &str) -> Vec<u8> {
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let files = [
@@ -291,8 +344,11 @@ pub(super) mod tests {
             ),
             (
                 STATIONS,
-                r#"{"_key":60003760,"solarSystemID":30000142,"ownerID":1000035}"#,
+                r#"{"_key":60003760,"solarSystemID":30000142,"ownerID":1000035}
+{"_key":60003761,"solarSystemID":30000144,"ownerID":1000004}
+{"_key":60003762,"solarSystemID":30000142}"#,
             ),
+            (CORPORATIONS, CORPORATION_LINES),
             (TYPES, types),
         ];
         for (name, text) in files {
@@ -328,6 +384,29 @@ pub(super) mod tests {
         .unwrap();
         let volumes: Vec<(i32, f64)> = data.types.iter().map(|t| (t.id, t.volume)).collect();
         assert_eq!(volumes, [(2, 1.0), (3, 0.0)]);
+    }
+
+    #[test]
+    fn stations_keep_their_owner_and_corporations_their_trades_by_sign() {
+        let data = extract(&archive("")).unwrap();
+        assert_eq!(
+            data.stations,
+            [
+                (60003760, 30000142, 1000035),
+                (60003761, 30000144, 1000004),
+                (60003762, 30000142, 0),
+            ],
+            "the last has no ownerID in the archive"
+        );
+        // Positive is supply and negative demand; 0 and a corporation without trades are left
+        // out, and the numbers themselves are not kept.
+        assert_eq!(
+            data.trades,
+            [
+                (1000035, vec![3587], vec![3643]),
+                (1000004, vec![3587], vec![])
+            ]
+        );
     }
 
     #[test]
@@ -437,6 +516,27 @@ pub(super) mod tests {
         );
         let fewer = extract_within(&archive(&line.repeat(4)), &limits).unwrap();
         assert_eq!(fewer.types.len(), 4);
+    }
+
+    #[test]
+    fn the_corporations_file_is_read_within_the_limits_too() {
+        // The other files are smaller than this one.
+        let limits = Limits {
+            entry: CORPORATION_LINES.len() as u64,
+            ..LIMITS
+        };
+        assert!(extract_within(&archive(""), &limits).is_ok());
+        let limits = Limits {
+            entry: CORPORATION_LINES.len() as u64 - 1,
+            ..LIMITS
+        };
+        let error = extract_within(&archive(""), &limits)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("npcCorporations.jsonl in the static data archive"),
+            "{error}"
+        );
     }
 
     /// The records of `text` as JSON values, read as `types.jsonl` within `limits`.
