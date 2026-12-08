@@ -36,6 +36,10 @@ implements, in `docs/decisions/`.
 | [0026](docs/decisions/0026-stop-when-esi-does-not-answer.md) | Stop when ESI does not answer | user on 2026-12-02 for stopping the whole job, what is said, the jobs covered, the window in which the downtime is named, and a request keeping its turn; plan for the threshold and what counts as an answer | Accepted |
 | [0027](docs/decisions/0027-browser-demo.md) | A browser demo with Ratzilla | user on 2026-12-05 for the demo, taking eve_lpstore's decisions, the scan scope, and the deploy; plan for the rest | Accepted |
 | [0028](docs/decisions/0028-both-ways.md) | Lists of places, and `b` for both ways | user on 2026-12-06 for the key, the lists, what is listed, the toggle, the cached scan, the order of the places, restoring with no deal, and saving when a scan answers; plan for the rest | Accepted |
+| [0029](docs/decisions/0029-npc-buy-orders-left-out.md) | NPC buy orders left out unless asked for | user on 2026-12-08 for leaving them out entirely by default and checking how they are identified; plan for the rest | Accepted |
+| [0030](docs/decisions/0030-contracts-as-a-source.md) | Public contracts as a source | user on 2026-12-08 for contracts, items no buy order takes valued at 0, carrying what pays, the viable volume, and the item list; plan for the rest, to be confirmed after P11-2 | Accepted |
+| [0031](docs/decisions/0031-favorites.md) | Favorites | user on 2026-12-08 for station pairs, the window, and the red strike-out until removal; plan for the rest | Accepted |
+| [0032](docs/decisions/0032-eve-login-and-waypoints.md) | EVE login and waypoints | user on 2026-12-08 for the login, a deal as one entry, and the favorites as waypoints; plan for the rest | Accepted |
 
 ## To verify against ESI
 
@@ -77,6 +81,15 @@ depends on.
       the Fetch standard adds `Cache-Control: no-cache` and `Pragma: no-cache` to them, as recalled
       and not checked here: whether a 304 still comes back for `If-None-Match`, and what it costs
 
+- [ ] The public contract routes (0030): `GET /contracts/public/{region_id}/` and `GET
+      /contracts/public/items/{contract_id}/`, their fields, page size, cache times, rate-limit
+      groups and token cost, and how many contracts each region has. Recalled from ESI's
+      documentation, not checked. Measured by P11-2
+- [ ] EVE's SSO and the waypoint route (0032): the authorization code flow with PKCE for a program
+      without a secret, the callback fixed at registration, the token's lifetime and refresh, and
+      `POST /ui/autopilot/waypoint/` with the scope `esi-ui.write_waypoint.v1`, including what it
+      answers when the character is not in game. Recalled, not checked. Checked by P13-4
+
 ## To verify in game
 
 These need a person at the client. Each is an assumption the results depend on.
@@ -115,6 +128,12 @@ These need a person at the client. Each is an assumption the results depend on.
       corporation, also fits: ESI then showed the order under the same order ID with its volume
       full, a new issue time, and its price up by 0.19%. So the sale and a new issue time and price
       fall in the same minute, and the volume was full afterwards
+- [ ] How NPC orders are identified (0029): whether every order lasting over 90 days is an NPC's,
+      whether any NPC order lasts 90 days or less, and whether a player can place one over 90 days.
+      Chosen by the user on 2026-12-08 to be checked before `--include-npc-orders` is built. P10-2
+- [ ] Whether an item in a contract that is assembled, damaged, or a blueprint copy can be sold to a
+      buy order, and the room an assembled item takes (0030). The plan values blueprint copies at 0
+- [ ] Whether a waypoint set through ESI reaches the client, for a station and for a list (0032). P13-4
 - [x] Whether a buy order can be filled from an NPC station in another system within its range (0010).
       Reported as correct by the user on 2026-12-01, for a test of three bids with ranges of 2
       jumps, 40 jumps, and the region, filled from an NPC station 1 jump away in the same region
@@ -1174,3 +1193,203 @@ so the trip back shows beside the trip there (0028). Tasks follow `docs/orchestr
       third pair had none above the 1M minimum. In the page, seen by the user on 2026-12-06: `b`
       listed both trips once the bid filters (`v`) were eased, `b` again restored From and To,
       and the footer and the help list `b`. Which build of the page was used is not recorded.
+
+### Phase 10: NPC buy orders left out
+
+Chosen by the user on 2026-12-08: NPC buy orders are left out by default, entirely, and
+`--include-npc-orders` brings them back, once how NPC orders are identified has been checked (0029).
+Tasks follow `docs/orchestration.md`.
+
+- [ ] P10-1 Order durations in `--scan-stats` (0029, 0020)
+      Depends on: none. Areas: `src/main.rs` (where `--scan-stats` prints), `src/market/`
+      (counting over the snapshot), `README.md` (`--scan-stats`). Model: Sonnet/medium.
+      Acceptance: a test on a hand-built snapshot for each count below; the Quick CI row.
+      Marks: none. Decision: none.
+      `--scan-stats` adds, for buy and sell orders apart, the number of orders by duration (each
+      value seen, with 90 and under summed), by location (NPC station or structure), and how many of
+      those over 90 days were partly filled (`volume_remain` below `volume_total`). Up to 5 order
+      IDs per duration over 90, with their type and station, are printed for P10-2 to look up in
+      game. Nothing is filtered yet.
+- [ ] P10-2 How NPC orders are identified (0029)
+      Depends on: P10-1. Areas: `TODO.md` (the orchestrator records it), ADR 0029 if the rule moves.
+      Model: n/a.
+      Acceptance: the counts and what was seen in game, recorded here and under *To verify in game*.
+      Marks: user-run, a scan of at least The Forge with `--scan-stats`, and in game the issuer of
+      a few of the listed orders over 90 days and of a few at 90 days. Decision: may need one, 0029
+      updated.
+      If a duration over 90 days holds player orders, or NPC orders appear at 90 days or less, the
+      rule changes before P10-3 and the change is put to the user in a dialog.
+- [ ] P10-3 `--include-npc-orders` (0029, 0020)
+      Depends on: P10-2. Areas: `src/esi/markets.rs` (`is_long_lived` or its successor),
+      `src/deals/steady.rs`, `src/deals/search.rs`, `src/options.rs`, `src/cli.rs` (the option
+      table and `--help`), `src/saved.rs`, the filters form, `README.md` (options, the form,
+      *Unverified*), ADR 0020 (what holds only with the flag). Model: Sonnet/high.
+      Acceptance: search tests that an NPC bid is not sold to and is not counted by `--min-bids`,
+      `--min-volume`, `--max-spread` or `--min-imbalance` without the flag, and is with it, as ADR
+      0020 has it; that an NPC sell order is bought from either way; option tests from the command
+      line, the form and saved text, and a saved file without the key keeping the default; that a
+      change of the flag searches memory and does not scan; the README and `--help` tests; the Quick
+      CI row; mutations of the new code, each caught by a failing test, recorded here.
+      Marks: full CI. Decision: none (0029).
+      The NPC buy orders are taken out where the search reads a book, not when the snapshot is
+      built, so the flag can change without a scan.
+- [ ] P10-4 NPC buy orders in a live view (0029)
+      Depends on: P10-3. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
+      Acceptance: what was seen, recorded here.
+      Marks: exit; user-run, in the terminal view and the page: the list without and with the flag
+      in the form, and a deal that changed between the two. Decision: none.
+
+### Phase 11: Contracts as a source
+
+Chosen by the user on 2026-12-08: public item-exchange contracts are bought whole and their items
+sold to buy orders; items no buy order takes are valued at 0; only the items that pay are carried,
+and the details show every item, with the volume that pays and the total (0030). Tasks follow
+`docs/orchestration.md`.
+
+- [ ] P11-1 Contract routes in the ESI client (0030, 0003, 0016)
+      Depends on: none. Areas: a new `src/esi/contracts.rs`, `src/esi/mod.rs` (route keys),
+      `src/esi/cache.rs`, `src/esi/test_server.rs` and `src/esi/test_market.rs`, a new
+      `examples/count_contracts.rs`, `README.md` (*What it asks ESI for*). Model: Opus/high.
+      Acceptance: tests against the local test server for a region's contract pages, a contract's
+      items, a 204 or 404 for an expired contract taken as gone, the items kept in the cache until
+      the contract's expiry and not asked for again, the route keys of both routes, and the tokens
+      summed as for orders; the Quick CI row.
+      Marks: full CI. Decision: none.
+      Typed contracts and items, with the fields of ADR 0030's context. The example counts, for
+      the regions named, the contract pages, contracts by type, item-exchange contracts not for a
+      corporation, and the tokens the item requests for those would cost, and with `--items N`
+      fetches the items of N of them and prints the response headers of one of each route. It runs
+      against the test server in its test; against ESI only in P11-2.
+- [ ] P11-2 What contracts cost (0030)
+      Depends on: P11-1. Areas: `TODO.md` (the orchestrator records it), ADR 0030 (the cost, the
+      default of `--contracts`, the page size). Model: n/a.
+      Acceptance: the counts and headers, recorded here and under *To verify against ESI*.
+      Marks: user-run, `examples/count_contracts.rs` for The Forge, Domain, and every region, with
+      `--items 20` for The Forge. Decision: may need one, 0030 updated.
+      The results go to the user in a dialog: `--contracts` on or off by default, and which
+      contracts are worth fetching items for.
+- [ ] P11-3 Contracts in the search and the fill (0030, 0012, 0013, 0020)
+      Depends on: P11-2. Areas: `src/market/` (contracts in the snapshot, by start location),
+      `src/deals/search.rs`, `src/deals/fill.rs`, `src/deals/mod.rs` (`Line`, a contract lot),
+      `src/deals/steady.rs`, `src/deals/flags.rs`, `src/engine.rs` (fetching items for contracts
+      that could pay), ADR 0030, `README.md` (*How a haul is found*). Model: Opus/high.
+      Acceptance: search tests that a contract whose items sell above its price is found, whole,
+      and one that does not pay is not; that an item no bid takes, and a blueprint copy, count at
+      0 and are left behind; that only the items that pay are carried, in order of sale value per
+      m³, until the hold is full; that a contract is found when its viable volume (price plus
+      `--min-profit`) fits the hold and not when only its total does; that the viable volume is the
+      smallest in that order; that a contract over the budget is left out; that
+      auctions, couriers, contracts for a corporation and contracts asking for items are left
+      out; that a contract and market goods of the same type share the bids without selling a unit
+      twice; that the bound of ADR 0012 still holds with contracts; the Quick CI row; mutations of
+      the new code, each caught, recorded here.
+      Marks: full CI. Decision: may need one, 0030 updated.
+      How a lot that cannot be split competes in the greedy fill is the open design question;
+      the agent proposes it in its report with the reason, and the orchestrator puts it to the user
+      before integration if it changes ADR 0013.
+- [ ] P11-4 Contracts in the view and the options (0030, 0023)
+      Depends on: P11-3. Areas: `src/options.rs`, `src/cli.rs`, `src/saved.rs`, the filters form,
+      `src/tui/ui/details.rs`, `src/tui/order.rs` (the export leaves contracts out and says so),
+      `src/tui/row.rs`, `README.md` (options, the details, the export). Model: Sonnet/high.
+      Acceptance: view tests that a deal with a contract names it in the details with its price,
+      title, issuer's name where known, expiry, and two volumes, what pays and the total; that its
+      items are listed in order of sale value per m³, those needed for the viable volume in one
+      colour, the other carried items in a second, and those left behind dimmed, items valued at 0
+      among them; the same in the page's buffer; that `c` copies the market lines
+      only and says a contract is left out; option tests from the command line, the form and saved
+      text; the README and `--help` tests; the Quick CI row.
+      Marks: full CI. Decision: none.
+- [ ] P11-5 Contracts in a live view (0030)
+      Depends on: P11-4. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
+      Acceptance: what was seen, recorded here.
+      Marks: exit; user-run, a scan with `--contracts`, the tokens it cost in the log, and one
+      contract deal checked in game: its price, items, volume, and the sale of one item. Decision:
+      none.
+
+### Phase 12: Favorites
+
+Chosen by the user on 2026-12-08: favorites are station pairs, listed in their own window, struck
+out in red while their deal is gone until removed (0031). Tasks follow `docs/orchestration.md`.
+
+- [ ] P12-1 Favorites kept and checked against a search (0031)
+      Depends on: none. Areas: a new `src/favorites.rs`, `src/text_store.rs` (if a key is added),
+      `src/lib.rs`. Model: Sonnet/high.
+      Acceptance: tests that favorites are saved and read back through a `TextStore`, in order; a
+      damaged or missing file gives none with a note, as `src/saved.rs` does; a search that covers
+      both stations updates a favorite's figures or marks it gone; one that does not cover them
+      leaves it as it was; a favorite marked gone is no longer gone when its deal comes back;
+      marking a pair twice keeps one; the Quick CI row.
+      Marks: full CI. Decision: none (0031).
+      A favorite holds the two station IDs, their names as last known, the figures last seen
+      (profit, per jump, jumps, volume) and when, and whether it is gone. Covered means that From
+      and To of the search hold the stations' systems and their regions' books are complete.
+- [ ] P12-2 The favorites window and its keys (0031)
+      Depends on: P12-1. Areas: `src/tui/app.rs` (keys, an overlay), `src/tui/session.rs` (saving
+      after each change and after a search), `src/tui/ui/` (the window, red and crossed out for a
+      gone favorite), the footer, the help, `README.md` (keys). Model: Sonnet/high.
+      Acceptance: view tests that the mark key adds and removes the selected deal's pair and the
+      list shows which deals are favorites; that the window lists them in order with their figures;
+      that a gone favorite is drawn red with the crossed-out modifier, in the terminal and in the
+      page's buffer; that remove, move up and move down change the order and are saved; that
+      selecting a favorite selects its deal when the list has it; that the help and the footer list
+      the keys, in the page too; the Quick CI row.
+      Marks: full CI. Decision: none (0031).
+      The keys are chosen from those free in `src/tui/app.rs` (proposed: `m` to mark, `M` for the
+      window) and reported. The footer is full at 80 columns since P9-2; what gives way is put to
+      the user. Whether the page's renderer draws the crossed-out modifier is found by building it.
+- [ ] P12-3 Favorites in a live view (0031)
+      Depends on: P12-2. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
+      Acceptance: what was seen, recorded here.
+      Marks: exit; user-run, in the terminal view and the page: marking deals, the window, a
+      favorite struck out after a search, and the favorites after a restart. Decision: none.
+
+### Phase 13: EVE login and waypoints
+
+Chosen by the user on 2026-12-08: an EVE login sets the autopilot through ESI, a deal's from and to
+as one entry, and the favorites as a list of waypoints (0032). Needs from the user before P13-1: an
+application registered on EVE's developer site with the scope `esi-ui.write_waypoint.v1` and a
+loopback callback, its client ID, and whether the client ID is tracked in the repository or kept in a
+local file. Tasks follow `docs/orchestration.md`.
+
+- [ ] P13-1 EVE login in the terminal (0032)
+      Depends on: none. Areas: a new `src/sso.rs` (PKCE, the authorize URL, the loopback callback,
+      the token exchange and refresh, the character from the token), `src/main.rs` (`--login`,
+      `--logout`), `src/cli.rs`, the data directory, `README.md` (*Login*, options, *Unverified*).
+      Model: Opus/high.
+      Acceptance: tests against a local stand-in for the SSO: the verifier and challenge, the
+      `state` checked, a callback with the wrong `state` or an error refused, the code exchanged,
+      a refresh when the access token has expired, a refused refresh asking to log in again, the
+      refresh token file written readable by the user alone and deleted by `--logout`; the README
+      and `--help` tests; the Quick CI row.
+      Marks: full CI, security review, needs the client ID and where it is kept from the user.
+      Decision: may need one, 0032 updated.
+      Text from the SSO is untrusted: the character's name goes to the screen only after control
+      characters are taken out. The callback listener binds the loopback address only, answers one
+      request, and ends. No request goes to the real SSO in tests.
+- [ ] P13-2 Waypoints from a deal and from the favorites (0032, 0031)
+      Depends on: P13-1, P12-2. Areas: `src/esi/` (the authorized `POST`), `src/tui/app.rs` and
+      `src/tui/session.rs` (keys, the job), the favorites window, the help, the footer, `README.md`
+      (keys). Model: Sonnet/high.
+      Acceptance: tests against the local test server that a deal sends its source with the other
+      waypoints cleared and then its destination; that the favorites send every station in order,
+      with a repeat of the one before left out; that a refused or failed request is said and stops
+      the rest; that without a login the key says how to log in; that the keys are listed in the
+      help and the footer; the Quick CI row.
+      Marks: full CI. Decision: none (0032).
+      Keys chosen from those free and reported (`w` is taken by the log; proposed: `g` in the list
+      and in the favorites window).
+- [ ] P13-3 Login and waypoints in the page (0032, 0027)
+      Depends on: P13-2. Areas: `web/src/`, `src/sso.rs` (the redirect flow), `src/esi/browser_store.rs`,
+      `README.md` (*The page*). Model: Opus/high.
+      Acceptance: browser tests compiled as the Quick CI row does; a test of the redirect's
+      `state` and verifier kept across the page load; the Quick CI row; the page built with `trunk`.
+      Marks: full CI, security review, needs a callback for the page's address from the user.
+      Decision: may need one, 0032 updated.
+      Whether the SSO's token endpoint and the waypoint route answer a page across origins is
+      found by P13-4, not assumed.
+- [ ] P13-4 Login and waypoints in the game (0032)
+      Depends on: P13-3. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
+      Acceptance: what was seen, recorded here and under both *To verify* lists.
+      Marks: exit; user-run, a login in the terminal and in the page, a deal's route and the
+      favorites' route set in game, a waypoint set with the character not in game, and `--logout`.
+      Decision: none.

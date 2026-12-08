@@ -1,7 +1,7 @@
 # 12. Bound-and-prune deal search
 
 - Status: Accepted
-- Date: 2026-11-30, updated 2026-12-01, corrected 2026-12-02
+- Date: 2026-11-30, updated 2026-12-01, corrected 2026-12-02 and 2026-12-08
 - Chosen by: plan
 
 ## Context
@@ -14,7 +14,10 @@ for each pair is too slow. The need for pruning is an estimate, not a measuremen
    system (ADR 0022). The order is by what that leaves of the bid. Add each item's upper bound, its best
    margin times the units that depth, hold, budget, and collateral allow, to the pair's bound.
    The pair's bound is at most that sum, the hold times the best ISK per m³, and the budget times
-   the best ROI.
+   the best ROI. Corrected on 2026-12-08, from `docs/design/order-matching.md`: a pair is a source
+   station and a delivery system, with one route search per station, not a pair of systems; and the
+   code also caps the bound by the collateral times the best margin per ISK of sale. That this cap
+   is still an upper bound is an inference from the code; the test below passes with it.
 2. Take pairs by falling bound under the active sort key, run the exact fill on their station
    pairs, and keep the top K. Stop when no remaining bound can beat the K-th deal.
 3. Merge near-identical deals (ADR 0019). Pairs of the same station are left out. Corrected on

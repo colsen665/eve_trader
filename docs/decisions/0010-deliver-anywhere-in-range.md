@@ -1,7 +1,7 @@
 # 10. Deliver anywhere in a buy order's range
 
 - Status: Accepted. The merging of deals is superseded by 0019
-- Date: 2026-11-30, updated 2026-12-01
+- Date: 2026-11-30, updated 2026-12-01, corrected 2026-12-08
 - Chosen by: user; gate distance on the full graph: plan
 
 ## Context
@@ -10,7 +10,9 @@ haul can therefore end well before the order's own station.
 
 ## Decision
 - Every NPC station that passes the destination filter is a possible delivery point. Its book is all
-  the buy orders that reach it.
+  the buy orders that reach it. Corrected on 2026-12-08, from `docs/design/order-matching.md`: the
+  search fills only the places ADR 0024 picks, and a station without orders of its own is stood for
+  by one with the same buy orders, as ADR 0024 records.
 - Range in jumps is the gate distance on the full stargate graph, whatever the security, limited to
   the order's region.
 - Deals that fill the same buy orders from the same source station are one row, the best by the

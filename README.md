@@ -371,8 +371,8 @@ used.
   route's security. A haul within one system counts as 1 jump. Zarzakh is never passed through.
 - Hauls from the same source station that earn at least 80% of their profit from items sold at the
   same prices are one row, with the others listed as other delivery places.
-- The search bounds what each pair of systems can earn, and fills pairs from the highest bound down
-  until none can beat the last listed haul. A test compares it with filling every pair.
+- The search bounds what each source station can earn in each delivery system, and fills pairs
+  from the highest bound down until none can beat the last listed haul. A test compares it with filling every pair.
 - The sales tax is `0.075 x (1 - 0.11 x Accounting level)`. At Amarr VIII (Oris) - Emperor Family
   Academy it is half of that before 2027-05-10, by CCP's notes. There is no broker's fee, since no
   order is placed.
