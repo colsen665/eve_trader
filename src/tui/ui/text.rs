@@ -1,6 +1,7 @@
 //! Fitting text to a width. Widths are counted in characters: every name in the static data has
 //! characters one column wide.
 
+use ratatui::text::Span;
 use std::collections::HashMap;
 
 /// Cuts `text` to `width`, ending a cut with an ellipsis.
@@ -110,6 +111,33 @@ pub(super) fn wrap_parts(
         rows.push(row);
     }
     rows
+}
+
+/// Cuts `spans` to `width` as `cut` cuts a text, each span keeping its style; the ellipsis takes
+/// the style of the span the cut falls in.
+pub(super) fn cut_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
+    let total: usize = spans.iter().map(|span| span.content.chars().count()).sum();
+    if total <= width {
+        return spans;
+    }
+    let mut room = width.saturating_sub(1);
+    let mut kept = Vec::new();
+    for span in spans {
+        let count = span.content.chars().count();
+        let take = count.min(room);
+        room -= take;
+        let content: String = span.content.chars().take(take).collect();
+        let cut_here = take < count;
+        let content = match cut_here {
+            true => format!("{content}…"),
+            false => content,
+        };
+        kept.push(Span::styled(content, span.style));
+        if cut_here {
+            break;
+        }
+    }
+    kept
 }
 
 #[cfg(test)]

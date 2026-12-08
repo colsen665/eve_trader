@@ -1903,7 +1903,7 @@ fn every_footer_line_of_the_page_leaves_quitting_out_and_the_terminal_keeps_it()
         // Drawn.
         let in_page = footer_of(&text_in(&view, true, 100, 30));
         let in_terminal = footer_of(&text_in(&view, false, 100, 30));
-        assert!(in_page.contains(on_page), "{name}: {in_page}");
+        assert!(in_page.contains(&on_page), "{name}: {in_page}");
         assert!(!in_page.contains("quit"), "{name}: {in_page}");
         assert!(in_terminal.contains(native), "{name}: {in_terminal}");
     }
@@ -2263,4 +2263,112 @@ fn the_help_lists_the_favorite_keys() {
     // The sort keys stay in the help, though the footer gave their place up.
     has(&text_in(&help, true, 120, 100), "s next sort");
     has(&text_in(&help, true, 120, 100), "S turn the list round");
+}
+
+/// The color each character of a footer line has to be drawn in: the keys yellow, the words and
+/// what stands between the pairs in the default one.
+fn footer_colors(line: &Footer) -> Vec<(char, ratatui::style::Color)> {
+    use ratatui::style::Color;
+    let mut colors = Vec::new();
+    for (at, (key, words)) in line.pairs.iter().enumerate() {
+        if at > 0 {
+            colors.extend(line.gap.chars().map(|c| (c, Color::Reset)));
+        }
+        colors.extend(key.chars().map(|c| (c, Color::Yellow)));
+        colors.extend(format!(" {words}").chars().map(|c| (c, Color::Reset)));
+    }
+    colors
+}
+
+/// What the last row of the screen has to look like at `width`: the line cut as `cut` cuts it,
+/// with the colors of the characters that are left.
+fn expected_footer(line: &Footer, width: usize) -> Vec<(char, ratatui::style::Color)> {
+    let mut colors = footer_colors(line);
+    if colors.len() > width {
+        // The ellipsis has the style of the character it replaces.
+        let replaced = colors[width - 1].1;
+        colors.truncate(width - 1);
+        colors.push(('…', replaced));
+    }
+    colors
+}
+
+/// The last row of the footer drawn alone in `width` columns, which `draw` never gives less than
+/// `MIN_WIDTH`.
+fn footer_row(view: &App, page: bool, width: u16) -> Vec<(char, ratatui::style::Color)> {
+    let mut terminal = Terminal::new(TestBackend::new(width, 2)).unwrap();
+    terminal
+        .draw(|frame| draw_footer(frame, frame.area(), view, page))
+        .unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    (0..width)
+        .map(|x| {
+            let cell = &buffer[(x, 1)];
+            (cell.symbol().chars().next().unwrap_or(' '), cell.fg)
+        })
+        .collect()
+}
+
+#[test]
+fn every_footer_line_draws_its_keys_in_yellow_and_its_words_in_white() {
+    use ratatui::style::Color;
+    for (name, view, _, _) in footers() {
+        for page in [true, false] {
+            let line = footer_line(&view, page);
+            let expected = expected_footer(&line, 100);
+            let row = footer_row(&view, page, 100);
+            assert_eq!(row[..expected.len()], expected[..], "{name}, page {page}");
+            assert!(
+                row.iter().all(|cell| cell.1 != Color::DarkGray),
+                "{name}, page {page}: dark gray"
+            );
+            assert!(
+                expected.iter().any(|c| c.1 == Color::Yellow)
+                    && expected.iter().any(|c| c.1 == Color::Reset && c.0 != ' '),
+                "{name}: the line has keys and words"
+            );
+            let text: String = expected.iter().map(|c| c.0).collect();
+            assert_eq!(text, line.text(), "{name}: the text is the pairs'");
+        }
+    }
+}
+
+#[test]
+fn a_footer_line_cut_at_a_narrow_width_keeps_the_styles_of_what_is_left() {
+    for (name, view, _, _) in footers() {
+        for page in [true, false] {
+            let line = footer_line(&view, page);
+            for width in [10_u16, 23, 40] {
+                let mut expected = expected_footer(&line, usize::from(width));
+                expected.resize(usize::from(width), (' ', ratatui::style::Color::Reset));
+                let row = footer_row(&view, page, width);
+                if footer_colors(&line).len() > usize::from(width) {
+                    assert_eq!(expected.last().map(|c| c.0), Some('…'));
+                }
+                assert_eq!(row, expected, "{name}, page {page}, {width} columns");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_status_line_above_the_keys_keeps_its_colors() {
+    use ratatui::style::{Color, Modifier};
+    let mut view = app(3);
+    let first = |view: &App| {
+        let buffer = buffer_in(view, false, 80, 30);
+        let cell = buffer[(0, 28)].clone();
+        (cell.symbol().to_string(), cell.fg, cell.modifier)
+    };
+    view.status = Some(("Plain".to_string(), false));
+    assert_eq!(first(&view).1, Color::Cyan);
+    view.status = Some(("Broken".to_string(), true));
+    assert_eq!(first(&view).1, Color::Red);
+    view.status = None;
+    for part in "/rare".chars() {
+        view.on_key(letter(part));
+    }
+    let (symbol, _, modifier) = first(&view);
+    assert_eq!(symbol, "/");
+    assert!(modifier.contains(Modifier::BOLD));
 }

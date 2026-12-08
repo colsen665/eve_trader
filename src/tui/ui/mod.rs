@@ -28,7 +28,7 @@ use crate::static_data::StaticData;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout as Split, Rect};
 use ratatui::style::Style;
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use text::{cut, distinct, tail, wrap, wrap_parts};
 
@@ -262,13 +262,62 @@ fn security(tenths: i32) -> String {
     format!("{:.1}", f64::from(tenths) / 10.0)
 }
 
-/// What the footer says: `native`, or in the page (`page`) `on_page`, which has no quit
-/// (ADR 0027).
-fn quits(page: bool, native: &'static str, on_page: &'static str) -> &'static str {
-    match page {
-        true => on_page,
-        false => native,
+/// One line of the footer: the keys, each with the words that say what it does.
+struct Footer {
+    pairs: Vec<(&'static str, &'static str)>,
+    /// What stands between two pairs.
+    gap: &'static str,
+}
+
+impl Footer {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    /// The line as text, `key words` for each pair.
+    fn text(&self) -> String {
+        let pairs: Vec<String> = self
+            .pairs
+            .iter()
+            .map(|(key, words)| format!("{key} {words}"))
+            .collect();
+        pairs.join(self.gap)
     }
+
+    /// The line as spans: each key yellow, the words and what stands between the pairs in the
+    /// default style, cut to `width` with the styles of what is left.
+    fn spans(&self, width: usize) -> Vec<Span<'static>> {
+        let mut spans = Vec::new();
+        for (at, (key, words)) in self.pairs.iter().enumerate() {
+            if at > 0 {
+                spans.push(Span::raw(self.gap));
+            }
+            spans.push(Span::styled(*key, Style::new().yellow()));
+            spans.push(Span::raw(format!(" {words}")));
+        }
+        text::cut_spans(spans, width)
+    }
+}
+
+/// A line whose pairs are one space apart, as the lists' are.
+fn dense(pairs: &[(&'static str, &'static str)]) -> Footer {
+    Footer {
+        pairs: pairs.to_vec(),
+        gap: " ",
+    }
+}
+
+/// A line whose pairs are two spaces apart.
+fn spread(pairs: &[(&'static str, &'static str)]) -> Footer {
+    Footer {
+        pairs: pairs.to_vec(),
+        gap: "  ",
+    }
+}
+
+/// `line` with its quit `quit`, which the page (`page`) leaves out (ADR 0027).
+fn quits(page: bool, mut line: Footer, quit: (&'static str, &'static str)) -> Footer {
+    if !page {
+        line.pairs.push(quit);
+    }
+    line
 }
 
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App, page: bool) {
@@ -285,57 +334,85 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App, page: bool) {
         (_, _, Some((text, false))) => (text.clone(), Style::new().cyan()),
         (_, _, None) => (String::new(), Style::new()),
     };
-    paragraph(
-        frame,
-        area,
-        vec![
-            (cut(&status.0, width), status.1),
-            (cut(footer_keys(app, page), width), Style::new().dark_gray()),
-        ],
-    );
+    let lines = vec![
+        Line::styled(cut(&status.0, width), status.1),
+        Line::from(footer_line(app, page).spans(width)),
+    ];
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
-/// The keys the footer names for what the view is doing. In the page (`page`) none of them quits.
-fn footer_keys(app: &App, page: bool) -> &'static str {
+/// The text of the line the footer shows (`footer_line`).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn footer_keys(app: &App, page: bool) -> String {
+    footer_line(app, page).text()
+}
+
+/// The line the footer shows for what the view is doing. In the page (`page`) none of it quits.
+fn footer_line(app: &App, page: bool) -> Footer {
+    const MOVE: (&str, &str) = ("Tab, Up, Down", "move");
+    let form = |runs: (&'static str, &'static str), esc: (&'static str, &'static str)| {
+        spread(&[MOVE, runs, ("Ctrl-U", "clears"), esc])
+    };
     match (&app.overlay, &app.form, app.job) {
-        (Overlay::Find(_), _, _) => "Enter looks  Esc closes  Ctrl-U clears",
+        (Overlay::Find(_), _, _) => {
+            spread(&[("Enter", "looks"), ("Esc", "closes"), ("Ctrl-U", "clears")])
+        }
         (Overlay::Help | Overlay::Warnings, _, _) => {
-            "Up, Down, PgUp, PgDn scroll  any other closes"
+            spread(&[("Up, Down, PgUp, PgDn", "scroll"), ("any other", "closes")])
         }
-        (Overlay::Order(_), _, _) => {
-            "c sends the lines, without prices  Up, Down, PgUp, PgDn scroll  any other closes"
+        (Overlay::Order(_), _, _) => spread(&[
+            ("c", "sends the lines, without prices"),
+            ("Up, Down, PgUp, PgDn", "scroll"),
+            ("any other", "closes"),
+        ]),
+        (_, _, Some(Job::Scan | Job::Extend)) => {
+            quits(page, spread(&[("Esc", "stops")]), ("q", "quits"))
         }
-        (_, _, Some(Job::Scan | Job::Extend)) => quits(page, "Esc stops  q quits", "Esc stops"),
-        (_, Some(form), _) => match (form.kind, app.results.is_some()) {
+        (_, Some(form_state), _) => match (form_state.kind, app.results.is_some()) {
             (FormKind::Filters, false) => quits(
                 page,
-                "Tab, Up, Down move  Enter runs  Ctrl-U clears  Esc or Ctrl-C quits",
-                "Tab, Up, Down move  Enter runs  Ctrl-U clears",
+                spread(&[MOVE, ("Enter", "runs"), ("Ctrl-U", "clears")]),
+                ("Esc or Ctrl-C", "quits"),
             ),
-            (FormKind::Filters, true) => {
-                "Tab, Up, Down move  Enter runs  Ctrl-U clears  Esc closes"
-            }
-            (FormKind::Display, _) => {
-                "Tab, Up, Down move  Enter searches  Ctrl-U clears  Esc closes"
-            }
+            (FormKind::Filters, true) => form(("Enter", "runs"), ("Esc", "closes")),
+            (FormKind::Display, _) => form(("Enter", "searches"), ("Esc", "closes")),
         },
         (_, None, Some(Job::Recheck)) => quits(
             page,
-            "Esc stops the re-check  q quits",
-            "Esc stops the re-check",
+            spread(&[("Esc", "stops the re-check")]),
+            ("q", "quits"),
         ),
         (_, None, Some(Job::Interest | Job::Favorite)) => {
-            quits(page, "Esc stops the fetch  q quits", "Esc stops the fetch")
+            quits(page, spread(&[("Esc", "stops the fetch")]), ("q", "quits"))
         }
         _ if app.listing == Listing::Favorites => quits(
             page,
-            "M deals Enter in list r check e order c/C name d/m remove K/J move ? help q quit",
-            "M deals Enter in list r check e order c/C name d/m remove K/J move ? help",
+            dense(&[
+                ("M", "deals"),
+                ("Enter", "in list"),
+                ("r", "check"),
+                ("e", "order"),
+                ("c/C", "name"),
+                ("d/m", "remove"),
+                ("K/J", "move"),
+                ("?", "help"),
+            ]),
+            ("q", "quit"),
         ),
         _ => quits(
             page,
-            "f filters v bids u scan r check i items b both m/M fav e order ? help q quit",
-            "f filters v bids u scan r check i items b both m/M fav e order ? help",
+            dense(&[
+                ("f", "filters"),
+                ("v", "bids"),
+                ("u", "scan"),
+                ("r", "check"),
+                ("i", "items"),
+                ("b", "both"),
+                ("m/M", "fav"),
+                ("e", "order"),
+                ("?", "help"),
+            ]),
+            ("q", "quit"),
         ),
     }
 }

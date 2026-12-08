@@ -1642,3 +1642,35 @@ local file. Tasks follow `docs/orchestration.md`.
       Marks: exit; user-run, a login in the terminal and in the page, a deal's route and the
       favorites' route set in game, a waypoint set with the character not in game, and `--logout`.
       Decision: none.
+
+### Phase 15: Footer legibility
+
+The user on 2026-12-08: the key line at the bottom, drawn dark gray, is hard to read; it is to use
+the main view's white and yellow, with the keys in yellow. Tasks follow `docs/orchestration.md`.
+
+- [x] P15-1 The footer's keys in yellow, the rest in white
+      Depends on: P12-4 (it adds the favorites list's footer to `src/tui/ui/mod.rs`). Areas:
+      `src/tui/ui/mod.rs` (`footer_keys`, `draw_footer`), `src/tui/ui/tests.rs`, `README.md` if it
+      describes the footer's look. Model: Sonnet/medium.
+      Acceptance: tests that in every footer line (the `footers()` table of the UI tests, the page's
+      lines included) each key is drawn yellow and each word that says what it does in the default
+      white, no part of the key line is dark gray, and the text is unchanged; that a line cut at a
+      narrow width keeps the styles of what is left; the status line keeps its own colours (cyan,
+      red, bold); the Quick CI row; the page built with `trunk`.
+      Marks: full CI. Decision: none.
+      The footer's text is one string per state today, keys and words mixed in two forms
+      ("f filters v bids" and "Tab, Up, Down move  Enter runs"); writing each line as pairs of keys
+      and words, and drawing the pairs as spans, is the plan, rather than guessing keys from the
+      text. Seen by the user in the next live check (P12-3 or P14-2).
+      Done 2026-12-08. Each footer line is data, `Footer { pairs, gap }` in `src/tui/ui/mod.rs`:
+      `dense` (one space between pairs) for the two lists, `spread` (two) for the rest, and
+      `quits` adds the quit pair outside the page. `Footer::spans` draws each key yellow and its
+      words and the gaps in the default style; `text::cut_spans` cuts a line keeping the styles,
+      the ellipsis taking the style of the span the cut falls in. Keys of several words are drawn
+      whole as keys ("Up, Down, PgUp, PgDn", "any other", "Esc or Ctrl-C"). The text of every line
+      is unchanged (the existing literal table of the UI tests). Quick CI row on the task's
+      branch: 735 tests and the example's 4; `trunk build --release` passed; 7 mutations, all
+      caught. Review on Sonnet/medium, correctness and cleanups in one pass: no defect; cleanups of
+      low confidence not acted on (the test-only `footer_keys`, a second char count in
+      `cut_spans`, small allocations per frame). The page's drawing of the default colour is
+      inferred from Ratzilla mapping `Color::Reset` as for other text, not seen.
