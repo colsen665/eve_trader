@@ -1,0 +1,360 @@
+use super::*;
+use crate::graph::tests::world;
+use crate::options::Options;
+use crate::text_store::MemoryTextStore;
+
+/// A preset with every field of the form: texts as given, and the flag.
+fn full(name: &str, structures: bool) -> Preset {
+    let values = FIELDS.iter().map(|&field| match field.is_flag() {
+        true => (field, Value::Flag(structures)),
+        false => (field, Value::Text(format!("<{}>", field.key()))),
+    });
+    Preset::new(name, values)
+}
+
+fn text(preset: &Preset, field: Field) -> Option<&str> {
+    match preset.value(field) {
+        Some(Value::Text(text)) => Some(text),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_preset_has_the_forms_thirteen_fields_and_no_others() {
+    assert_eq!(FIELDS.len(), 13);
+    let bids = [Field::SkipBids, Field::MinBids, Field::Depth, Field::Sort];
+    let mut values: Vec<(Field, Value)> = bids
+        .into_iter()
+        .map(|field| (field, Value::Text("1".into())))
+        .collect();
+    values.push((Field::HideFlagged, Value::Flag(true)));
+    values.push((Field::IncludeNpcOrders, Value::Flag(true)));
+    values.push((Field::Structures, Value::Flag(true)));
+    values.push((Field::From, Value::Text(" Jita ".into())));
+    let preset = Preset::new("a", values);
+    for field in Field::ALL {
+        let kept = preset.value(field);
+        match field {
+            Field::From => assert_eq!(kept, Some(&Value::Text(" Jita ".into()))),
+            Field::Structures => assert_eq!(kept, Some(&Value::Flag(true))),
+            _ => assert_eq!(kept, None, "{field:?}"),
+        }
+    }
+}
+
+#[test]
+fn presets_read_back_by_name_in_the_order_saved() {
+    let store = MemoryTextStore::default();
+    assert_eq!(load_from(&store), Kept::default(), "nothing kept, no note");
+    let mut presets = Presets::default();
+    let mut empty = Preset::new("Empty", [(Field::Budget, Value::Text(String::new()))]);
+    empty.values.insert(Field::Structures, Value::Flag(false));
+    for preset in [full("Zeta", true), empty, full("Alpha", false)] {
+        assert_eq!(presets.put(preset), Put::Added);
+    }
+    save_to(&store, &presets).unwrap();
+    let file = store.get("presets.json").unwrap().unwrap();
+    assert!(file.contains("\"structures\": false"), "{file}");
+    assert!(file.contains("\"budget\": \"\""), "{file}");
+    let read = load_from(&store);
+    assert_eq!((&read.presets, &read.note), (&presets, &None));
+    let names: Vec<&str> = read.presets.iter().map(|preset| &*preset.name).collect();
+    assert_eq!(names, ["Zeta", "Empty", "Alpha"], "in the order saved");
+    // The empty field is kept as empty, and the fields it lacks stay lacking.
+    let empty = read.presets.named("Empty").unwrap();
+    assert_eq!(text(empty, Field::Budget), Some(""));
+    assert_eq!(empty.value(Field::Cargo), None);
+    assert_eq!(empty.value(Field::Structures), Some(&Value::Flag(false)));
+}
+
+#[test]
+fn a_preset_saved_again_keeps_its_place_and_a_deleted_one_goes() {
+    let mut presets = Presets::default();
+    for name in ["a", "b", "c"] {
+        presets.put(full(name, false));
+    }
+    let newer = Preset::new("b", [(Field::Cargo, Value::Text("1k".into()))]);
+    assert_eq!(presets.put(newer.clone()), Put::Replaced);
+    let names = |presets: &Presets| -> Vec<String> {
+        presets.iter().map(|preset| preset.name.clone()).collect()
+    };
+    assert_eq!(names(&presets), ["a", "b", "c"]);
+    assert_eq!(presets.get(1), Some(&newer), "the new fields");
+    assert_eq!(presets.remove(0).unwrap().name, "a");
+    assert_eq!(names(&presets), ["b", "c"]);
+    assert_eq!(presets.remove(2), None, "one past the last");
+    assert_eq!(presets.remove(5), None);
+    assert_eq!(names(&presets), ["b", "c"]);
+}
+
+#[test]
+fn a_damaged_file_is_not_used_and_is_said() {
+    let store = MemoryTextStore::default();
+    for text in ["", "{", "[]", "4", "{\"presets\": ", "{\"presets\": 3}"] {
+        store.set("presets.json", text).unwrap();
+        let kept = load_from(&store);
+        assert_eq!(kept.presets, Presets::default(), "{text}");
+        let note = kept.note.unwrap_or_default();
+        assert!(
+            note.starts_with("The saved presets are not used"),
+            "{text}: {note}"
+        );
+    }
+}
+
+#[test]
+fn what_cannot_be_used_of_a_file_is_left_out_and_said() {
+    let store = MemoryTextStore::default();
+    let file = r#"{"presets": [
+        {"name": "Good", "fields": {"from": "S1", "cargo": 5, "structures": "yes",
+                                    "budget": null, "depth": "9", "sort": 7}},
+        {"fields": {"from": "S1"}},
+        {"name": "  "},
+        {"name": 4},
+        "text",
+        {"name": "Good", "fields": {"to": "S2"}},
+        {"name": "Plain"},
+        {"name": "Odd", "fields": [1]}
+    ]}"#;
+    store.set("presets.json", file).unwrap();
+    let kept = load_from(&store);
+    let names: Vec<&str> = kept.presets.iter().map(|preset| &*preset.name).collect();
+    assert_eq!(names, ["Good", "Plain", "Odd"]);
+    let good = kept.presets.named("Good").unwrap();
+    assert_eq!(text(good, Field::From), Some("S1"));
+    assert_eq!(good.value(Field::To), None, "the repeat is not used");
+    for field in [Field::Cargo, Field::Structures, Field::Budget] {
+        assert_eq!(good.value(field), None, "{field:?}");
+    }
+    for field in [Field::Depth, Field::Sort] {
+        assert_eq!(good.value(field), None, "not a field of the form");
+    }
+    let note = kept.note.unwrap();
+    for part in [
+        "4 could not be read",
+        "1 repeated a name",
+        "'Good' has cargo of the wrong type",
+        "'Good' has structures of the wrong type",
+        "'Odd' has fields that are not an object",
+    ] {
+        assert!(note.contains(part), "{part} in {note}");
+    }
+    // A null, and a value of a field that is not the form's, are not noted.
+    for part in ["budget", "depth", "sort"] {
+        assert!(!note.contains(part), "{part} in {note}");
+    }
+}
+
+#[test]
+fn a_file_of_another_version_is_read_for_what_it_has() {
+    let store = MemoryTextStore::default();
+    let file =
+        r#"{"version": 9, "presets": [{"name": "n", "colour": 1, "fields": {"from": "S1"}}]}"#;
+    store.set("presets.json", file).unwrap();
+    let kept = load_from(&store);
+    assert_eq!(kept.note, None);
+    assert_eq!(
+        text(kept.presets.named("n").unwrap(), Field::From),
+        Some("S1")
+    );
+}
+
+#[test]
+fn a_store_that_refuses_the_write_is_an_error_and_keeps_what_it_had() {
+    let mut presets = Presets::default();
+    presets.put(Preset::new("a", [(Field::Cargo, Value::Text("1".into()))]));
+    let store = MemoryTextStore::with_quota(160);
+    save_to(&store, &presets).unwrap();
+    presets.put(full("b", true));
+    assert!(save_to(&store, &presets).is_err());
+    let kept = load_from(&store);
+    assert_eq!(kept.presets.len(), 1);
+}
+
+#[test]
+fn names_are_shown_without_control_characters() {
+    let preset = Preset::new("a\u{1b}[31mb\nc", []);
+    assert_eq!(preset.shown(), "a\u{fffd}[31mb\u{fffd}c");
+    let mut kept = Kept::default();
+    kept.presets.put(preset);
+    let said = pick(&kept, "x\ty").unwrap_err();
+    assert!(said.contains("'x\u{fffd}y'") && said.contains("a\u{fffd}[31mb\u{fffd}c"));
+    assert!(!said.contains('\u{1b}') && !said.contains('\n') && !said.contains('\t'));
+}
+
+#[test]
+fn a_preset_over_settings_replaces_its_fields_and_keeps_the_rest() {
+    let mut base = Settings::default();
+    for (field, text) in [
+        (Field::From, "S1"),
+        (Field::Budget, "2B"),
+        (Field::MaxJumps, "9"),
+        (Field::Cargo, "60k"),
+        (Field::Depth, "30"),
+    ] {
+        base.set(field, Some(text));
+    }
+    base.set_flag(Field::Structures, true);
+    base.set_flag(Field::HideFlagged, true);
+    let preset = Preset::new(
+        "p",
+        [
+            (Field::From, Value::Text(" R1 ".into())),
+            // Empty fields and a flag that is off are at their defaults.
+            (Field::Budget, Value::Text("  ".into())),
+            (Field::Structures, Value::Flag(false)),
+            (Field::To, Value::Text("S1".into())),
+        ],
+    );
+    let over = preset.over(&base);
+    assert_eq!(over.get(Field::From), Some("R1"));
+    assert_eq!(over.get(Field::To), Some("S1"));
+    assert_eq!(over.get(Field::Budget), None, "empty clears the saved one");
+    assert!(!over.has(Field::Structures), "off clears the saved one");
+    assert_eq!(over.get(Field::MaxJumps), Some("9"), "a field it lacks");
+    assert_eq!(over.get(Field::Cargo), Some("60k"));
+    assert_eq!(over.get(Field::Depth), Some("30"), "not the form's");
+    assert!(over.has(Field::HideFlagged));
+}
+
+#[test]
+fn the_command_line_goes_over_the_preset_and_that_over_what_was_saved() {
+    let mut saved = Settings::default();
+    saved.set(Field::From, Some("S1"));
+    saved.set(Field::Budget, Some("2B"));
+    saved.set(Field::Depth, Some("30"));
+    let preset = Preset::new(
+        "p",
+        [
+            (Field::From, Value::Text("R1".into())),
+            (Field::To, Value::Text("S1".into())),
+            (Field::Cargo, Value::Text("60k".into())),
+            (Field::Budget, Value::Text(String::new())),
+        ],
+    );
+    let mut given = Settings::default();
+    given.set(Field::Cargo, Some("1k"));
+    let settings = starting(given.clone(), Some(&preset), &saved);
+    assert_eq!(settings.get(Field::Cargo), Some("1k"), "the option wins");
+    assert_eq!(
+        settings.get(Field::From),
+        Some("R1"),
+        "the preset over saved"
+    );
+    assert_eq!(settings.get(Field::To), Some("S1"));
+    assert_eq!(settings.get(Field::Budget), None, "empty over saved");
+    assert_eq!(
+        settings.get(Field::Depth),
+        Some("30"),
+        "saved, where it is not the form's"
+    );
+    let without = starting(given, None, &saved);
+    assert_eq!(without.get(Field::From), Some("S1"));
+    assert_eq!(without.get(Field::Cargo), Some("1k"));
+    // Read as a report reads it, from the defaults, the preset's fields are the options.
+    let statics = world(&[(1, 0.9, 1)], &[]);
+    let report = starting(Settings::default(), Some(&preset), &Settings::default());
+    let options = Options::parse(&report, &statics, true).unwrap();
+    assert_eq!(options.params.limits.cargo, 60_000.0);
+    assert!(options.params.limits.budget.is_infinite());
+    let mut other = Settings::default();
+    other.set(Field::Cargo, Some("1k"));
+    let options = Options::parse(
+        &starting(other, Some(&preset), &Settings::default()),
+        &statics,
+        true,
+    );
+    assert_eq!(options.unwrap().params.limits.cargo, 1_000.0);
+}
+
+#[test]
+fn an_unknown_name_is_an_error_that_names_the_presets() {
+    let mut kept = Kept::default();
+    let said = pick(&kept, "Nope").unwrap_err();
+    assert!(
+        said.contains("'Nope'") && said.contains("none is saved"),
+        "{said}"
+    );
+    kept.presets.put(full("Alpha", false));
+    kept.presets.put(full("Beta", false));
+    let said = pick(&kept, "Nope").unwrap_err();
+    assert!(
+        said.contains("'Nope'") && said.contains("Alpha, Beta"),
+        "{said}"
+    );
+    assert_eq!(pick(&kept, "Beta").unwrap().name, "Beta");
+    assert_eq!(
+        pick(&kept, " Beta ").unwrap().name,
+        "Beta",
+        "trimmed, as saved"
+    );
+    assert!(pick(&kept, "beta").is_err(), "exactly");
+    // A file that could not be used is the reason none is found.
+    let store = MemoryTextStore::default();
+    store.set("presets.json", "{").unwrap();
+    let said = pick(&load_from(&store), "Alpha").unwrap_err();
+    assert!(
+        said.contains("not used") && said.contains("damaged"),
+        "{said}"
+    );
+}
+
+// Native only: files.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn presets_in_the_configuration_directory_read_back() {
+    use crate::esi::cache::scratch_dir;
+    let dir = scratch_dir("presets_files");
+    assert_eq!(load(&dir), Kept::default());
+    let mut presets = Presets::default();
+    presets.put(full("One", true));
+    presets.put(full("Two", false));
+    save_to(&crate::text_store::FileStore::new(&dir), &presets).unwrap();
+    assert!(dir.join("presets.json").is_file());
+    assert_eq!(load(&dir).presets, presets);
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        1,
+        "no temporary file"
+    );
+    std::fs::write(dir.join("presets.json"), "{").unwrap();
+    assert!(load(&dir).note.is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn names_are_trimmed_where_they_are_made_and_read_so_they_can_be_picked() {
+    assert_eq!(Preset::new("  Run  ", []).name, "Run");
+    let store = MemoryTextStore::default();
+    let file = r#"{"presets": [{"name": "  Padded "}, {"name": "Padded"}, {"name": "Other"}]}"#;
+    store.set("presets.json", file).unwrap();
+    let kept = load_from(&store);
+    let names: Vec<&str> = kept.presets.iter().map(|preset| &*preset.name).collect();
+    assert_eq!(
+        names,
+        ["Padded", "Other"],
+        "the same name once trimmed is a repeat"
+    );
+    assert!(kept.note.as_deref().unwrap().contains("1 repeated a name"));
+    for asked in ["Padded", "  Padded ", "Padded\t"] {
+        assert_eq!(pick(&kept, asked).unwrap().name, "Padded", "{asked:?}");
+    }
+    // Saved again, the file has the trimmed name.
+    save_to(&store, &kept.presets).unwrap();
+    assert!(
+        !store
+            .get("presets.json")
+            .unwrap()
+            .unwrap()
+            .contains("  Padded")
+    );
+}
+
+#[test]
+fn a_preset_is_added_only_where_its_name_is_free() {
+    let mut presets = Presets::default();
+    assert!(presets.add(Preset::new("a", [(Field::Cargo, Value::Text("1".into()))])));
+    assert!(!presets.add(Preset::new("a", [(Field::Cargo, Value::Text("2".into()))])));
+    assert_eq!(presets.len(), 1);
+    assert_eq!(text(presets.get(0).unwrap(), Field::Cargo), Some("1"));
+}

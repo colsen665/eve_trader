@@ -13,6 +13,7 @@ use eve_trader::market::query::Ends;
 use eve_trader::market::snapshot::Snapshot;
 use eve_trader::names::StationNames;
 use eve_trader::options::{Options, Settings};
+use eve_trader::presets::{self, Preset};
 use eve_trader::report::Report;
 use eve_trader::tui;
 use eve_trader::{EsiClient, EsiConfig, Paths, StaticData};
@@ -37,6 +38,12 @@ async fn main() -> ExitCode {
     let asks_only = args.has("--help") || args.has("--version");
     if args.has("--interest") && !args.has("--report") && !asks_only {
         eprintln!("error: --interest is used with --report. In the view, i fetches them");
+        eprintln!("See eve_trader --help");
+        return ExitCode::from(2);
+    }
+    let other = ["--scan-stats", "--update-static", "--clear-cache"];
+    if args.has("--preset") && other.into_iter().any(|option| args.has(option)) && !asks_only {
+        eprintln!("error: --preset is used with --report and in the view");
         eprintln!("See eve_trader --help");
         return ExitCode::from(2);
     }
@@ -66,6 +73,8 @@ async fn run(args: Args) -> Result<(), String> {
         eprintln!("data:   {}", paths.data.display());
         eprintln!("config: {}", paths.config.display());
     }
+    // Before anything is downloaded, so a wrong name is said at once.
+    let preset = preset(&args, &paths)?;
     let cache = Cache::new(&paths.cache);
     if args.has("--clear-cache") {
         let count = cache.clear().await.map_err(|error| error.to_string())?;
@@ -95,18 +104,19 @@ async fn run(args: Args) -> Result<(), String> {
         }
     };
     if args.has("--report") {
-        return report(&args, &paths, statics).await;
+        return report(&args, &paths, statics, preset).await;
     }
     if args.has("--scan-stats") {
         return scan_stats(&args, &paths, &statics).await;
     }
     if opens_view {
-        options(&args, &statics, false)?;
+        options(&Settings::from_args(&args), &statics, false)?;
         return tui::run(
             statics,
             config(&args, &paths)?,
             &paths,
             Settings::from_args(&args),
+            preset,
         )
         .await
         .map_err(|error| error.to_string());
@@ -119,8 +129,27 @@ async fn run(args: Args) -> Result<(), String> {
     Ok(())
 }
 
-fn options(args: &Args, statics: &StaticData, needs_cargo: bool) -> Result<Options, String> {
-    Options::read(args, statics, needs_cargo).map_err(|errors| errors.join("\n       "))
+fn options(
+    settings: &Settings,
+    statics: &StaticData,
+    needs_cargo: bool,
+) -> Result<Options, String> {
+    Options::read_settings(settings, statics, needs_cargo)
+        .map_err(|errors| errors.join("\n       "))
+}
+
+/// The preset `--preset` names, or `None` where it is not given. A name that no preset has is an
+/// error that names those there are, and says why where the file could not be used.
+fn preset(args: &Args, paths: &Paths) -> Result<Option<Preset>, String> {
+    let Some(name) = args.value("--preset") else {
+        return Ok(None);
+    };
+    let kept = presets::load(&paths.config);
+    let preset = presets::pick(&kept, name)?;
+    if let Some(note) = kept.note {
+        eprintln!("warning: {note}");
+    }
+    Ok(Some(preset))
 }
 
 fn config(args: &Args, paths: &Paths) -> Result<EsiConfig, String> {
@@ -172,8 +201,19 @@ fn print_progress(statics: &StaticData, progress: &Progress, line: fn(String)) {
     }
 }
 
-async fn report(args: &Args, paths: &Paths, statics: StaticData) -> Result<(), String> {
-    let options = options(args, &statics, true)?;
+async fn report(
+    args: &Args,
+    paths: &Paths,
+    statics: StaticData,
+    preset: Option<Preset>,
+) -> Result<(), String> {
+    // The options given, over the preset's fields, over the defaults: a report has no saved settings.
+    let settings = presets::starting(
+        Settings::from_args(args),
+        preset.as_ref(),
+        &Settings::default(),
+    );
+    let options = options(&settings, &statics, true)?;
     let client = Arc::new(EsiClient::new(config(args, paths)?));
     let engine = Engine::new(statics, client, &paths.data);
     let plan = engine.plan(&options.query, options.params.bids.needs_asks())?;
@@ -301,7 +341,7 @@ async fn load_interest(
 }
 
 async fn scan_stats(args: &Args, paths: &Paths, statics: &StaticData) -> Result<(), String> {
-    let options = options(args, statics, false)?;
+    let options = options(&Settings::from_args(args), statics, false)?;
     let query = options.query;
     let client = Arc::new(EsiClient::new(config(args, paths)?));
     let graph = Graph::new(statics);

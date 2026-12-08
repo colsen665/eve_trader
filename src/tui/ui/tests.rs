@@ -8,6 +8,7 @@ use crate::esi::markets::Side;
 use crate::graph::tests::world;
 use crate::market::fetch::Progress;
 use crate::options::Options;
+use crate::presets::Preset;
 use crate::tui::app::Action;
 use crate::tui::form::Form;
 use crate::tui::keys::{KeyCode, KeyEvent};
@@ -1806,7 +1807,7 @@ fn footers() -> Vec<(&'static str, App, &'static str, bool)> {
         (
             "the opening form",
             opening,
-            "Tab, Up, Down move  Enter runs  Ctrl-U clears  Esc or Ctrl-C quits",
+            "Tab move  Enter runs  Ctrl-U clears  Ctrl-S save  Ctrl-O load  Esc quits",
             true,
         ),
         (
@@ -1842,7 +1843,38 @@ fn footers() -> Vec<(&'static str, App, &'static str, bool)> {
         (
             "the filters over results",
             pressed('f'),
-            "Tab, Up, Down move  Enter runs  Ctrl-U clears  Esc closes",
+            "Tab move  Enter runs  Ctrl-U clears  Ctrl-S save  Ctrl-O load  Esc closes",
+            false,
+        ),
+        (
+            "the name of a preset",
+            with(&|view| {
+                view.on_key(letter('f'));
+                view.on_key(control('s'));
+            }),
+            "Enter saves  Esc cancels  Ctrl-U clears",
+            false,
+        ),
+        (
+            "the question before overwriting a preset",
+            with(&|view| {
+                view.on_key(letter('f'));
+                view.presets.put(Preset::new("A", []));
+                view.on_key(control('s'));
+                view.on_key(letter('A'));
+                view.on_key(key(KeyCode::Enter));
+            }),
+            "y overwrites  n or Esc keeps the old one",
+            false,
+        ),
+        (
+            "the list of presets",
+            with(&|view| {
+                view.on_key(letter('f'));
+                view.presets.put(Preset::new("A", []));
+                view.on_key(control('o'));
+            }),
+            "Up, Down move  Enter loads  d deletes  Esc closes",
             false,
         ),
         (
@@ -1888,21 +1920,34 @@ fn every_footer_line_of_the_page_leaves_quitting_out_and_the_terminal_keeps_it()
         states.iter().all(|(_, _, line, _)| line.len() <= 80),
         "in 80 columns"
     );
-    for (name, view, native, quits) in states {
-        let on_page = footer_keys(&view, true);
+    for (name, mut view, native, quits) in states {
         assert_eq!(footer_keys(&view, false), native, "{name}, in the terminal");
+        let in_terminal = footer_of(&text_in(&view, false, 100, 30));
+        // The page does not offer presets (ADR 0033): its view is set up so, and says so once.
+        view.offers_presets = false;
+        let on_page = footer_keys(&view, true);
         assert_eq!(native.contains("quit"), quits, "{name}: the table");
         assert!(
             !on_page.contains("quit") && !on_page.contains("Ctrl-C"),
             "{name}, in the page: {on_page}"
         );
-        // Where the terminal's line has no quit, the page's is the same line.
-        if !quits {
-            assert_eq!(on_page, native, "{name}");
+        // The page offers no presets (ADR 0033), so its filters lines keep the full move pair and
+        // lack the keys of the presets.
+        let page_only = match name {
+            "the opening form" => Some("Tab, Up, Down move  Enter runs  Ctrl-U clears"),
+            "the filters over results" => {
+                Some("Tab, Up, Down move  Enter runs  Ctrl-U clears  Esc closes")
+            }
+            _ => None,
+        };
+        match page_only {
+            Some(line) => assert_eq!(on_page, line, "{name}, in the page"),
+            // Where the terminal's line has no quit, the page's is the same line.
+            None if !quits => assert_eq!(on_page, native, "{name}"),
+            None => {}
         }
         // Drawn.
         let in_page = footer_of(&text_in(&view, true, 100, 30));
-        let in_terminal = footer_of(&text_in(&view, false, 100, 30));
         assert!(in_page.contains(&on_page), "{name}: {in_page}");
         assert!(!in_page.contains("quit"), "{name}: {in_page}");
         assert!(in_terminal.contains(native), "{name}: {in_terminal}");
@@ -2371,4 +2416,186 @@ fn the_status_line_above_the_keys_keeps_its_colors() {
     let (symbol, _, modifier) = first(&view);
     assert_eq!(symbol, "/");
     assert!(modifier.contains(Modifier::BOLD));
+}
+
+// Presets of the filters form (ADR 0033).
+
+/// The filters form over results, with presets of these names saved.
+fn with_presets(names: &[&str]) -> App {
+    let mut view = app(3);
+    view.on_key(letter('f'));
+    for name in names {
+        view.presets.put(Preset::new(name, []));
+    }
+    view
+}
+
+#[test]
+fn the_name_prompt_shows_what_is_typed_over_the_form() {
+    for (width, height) in SIZES {
+        let mut view = with_presets(&[]);
+        view.on_key(control('s'));
+        let shown = text(&view, width, height);
+        has(&shown, "Save the filters as a preset");
+        has(&shown, "Name: _");
+        has(
+            &shown,
+            "Saves the 13 fields of the filters as they are typed",
+        );
+        has(&shown, "Filters: what is fetched and carried");
+        for it in "Jita run".chars() {
+            view.on_key(letter(it));
+        }
+        has(&text(&view, width, height), "Name: Jita run_");
+        // A name with control characters is cleaned, and one that is too long keeps its end.
+        view.on_key(control('u'));
+        for it in "a\u{1b}[2Jb".chars() {
+            view.on_key(letter(it));
+        }
+        let shown = text(&view, width, height);
+        has(&shown, "Name: a\u{fffd}[2Jb_");
+        assert!(!shown.contains('\u{1b}'));
+    }
+}
+
+#[test]
+fn the_overwrite_question_names_the_preset() {
+    let mut view = with_presets(&["Hauler"]);
+    view.on_key(control('s'));
+    for it in "Hauler".chars() {
+        view.on_key(letter(it));
+    }
+    view.on_key(key(KeyCode::Enter));
+    for (width, height) in SIZES {
+        let shown = text(&view, width, height);
+        has(&shown, "Overwrite the preset?");
+        has(
+            &shown,
+            "A preset named 'Hauler' is saved. Overwrite it with the",
+        );
+        has(&shown, "fields as they are now?");
+        has(&shown, "y overwrites n or Esc keeps the old one");
+    }
+}
+
+#[test]
+fn the_overwrite_question_cleans_the_name() {
+    let odd = "a\u{1b}[31mb";
+    let mut view = with_presets(&[odd]);
+    view.on_key(control('s'));
+    for it in odd.chars() {
+        view.on_key(letter(it));
+    }
+    view.on_key(key(KeyCode::Enter));
+    assert!(matches!(view.overlay, Overlay::Overwrite(_)));
+    let shown = text(&view, 80, 24);
+    assert!(!shown.contains('\u{1b}'));
+    has(&shown, "'a\u{fffd}[31mb' is saved");
+}
+
+#[test]
+fn the_list_shows_the_presets_in_order_with_the_selected_one_marked() {
+    let mut view = with_presets(&["Zed", "Amy", "a\u{1b}[31mb"]);
+    view.on_key(control('o'));
+    view.on_key(key(KeyCode::Down));
+    for (width, height) in SIZES {
+        let rows = screen(&view, width, height).0;
+        let shown = rows.join("\n");
+        has(&shown, "Presets");
+        assert!(!shown.contains('\u{1b}'));
+        let at = |name: &str| rows.iter().position(|row| row.contains(name)).unwrap();
+        let (zed, amy, odd) = (at("Zed"), at("Amy"), at("a\u{fffd}[31mb"));
+        assert!(zed < amy && amy < odd, "in the order saved");
+        assert!(rows[amy].contains("> Amy") && rows[zed].contains("  Zed"));
+        assert!(!rows[odd].contains('>'));
+    }
+    // The selected row is the one in yellow.
+    let buffer = buffer_in(&view, false, 80, 24);
+    let colour = |name: &str| {
+        let rows = 0..buffer.area.height;
+        let rows = rows.map(|y| {
+            let row: String = (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            (y, row)
+        });
+        let (y, row) = rows
+            .into_iter()
+            .find(|(_, row)| row.contains(name))
+            .unwrap();
+        let x = row
+            .chars()
+            .position(|letter| letter == name.chars().next().unwrap());
+        buffer[(x.unwrap() as u16, y)].fg
+    };
+    assert_eq!(colour("> Amy"), ratatui::style::Color::Yellow);
+    assert_ne!(colour("  Zed"), ratatui::style::Color::Yellow);
+    // The selected name is cleaned too.
+    view.on_key(key(KeyCode::Down));
+    let shown = text(&view, 80, 24);
+    assert!(!shown.contains('\u{1b}'));
+    has(&shown, "> a\u{fffd}[31mb");
+}
+
+#[test]
+fn a_long_list_scrolls_to_keep_the_selected_preset_in_view() {
+    let names: Vec<String> = (0..40)
+        .map(|number| format!("Preset {number:02}"))
+        .collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut view = with_presets(&refs);
+    view.on_key(control('o'));
+    let shown = text(&view, 80, 24);
+    has(&shown, "Presets, rows 1 to 20 of 40");
+    has(&shown, "> Preset 00");
+    has_not(&shown, "Preset 21");
+    view.on_key(key(KeyCode::End));
+    let shown = text(&view, 80, 24);
+    has(&shown, "Presets, rows 21 to 40 of 40");
+    has(&shown, "> Preset 39");
+    has_not(&shown, "Preset 00");
+    // Past the first screen, the selected one is the last visible.
+    view.on_key(key(KeyCode::Home));
+    for _ in 0..25 {
+        view.on_key(key(KeyCode::Down));
+    }
+    let shown = text(&view, 80, 24);
+    has(&shown, "> Preset 25");
+    has(&shown, "Presets, rows 7 to 26 of 40");
+}
+
+#[test]
+fn the_help_has_the_presets_in_the_terminal_and_not_in_the_page() {
+    let mut help = app(3);
+    help.on_key(letter('?'));
+    let in_terminal = text_in(&help, false, 120, 100);
+    help.offers_presets = false;
+    let in_page = text_in(&help, true, 120, 100);
+    has(
+        &in_terminal,
+        "Ctrl-S asks for a name and saves the form's fields as typed",
+    );
+    has(&in_terminal, "--preset NAME starts with one");
+    has_not(&in_page, "Ctrl-S");
+    has_not(&in_page, "--preset");
+    has(&in_page, "? this help");
+}
+
+#[test]
+fn pgdn_in_the_list_of_presets_moves_the_rows_of_its_window() {
+    let names: Vec<String> = (0..40)
+        .map(|number| format!("Preset {number:02}"))
+        .collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    for (height, visible) in [(24, 20), (40, 36)] {
+        let mut view = with_presets(&refs);
+        view.on_key(control('o'));
+        let (_, layout) = screen(&view, 80, height);
+        assert_eq!(layout.popup, (40, visible), "rows and the rows on screen");
+        view.set_layout(layout);
+        view.on_key(key(KeyCode::PageDown));
+        assert_eq!(view.overlay, Overlay::Presets(visible));
+        view.on_key(key(KeyCode::PageUp));
+        assert_eq!(view.overlay, Overlay::Presets(0));
+    }
 }

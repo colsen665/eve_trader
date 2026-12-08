@@ -12,6 +12,7 @@ pub mod market;
 pub mod names;
 pub mod options;
 pub mod paths;
+pub mod presets;
 pub mod report;
 pub mod rt;
 pub mod saved;

@@ -1,5 +1,6 @@
 use super::*;
 use crate::favorites::Figures;
+use crate::presets::Value;
 use crate::tui::keys::KeyEventState;
 use crate::tui::row::{Answer, State};
 use crate::tui::test_support::{
@@ -1259,4 +1260,274 @@ fn what_a_search_answers_replaces_the_rows_and_a_row_without_a_deal_keeps_one_wi
     view.answers.remove(&better.pair());
     assert!(!view.answered(&[], vec![answer(true, better.clone())]));
     assert!(!view.answers.contains_key(&better.pair()));
+}
+
+// Presets of the filters form (ADR 0033).
+
+/// Types `text` into the field of the open form that has the focus.
+fn type_field(view: &mut App, field: Field, text: &str) {
+    let form = view.form.as_mut().unwrap();
+    form.focus = field;
+    form.clear();
+    text.chars().for_each(|it| form.type_char(it));
+}
+
+/// Ctrl-S, the name, and Enter.
+fn save_as(view: &mut App, name: &str) -> Action {
+    view.on_key(control('s'));
+    press(view, name);
+    view.on_key(key(KeyCode::Enter))
+}
+
+fn names(view: &App) -> Vec<String> {
+    view.presets.iter().map(|it| it.name.clone()).collect()
+}
+
+/// The opening form with three presets saved, whose cargo is their name's last letter in k.
+fn with_presets() -> App {
+    let mut view = App::new(Settings::default());
+    for name in ["Alpha", "Beta", "Gamma"] {
+        let cargo = format!("{}k", name.chars().last().unwrap());
+        type_field(&mut view, Field::Cargo, &cargo);
+        assert_eq!(save_as(&mut view, name), Action::SavePresets);
+    }
+    view
+}
+
+#[test]
+fn control_s_asks_for_a_name_and_saves_the_filters_as_typed() {
+    let mut view = App::new(Settings::default());
+    type_field(&mut view, Field::From, "Jita");
+    type_field(&mut view, Field::Cargo, "60k");
+    view.form.as_mut().unwrap().focus = Field::Structures;
+    view.form.as_mut().unwrap().type_char(' ');
+    assert_eq!(view.on_key(control('s')), Action::None);
+    assert_eq!(view.overlay, Overlay::PresetName(String::new()));
+    // What is typed goes to the name and not to the field.
+    assert_eq!(press(&mut view, "Hauler 1"), []);
+    assert_eq!(view.overlay, Overlay::PresetName("Hauler 1".to_string()));
+    assert_eq!(view.form.as_ref().unwrap().text(Field::Cargo), "60k");
+    view.on_key(key(KeyCode::Backspace));
+    assert_eq!(view.on_key(key(KeyCode::Enter)), Action::SavePresets);
+    assert_eq!(view.overlay, Overlay::None);
+    assert!(view.status.as_ref().unwrap().0.contains("'Hauler'"));
+    assert_eq!(names(&view), ["Hauler"], "the name is trimmed");
+    let preset = view.presets.get(0).unwrap();
+    assert_eq!(preset.value(Field::From), Some(&Value::Text("Jita".into())));
+    assert_eq!(preset.value(Field::Cargo), Some(&Value::Text("60k".into())));
+    assert_eq!(
+        preset.value(Field::Budget),
+        Some(&Value::Text(String::new())),
+        "an empty field is kept"
+    );
+    assert_eq!(preset.value(Field::Structures), Some(&Value::Flag(true)));
+    assert!(view.form.is_some(), "the form stays open, as it was");
+}
+
+#[test]
+fn a_preset_is_not_the_bids_forms() {
+    let mut view = app(3);
+    view.settings.set(Field::SkipBids, Some("2"));
+    view.on_key(letter('v'));
+    type_field(&mut view, Field::Depth, "30");
+    // Ctrl-S and Ctrl-O do nothing in the bids form.
+    assert_eq!(view.on_key(control('s')), Action::None);
+    assert_eq!(view.overlay, Overlay::None);
+    assert_eq!(view.on_key(control('o')), Action::None);
+    assert_eq!(view.overlay, Overlay::None);
+    assert!(view.status.is_none(), "no complaint either");
+    view.on_key(key(KeyCode::Esc));
+    view.on_key(letter('f'));
+    assert_eq!(save_as(&mut view, "P"), Action::SavePresets);
+    let preset = view.presets.get(0).unwrap();
+    for field in [Field::SkipBids, Field::Depth, Field::MinBids] {
+        assert_eq!(preset.value(field), None, "{field:?}");
+    }
+}
+
+#[test]
+fn the_name_prompt_takes_what_a_field_takes_and_is_left_with_esc() {
+    let mut view = App::new(Settings::default());
+    view.on_key(control('s'));
+    // Nothing to save under.
+    assert_eq!(view.on_key(key(KeyCode::Enter)), Action::None);
+    press(&mut view, "  ");
+    assert_eq!(view.on_key(key(KeyCode::Enter)), Action::None);
+    assert!(view.status.as_ref().unwrap().1, "a complaint");
+    assert!(matches!(view.overlay, Overlay::PresetName(_)));
+    assert!(view.presets.is_empty());
+    view.on_key(control('u'));
+    assert_eq!(view.overlay, Overlay::PresetName(String::new()));
+    press(&mut view, &"x".repeat(NAME_LEN + 5));
+    let Overlay::PresetName(typed) = &view.overlay else {
+        panic!("{:?}", view.overlay)
+    };
+    assert_eq!(typed.chars().count(), NAME_LEN);
+    assert_eq!(view.on_key(key(KeyCode::Esc)), Action::None);
+    assert_eq!(view.overlay, Overlay::None);
+    assert!(view.presets.is_empty() && view.form.is_some());
+    // Other chords type nothing into the name, and Ctrl-C quits from it.
+    view.on_key(control('s'));
+    view.on_key(control('s'));
+    view.on_key(control('o'));
+    assert_eq!(view.overlay, Overlay::PresetName(String::new()));
+    assert_eq!(view.on_key(control('c')), Action::Quit);
+    // Esc after the prompt is the form's, which quits from the first one.
+    view.overlay = Overlay::None;
+    assert_eq!(view.on_key(key(KeyCode::Esc)), Action::Quit);
+}
+
+#[test]
+fn saving_under_a_name_that_is_taken_asks_and_no_keeps_the_old_one() {
+    let mut view = with_presets();
+    let old = view.presets.get(1).unwrap().clone();
+    type_field(&mut view, Field::Cargo, "99k");
+    view.status = None;
+    assert_eq!(
+        save_as(&mut view, "Beta"),
+        Action::None,
+        "nothing is saved yet"
+    );
+    assert_eq!(view.overlay, Overlay::Overwrite("Beta".to_string()));
+    assert_eq!(view.presets.get(1), Some(&old));
+    // Other keys leave the question open.
+    for other in [letter('x'), key(KeyCode::Enter), control('y'), control('n')] {
+        assert_eq!(view.on_key(other), Action::None);
+        assert_eq!(view.overlay, Overlay::Overwrite("Beta".to_string()));
+    }
+    assert_eq!(view.on_key(letter('n')), Action::None, "No saves nothing");
+    assert_eq!(view.overlay, Overlay::None);
+    assert_eq!(view.presets.get(1), Some(&old), "the old one is kept");
+    let said = view.status.as_ref().unwrap().0.clone();
+    assert!(said.contains("Kept the old preset 'Beta'"), "{said}");
+    // Esc is a No too.
+    save_as(&mut view, "Beta");
+    assert_eq!(view.on_key(key(KeyCode::Esc)), Action::None);
+    assert_eq!(view.overlay, Overlay::None);
+    assert_eq!(view.presets.get(1), Some(&old));
+    // Yes overwrites, in the same place.
+    save_as(&mut view, "Beta");
+    assert_eq!(view.on_key(letter('y')), Action::SavePresets);
+    assert_eq!(view.overlay, Overlay::None);
+    assert_eq!(names(&view), ["Alpha", "Beta", "Gamma"]);
+    let new = view.presets.get(1).unwrap();
+    assert_eq!(new.value(Field::Cargo), Some(&Value::Text("99k".into())));
+    assert_ne!(new, &old);
+    assert!(view.status.as_ref().unwrap().0.contains("over the old one"));
+    // The same name in other letters is another preset.
+    assert_eq!(save_as(&mut view, "beta"), Action::SavePresets);
+    assert_eq!(view.presets.len(), 4);
+}
+
+#[test]
+fn control_o_lists_the_presets_in_the_order_saved_and_enter_loads_one() {
+    let mut view = App::new(Settings::default());
+    assert_eq!(view.on_key(control('o')), Action::None);
+    assert_eq!(view.overlay, Overlay::None, "there is none to list");
+    assert!(view.status.as_ref().unwrap().1);
+    let mut view = with_presets();
+    assert_eq!(names(&view), ["Alpha", "Beta", "Gamma"]);
+    type_field(&mut view, Field::Cargo, "1");
+    type_field(&mut view, Field::From, "elsewhere");
+    view.on_key(control('o'));
+    assert_eq!(view.overlay, Overlay::Presets(0));
+    view.on_key(key(KeyCode::Down));
+    view.on_key(letter('j'));
+    view.on_key(key(KeyCode::Down));
+    assert_eq!(view.overlay, Overlay::Presets(2), "it stops at the last");
+    view.on_key(letter('k'));
+    assert_eq!(view.overlay, Overlay::Presets(1));
+    view.on_key(key(KeyCode::Home));
+    assert_eq!(view.overlay, Overlay::Presets(0));
+    view.on_key(key(KeyCode::End));
+    assert_eq!(view.overlay, Overlay::Presets(2));
+    view.on_key(key(KeyCode::Up));
+    // Typing does not reach the form from the list.
+    press(&mut view, "zq");
+    assert_eq!(view.overlay, Overlay::Presets(1));
+    assert_eq!(view.form.as_ref().unwrap().text(Field::From), "elsewhere");
+    assert_eq!(
+        view.on_key(key(KeyCode::Enter)),
+        Action::None,
+        "applied on its own key"
+    );
+    assert_eq!(view.overlay, Overlay::None);
+    let form = view.form.as_ref().unwrap();
+    assert_eq!(
+        form.text(Field::Cargo),
+        "ak",
+        "Beta's: the one saved second"
+    );
+    assert_eq!(form.text(Field::From), "", "an empty field is loaded empty");
+    let said = view.status.as_ref().unwrap().0.clone();
+    assert!(said.contains("Loaded the preset 'Beta'"), "{said}");
+    assert_eq!(
+        view.on_key(key(KeyCode::Enter)),
+        Action::Apply,
+        "as the form is"
+    );
+    assert_eq!(
+        names(&view),
+        ["Alpha", "Beta", "Gamma"],
+        "loading changes none"
+    );
+}
+
+#[test]
+fn loading_a_preset_leaves_the_bids_form_as_it_was() {
+    let mut view = app(3);
+    view.settings.set(Field::SkipBids, Some("2"));
+    view.settings.set(Field::Depth, Some("30"));
+    view.settings.set_flag(Field::IncludeNpcOrders, true);
+    view.on_key(letter('f'));
+    type_field(&mut view, Field::Cargo, "5k");
+    save_as(&mut view, "P");
+    type_field(&mut view, Field::Cargo, "9k");
+    view.on_key(control('o'));
+    view.on_key(key(KeyCode::Enter));
+    let form = view.form.as_ref().unwrap();
+    assert_eq!(form.text(Field::Cargo), "5k");
+    let settings = form.settings(&view.settings);
+    assert_eq!(settings.get(Field::SkipBids), Some("2"));
+    assert_eq!(settings.get(Field::Depth), Some("30"));
+    assert!(settings.has(Field::IncludeNpcOrders));
+    // And the bids form, opened from the list, has what it had.
+    view.on_key(key(KeyCode::Esc));
+    view.on_key(letter('v'));
+    let display = view.form.as_ref().unwrap();
+    assert_eq!(display.text(Field::SkipBids), "2");
+    assert_eq!(display.text(Field::Depth), "30");
+    assert!(display.is_on(Field::IncludeNpcOrders));
+}
+
+#[test]
+fn d_deletes_the_selected_preset_and_asks_to_keep_the_rest() {
+    let mut view = with_presets();
+    view.on_key(control('o'));
+    view.on_key(key(KeyCode::Down));
+    assert_eq!(view.on_key(letter('d')), Action::SavePresets);
+    assert_eq!(names(&view), ["Alpha", "Gamma"]);
+    assert_eq!(view.overlay, Overlay::Presets(1), "the one after it");
+    let said = view.status.as_ref().unwrap().0.clone();
+    assert!(said.contains("Deleted the preset 'Beta'"), "{said}");
+    assert_eq!(view.on_key(letter('d')), Action::SavePresets);
+    assert_eq!(names(&view), ["Alpha"]);
+    assert_eq!(
+        view.overlay,
+        Overlay::Presets(0),
+        "the one before it, at the end"
+    );
+    assert_eq!(view.on_key(control('d')), Action::None, "not Ctrl-D");
+    assert_eq!(view.presets.len(), 1);
+    assert_eq!(view.on_key(letter('d')), Action::SavePresets);
+    assert!(view.presets.is_empty());
+    assert_eq!(view.overlay, Overlay::None, "an empty list closes");
+    // Esc closes the list, and Ctrl-C quits from it.
+    let mut view = with_presets();
+    view.on_key(control('o'));
+    assert_eq!(view.on_key(key(KeyCode::Esc)), Action::None);
+    assert_eq!(view.overlay, Overlay::None);
+    assert_eq!(view.presets.len(), 3);
+    view.on_key(control('o'));
+    assert_eq!(view.on_key(control('c')), Action::Quit);
 }

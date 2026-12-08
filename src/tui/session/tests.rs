@@ -8,11 +8,12 @@ use crate::graph::tests::named_world;
 use crate::interest::{Interest, Paid};
 use crate::market::fetch::Progress;
 use crate::options::Field;
+use crate::presets;
 use crate::static_data::StaticData;
 use crate::text_store::FileStore;
 use crate::tui::app::{Listing, Overlay};
 use crate::tui::keys::KeyCode;
-use crate::tui::test_support::{clipboard, key, letter};
+use crate::tui::test_support::{clipboard, control, key, letter};
 use crate::tui::{act, order};
 use crate::{EsiClient, EsiConfig};
 use std::collections::BTreeSet;
@@ -3098,4 +3099,115 @@ async fn a_favorite_that_cannot_be_kept_is_said_in_the_log() {
         log.starts_with("The favorites could not be saved: "),
         "{log}"
     );
+}
+
+// Presets of the filters form (ADR 0033).
+
+impl View {
+    /// A Ctrl chord, with what it asks for done.
+    fn chord(&mut self, letter: char) {
+        let action = self.app.on_key(control(letter));
+        act(&mut self.out, &mut self.app, &mut self.session, action);
+    }
+
+    fn kept_presets(&self) -> presets::Kept {
+        presets::load(&self.dir.join("config"))
+    }
+}
+
+#[tokio::test]
+async fn a_saved_preset_is_loaded_run_and_kept_after_a_restart() {
+    let mut view = View::new("presets").await;
+    view.fill(Field::From, "S1");
+    view.fill(Field::To, "S4");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.chord('s');
+    view.type_text("Run");
+    view.press(KeyCode::Enter);
+    assert!(
+        view.status().contains("Saved the preset 'Run'"),
+        "{}",
+        view.status()
+    );
+    // The file has it, as typed.
+    let kept = view.kept_presets();
+    assert_eq!(kept.note, None);
+    let names: Vec<&str> = kept.presets.iter().map(|it| it.name.as_str()).collect();
+    assert_eq!(names, ["Run"]);
+    let run = kept.presets.named("Run").unwrap();
+    assert_eq!(
+        run.over(&Settings::default()).get(Field::Cargo),
+        Some("1000")
+    );
+    // Other values, loaded over, are replaced by the preset's, and the search runs as usual.
+    view.fill(Field::From, "S2");
+    view.fill(Field::Cargo, "5");
+    view.fill(Field::Budget, "1");
+    view.chord('o');
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.form.as_ref().unwrap().text(Field::From), "S1");
+    assert_eq!(view.app.form.as_ref().unwrap().text(Field::Budget), "");
+    assert_eq!(view.requests(), 0, "loading fetches nothing");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    let settings = &view.app.results.as_ref().unwrap().settings;
+    assert_eq!(
+        [Field::From, Field::To, Field::Cargo].map(|field| settings.get(field)),
+        [Some("S1"), Some("S4"), Some("1000")]
+    );
+    assert_eq!(settings.get(Field::Budget), None);
+    assert!(!view.app.results.as_ref().unwrap().rows.is_empty());
+    // Deleting is kept too, and the file then lists the rest.
+    view.app.presets.put(presets::Preset::new("Other", []));
+    view.session.perform(&mut view.app, Action::SavePresets);
+    assert_eq!(view.kept_presets().presets.len(), 2);
+    view.press(KeyCode::Char('f'));
+    view.chord('o');
+    view.press(KeyCode::Char('d'));
+    let kept = view.kept_presets();
+    let names: Vec<&str> = kept.presets.iter().map(|it| it.name.as_str()).collect();
+    assert_eq!(names, ["Other"]);
+}
+
+#[tokio::test]
+async fn a_loaded_value_that_does_not_hold_is_the_forms_mistake() {
+    let mut view = View::new("presets_mistake").await;
+    let preset = presets::Preset::new(
+        "Old",
+        [
+            (Field::From, presets::Value::Text("Nowhere".into())),
+            (Field::To, presets::Value::Text("S4".into())),
+            (Field::Cargo, presets::Value::Text("1000".into())),
+        ],
+    );
+    view.app.presets.put(preset);
+    view.chord('o');
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.form.as_ref().unwrap().text(Field::From), "Nowhere");
+    view.press(KeyCode::Enter);
+    let form = view.app.form.as_ref().expect("the form stays open");
+    assert!(form.mistake(Field::From).unwrap().contains("Nowhere"));
+    assert_eq!(form.focus, Field::From, "the focus is on it");
+    assert_eq!(view.app.job, None, "nothing runs");
+    assert_eq!(view.requests(), 0);
+}
+
+#[tokio::test]
+async fn presets_that_cannot_be_written_are_said_and_kept_in_memory() {
+    let mut view = View::new("presets_unwritable").await;
+    std::fs::create_dir_all(view.dir.join("config").join("presets.json")).unwrap();
+    view.fill(Field::Cargo, "1000");
+    view.chord('s');
+    view.type_text("P");
+    view.press(KeyCode::Enter);
+    let said = view.app.status.clone().unwrap();
+    assert!(said.1 && said.0.contains("could not be saved"), "{said:?}");
+    assert!(
+        view.app
+            .log
+            .iter()
+            .any(|line| line.contains("could not be saved"))
+    );
+    assert_eq!(view.app.presets.len(), 1, "it is in the view for now");
 }

@@ -4,6 +4,7 @@ mod details;
 mod forms;
 mod order;
 mod popups;
+mod presets;
 mod progress;
 mod table;
 mod text;
@@ -82,9 +83,15 @@ pub(super) fn draw(frame: &mut Frame, app: &App, info: &Info) -> Layout {
     draw_footer(frame, footer, app, info.page);
     match &app.overlay {
         Overlay::None | Overlay::Find(_) => {}
-        Overlay::Help => layout.popup = popups::help(frame, body, app.popup_scroll, info.page),
+        Overlay::Help => {
+            layout.popup =
+                popups::help(frame, body, app.popup_scroll, info.page, app.offers_presets)
+        }
         Overlay::Warnings => layout.popup = popups::warnings(frame, body, app),
         Overlay::Order(_) => layout.popup = order::draw(frame, body, app, info.now),
+        Overlay::PresetName(typed) => presets::name(frame, body, typed),
+        Overlay::Overwrite(name) => presets::overwrite(frame, body, name),
+        Overlay::Presets(selected) => layout.popup = presets::list(frame, body, app, *selected),
     }
     layout
 }
@@ -353,6 +360,20 @@ fn footer_line(app: &App, page: bool) -> Footer {
     let form = |runs: (&'static str, &'static str), esc: (&'static str, &'static str)| {
         spread(&[MOVE, runs, ("Ctrl-U", "clears"), esc])
     };
+    // The filters form's line. A view that does not offer presets (ADR 0033), as the page does not,
+    // has no keys for them. Where it does they take the room of "Up, Down", which Tab stands for,
+    // and, in the opening form, of the quit's "or Ctrl-C", so that the line is not wider than 80
+    // columns.
+    let filters = |runs: (&'static str, &'static str)| match app.offers_presets {
+        false => spread(&[MOVE, runs, ("Ctrl-U", "clears")]),
+        true => spread(&[
+            ("Tab", "move"),
+            runs,
+            ("Ctrl-U", "clears"),
+            ("Ctrl-S", "save"),
+            ("Ctrl-O", "load"),
+        ]),
+    };
     match (&app.overlay, &app.form, app.job) {
         (Overlay::Find(_), _, _) => {
             spread(&[("Enter", "looks"), ("Esc", "closes"), ("Ctrl-U", "clears")])
@@ -365,16 +386,28 @@ fn footer_line(app: &App, page: bool) -> Footer {
             ("Up, Down, PgUp, PgDn", "scroll"),
             ("any other", "closes"),
         ]),
+        (Overlay::PresetName(_), _, _) => {
+            spread(&[("Enter", "saves"), ("Esc", "cancels"), ("Ctrl-U", "clears")])
+        }
+        (Overlay::Overwrite(_), _, _) => {
+            spread(&[("y", "overwrites"), ("n or Esc", "keeps the old one")])
+        }
+        (Overlay::Presets(_), _, _) => spread(&[
+            ("Up, Down", "move"),
+            ("Enter", "loads"),
+            ("d", "deletes"),
+            ("Esc", "closes"),
+        ]),
         (_, _, Some(Job::Scan | Job::Extend)) => {
             quits(page, spread(&[("Esc", "stops")]), ("q", "quits"))
         }
         (_, Some(form_state), _) => match (form_state.kind, app.results.is_some()) {
-            (FormKind::Filters, false) => quits(
-                page,
-                spread(&[MOVE, ("Enter", "runs"), ("Ctrl-U", "clears")]),
-                ("Esc or Ctrl-C", "quits"),
-            ),
-            (FormKind::Filters, true) => form(("Enter", "runs"), ("Esc", "closes")),
+            (FormKind::Filters, false) => quits(page, filters(("Enter", "runs")), ("Esc", "quits")),
+            (FormKind::Filters, true) => {
+                let mut line = filters(("Enter", "runs"));
+                line.pairs.push(("Esc", "closes"));
+                line
+            }
             (FormKind::Display, _) => form(("Enter", "searches"), ("Esc", "closes")),
         },
         (_, None, Some(Job::Recheck)) => quits(

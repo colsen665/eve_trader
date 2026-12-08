@@ -1,8 +1,8 @@
 //! The settings the view was last used with, kept between runs.
 
-use crate::options::{Field, Mistake, Options, Settings};
+use crate::options::{Field, Mistake, Options, Said, Settings};
 use crate::static_data::StaticData;
-use crate::text_store::{TextStore, read_object};
+use crate::text_store::{TextStore, not_used, read_object};
 use std::io;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
@@ -14,11 +14,6 @@ const FILE: &str = "settings.json";
 pub struct Saved {
     pub settings: Settings,
     pub note: Option<String>,
-}
-
-/// A field's name in the file: its option without the dashes.
-fn key(field: Field) -> &'static str {
-    field.option().trim_start_matches('-')
 }
 
 /// The settings kept in the file under `config`, as [`load_from`] reads them.
@@ -34,7 +29,7 @@ pub fn load(config: &Path, statics: &StaticData) -> Saved {
 pub fn load_from(store: &dyn TextStore, statics: &StaticData) -> Saved {
     let ignored = |reason: String| Saved {
         settings: Settings::default(),
-        note: Some(format!("The saved settings are not used: {reason}")),
+        note: Some(not_used("settings", &reason)),
     };
     let values = match read_object(store, FILE) {
         Ok(Some(values)) => values,
@@ -44,11 +39,11 @@ pub fn load_from(store: &dyn TextStore, statics: &StaticData) -> Saved {
     let mut settings = Settings::default();
     let mut dropped = Vec::new();
     for field in Field::ALL {
-        match (values.get(key(field)), field.is_flag()) {
-            (None | Some(serde_json::Value::Null), _) => {}
-            (Some(serde_json::Value::String(text)), false) => settings.set(field, Some(text)),
-            (Some(serde_json::Value::Bool(on)), true) => settings.set_flag(field, *on),
-            _ => dropped.push(format!("{} has the wrong type", key(field))),
+        match field.said(values.get(field.key())) {
+            Said::Nothing => {}
+            Said::Text(text) => settings.set(field, Some(text)),
+            Said::Flag(on) => settings.set_flag(field, on),
+            Said::Wrong => dropped.push(format!("{} has the wrong type", field.key())),
         }
     }
     if let Err(mistakes) = Options::parse(&settings, statics, false) {
@@ -79,7 +74,7 @@ pub fn save_to(store: &dyn TextStore, settings: &Settings) -> io::Result<()> {
                 true => true.into(),
                 false => text.into(),
             };
-            Some((key(field).to_string(), value))
+            Some((field.key().to_string(), value))
         })
         .collect();
     store.set(FILE, &serde_json::to_string_pretty(&values)?)

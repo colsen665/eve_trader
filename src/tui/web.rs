@@ -68,7 +68,9 @@ impl View {
             saved.settings
         };
         let kept = favorites::load_from(&*texts);
-        let app = App::opened(settings, saved.note, kept, notes);
+        let mut app = App::opened(settings, saved.note, kept, notes);
+        // The page keeps no presets, and Ctrl-S and Ctrl-O are the browser's (ADR 0033).
+        app.offers_presets = false;
         let (sender, receiver) = mpsc::unbounded_channel();
         let log = sender.clone();
         let client = EsiClient::new(EsiConfig {

@@ -14,6 +14,7 @@ use crate::interest::{self, Refresh};
 use crate::market::outage::Unavailable;
 use crate::market::query::Place;
 use crate::options::{Field, Mistake, Options, Settings};
+use crate::presets;
 use crate::rt::{self, MaybeSend, Task, clock::Instant};
 use crate::saved;
 use crate::text_store::SharedTextStore;
@@ -322,6 +323,16 @@ impl Session {
         }
     }
 
+    /// Keeps the presets, which the user just changed. A failure is said where the change was, as
+    /// well as in the log, since the preset is then lost with the view.
+    fn keep_presets(&self, app: &mut App) {
+        if let Err(error) = presets::save_to(&*self.settings, &app.presets) {
+            let said = format!("The presets could not be saved: {error}");
+            app.push_log(said.clone());
+            app.complain(said);
+        }
+    }
+
     /// Forgets that `r` fetched the books of a pair that is no longer a favorite. While a job holds
     /// what is in memory, the pair stays; a search answers only for the favorites' pairs.
     fn forget_pairs(&self, app: &App) {
@@ -384,6 +395,7 @@ impl Session {
                 self.keep_favorites(app);
                 self.forget_pairs(app);
             }
+            Action::SavePresets => self.keep_presets(app),
             Action::Apply => self.apply(app),
             Action::Scan => self.rescan(app),
             Action::Search => self.search(app),

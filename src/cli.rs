@@ -135,6 +135,12 @@ const OPTIONS: &[Spec] = &[
         "N",
         "How many deals to list, 10 by default, at most 1000",
     ),
+    with(
+        "--preset",
+        "NAME",
+        "Start with the fields of the filters that the view saved as NAME with Ctrl-S. The options \
+         given here go over them, and they over the view's saved settings",
+    ),
     flag("--report", "Scan, and print the best deals"),
     flag(
         "--interest",
@@ -258,7 +264,8 @@ const HELP_WIDTH: usize = 80;
 const PREAMBLE: &[&str] = &[
     "Without --report, --scan-stats, --update-static, --clear-cache, --version, or --help, it \
      opens the view, where ? lists the keys. The view keeps its settings, and the options given \
-     here go over them.",
+     here go over them. In the filters, Ctrl-S saves the fields under a name and Ctrl-O loads \
+     one.",
 ];
 
 /// What `--help` says after the options, a paragraph each. The legend of the flags follows.

@@ -3,6 +3,7 @@
 //! They hold text, and `Options` says what it means.
 
 use crate::options::{Field, Mistake, Settings};
+use crate::presets::{FIELDS, Preset, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormKind {
@@ -13,21 +14,7 @@ pub enum FormKind {
 impl FormKind {
     pub fn fields(self) -> &'static [Field] {
         match self {
-            Self::Filters => &[
-                Field::From,
-                Field::To,
-                Field::FromSecurity,
-                Field::ToSecurity,
-                Field::RouteSecurity,
-                Field::Cargo,
-                Field::Budget,
-                Field::Collateral,
-                Field::MaxJumps,
-                Field::MinProfit,
-                Field::MinRoi,
-                Field::Accounting,
-                Field::Structures,
-            ],
+            Self::Filters => &FIELDS,
             Self::Display => &[
                 Field::SkipBids,
                 Field::MinBids,
@@ -71,11 +58,37 @@ impl Form {
     pub fn settings(&self, base: &Settings) -> Settings {
         let mut settings = base.clone();
         for &field in self.kind.fields() {
-            let text = self.typed.get(field).map(str::trim);
-            let set = text.filter(|text| field.is_flag() || !text.is_empty());
-            settings.set(field, set);
+            settings.set_typed(field, self.typed.get(field));
         }
         settings
+    }
+
+    /// The fields as they are typed, empty ones included, kept under `name`. For the filters form;
+    /// the other form's fields are not a preset's (ADR 0033).
+    pub fn preset(&self, name: &str) -> Preset {
+        let values = self.kind.fields().iter().map(|&field| {
+            let value = match field.is_flag() {
+                true => Value::Flag(self.is_on(field)),
+                false => Value::Text(self.text(field).to_string()),
+            };
+            (field, value)
+        });
+        Preset::new(name, values)
+    }
+
+    /// Types in the fields of `preset`, as they were when it was made. A field it lacks keeps what
+    /// it holds, and so does every field of the other form. What was wrong with the fields is
+    /// forgotten: the values are checked when the form is applied.
+    pub fn load(&mut self, preset: &Preset) {
+        for &field in self.kind.fields() {
+            match preset.value(field) {
+                Some(Value::Text(text)) => self.typed.set(field, Some(text)),
+                Some(Value::Flag(on)) => self.typed.set_flag(field, *on),
+                None => {}
+            }
+        }
+        self.mistakes.clear();
+        self.note = None;
     }
 
     pub fn text(&self, field: Field) -> &str {
@@ -289,6 +302,97 @@ mod tests {
         form.focus = Field::IncludeNpcOrders;
         form.type_char(' ');
         assert!(!form.settings(&on).has(Field::IncludeNpcOrders));
+    }
+
+    #[test]
+    fn a_preset_keeps_the_filters_as_typed_and_not_the_bids() {
+        let mut base = Settings::default();
+        base.set(Field::SkipBids, Some("2"));
+        base.set(Field::Depth, Some("30"));
+        base.set_flag(Field::IncludeNpcOrders, true);
+        let mut form = Form::new(FormKind::Filters, &base);
+        type_into(&mut form, Field::From, " Jita ");
+        type_into(&mut form, Field::Cargo, "60k");
+        type_into(&mut form, Field::Budget, "x");
+        form.clear();
+        form.focus = Field::Structures;
+        form.type_char(' ');
+        let preset = form.preset("p");
+        assert_eq!(preset.name, "p");
+        let kept: Vec<Field> = Field::ALL
+            .into_iter()
+            .filter(|field| preset.value(*field).is_some())
+            .collect();
+        assert_eq!(kept.len(), 13);
+        assert!(
+            kept.iter()
+                .all(|field| FormKind::Filters.fields().contains(field))
+        );
+        assert_eq!(
+            preset.value(Field::From),
+            Some(&Value::Text(" Jita ".into()))
+        );
+        assert_eq!(preset.value(Field::Cargo), Some(&Value::Text("60k".into())));
+        // Typed and then emptied, and never typed in, are both empty.
+        assert_eq!(
+            preset.value(Field::Budget),
+            Some(&Value::Text(String::new()))
+        );
+        assert_eq!(preset.value(Field::To), Some(&Value::Text(String::new())));
+        assert_eq!(preset.value(Field::Structures), Some(&Value::Flag(true)));
+        for field in [Field::SkipBids, Field::Depth, Field::IncludeNpcOrders] {
+            assert_eq!(preset.value(field), None, "{field:?} is the bids form's");
+        }
+        // The bids form has none of the filters' fields to keep.
+        let display = Form::new(FormKind::Display, &base).preset("q");
+        assert!(
+            Field::ALL
+                .iter()
+                .all(|field| display.value(*field).is_none())
+        );
+    }
+
+    #[test]
+    fn loading_a_preset_gives_the_same_form_and_leaves_the_rest() {
+        let mut first = Settings::default();
+        first.set(Field::From, Some("S1"));
+        first.set(Field::Budget, Some("2B"));
+        first.set_flag(Field::Structures, true);
+        let mut form = Form::new(FormKind::Filters, &first);
+        type_into(&mut form, Field::Cargo, "60k");
+        let preset = form.preset("p");
+        // A form that holds other things, with a mistake shown, takes all of them.
+        let mut other = Settings::default();
+        other.set(Field::To, Some("R1"));
+        other.set(Field::MaxJumps, Some("x"));
+        other.set(Field::SkipBids, Some("3"));
+        let mut loaded = Form::new(FormKind::Filters, &other);
+        loaded.set_mistakes(vec![
+            Options::parse(&other, &world(&[(1, 0.9, 1)], &[]), false).unwrap_err()[0].clone(),
+        ]);
+        assert!(loaded.mistake(Field::MaxJumps).is_some());
+        loaded.note = Some("a note".into());
+        loaded.load(&preset);
+        for field in FormKind::Filters.fields() {
+            assert_eq!(loaded.text(*field), form.text(*field), "{field:?}");
+            if field.is_flag() {
+                assert_eq!(loaded.is_on(*field), form.is_on(*field), "{field:?}");
+            }
+        }
+        assert_eq!(loaded.mistake(Field::MaxJumps), None);
+        assert_eq!(loaded.note, None);
+        // What the preset lacks stays as it is, and the settings the form is applied over too.
+        let lacking = Preset::new("old", [(Field::Cargo, Value::Text("1k".into()))]);
+        loaded.load(&lacking);
+        assert_eq!(loaded.text(Field::Cargo), "1k");
+        assert_eq!(loaded.text(Field::From), "S1", "kept");
+        assert!(loaded.is_on(Field::Structures));
+        assert_eq!(loaded.settings(&other).get(Field::SkipBids), Some("3"));
+        // A preset does not load into the bids form.
+        let mut display = Form::new(FormKind::Display, &other);
+        let before = display.clone();
+        display.load(&preset);
+        assert_eq!(display, before);
     }
 
     #[test]

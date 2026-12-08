@@ -97,7 +97,19 @@ const INTEREST: &str = "An item marked i in the details is of interest: one of t
      alone in the hold, in the scans so far of holds between the same two powers of 2 in m3, such as 32,768 to \
      65,535. A scan scores them again where it fetched, and scores halve every 7 days. Only a scan finds new ones.";
 
-pub(super) fn help(frame: &mut Frame, area: Rect, scroll: usize, page: bool) -> (usize, usize) {
+// Where the view offers presets (ADR 0033): the page does not, and `help` leaves it out there.
+const PRESETS: &str = "In the filters (f), Ctrl-S asks for a name and saves the form's fields as typed, and asks \
+     before it overwrites a preset of that name. Ctrl-O lists the presets in the order saved: Enter \
+     types the selected one into the form, which Enter then runs, d deletes it, and Esc closes the \
+     list. The bids (v) are not part of a preset. --preset NAME starts with one.";
+
+pub(super) fn help(
+    frame: &mut Frame,
+    area: Rect,
+    scroll: usize,
+    page: bool,
+    presets: bool,
+) -> (usize, usize) {
     let width = usize::from(area.width) - 2;
     let mut lines: Vec<Styled> = Vec::new();
     for (key, text) in listed(page) {
@@ -107,7 +119,13 @@ pub(super) fn help(frame: &mut Frame, area: Rect, scroll: usize, page: bool) -> 
             (format!("{key:<16}{row}"), Style::new())
         }));
     }
-    for text in [MARKS, COLUMNS, INTEREST, &format!("Flags: {LEGEND}")] {
+    let presets = presets.then_some(PRESETS);
+    let flags = format!("Flags: {LEGEND}");
+    let paragraphs = [MARKS, COLUMNS, INTEREST]
+        .into_iter()
+        .chain(presets)
+        .chain([flags.as_str()]);
+    for text in paragraphs {
         lines.push((String::new(), Style::new()));
         let rows = wrap(text, width, 0);
         lines.extend(rows.into_iter().map(|row| (row, Style::new())));
@@ -137,7 +155,7 @@ pub(super) fn warnings(frame: &mut Frame, area: Rect, app: &App) -> (usize, usiz
 }
 
 /// Draws a popup and returns how many rows it has and how many are on screen.
-fn popup(
+pub(super) fn popup(
     frame: &mut Frame,
     area: Rect,
     title: &str,

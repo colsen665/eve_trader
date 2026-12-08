@@ -8,7 +8,7 @@
 use crate::deals::{Deal, Spot, per_jump};
 use crate::format::printable;
 use crate::names;
-use crate::text_store::{TextStore, read_object};
+use crate::text_store::{TextStore, left_out, not_used, read_list};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::ops::Deref;
@@ -354,19 +354,14 @@ pub struct Kept {
 /// entry that cannot be used, or repeats a pair, is left out, and the note says how many. Where
 /// nothing is kept the result is [`Kept::default`], with no note.
 pub fn load_from(store: &dyn TextStore) -> Kept {
-    let ignored = |reason: String| Kept {
-        favorites: Favorites::default(),
-        note: Some(format!("The saved favorites are not used: {reason}")),
-    };
-    let mut values = match read_object(store, FILE) {
-        Ok(Some(values)) => values,
-        Ok(None) => return Kept::default(),
-        Err(reason) => return ignored(reason),
-    };
-    let entries = match values.remove("favorites") {
-        None | Some(serde_json::Value::Null) => Vec::new(),
-        Some(serde_json::Value::Array(entries)) => entries,
-        Some(_) => return ignored(format!("{FILE} is damaged, favorites is not a list")),
+    let entries = match read_list(store, FILE, "favorites") {
+        Ok(entries) => entries,
+        Err(reason) => {
+            return Kept {
+                favorites: Favorites::default(),
+                note: Some(not_used("favorites", &reason)),
+            };
+        }
     };
     let (mut favorites, mut unusable, mut repeated) = (Favorites::default(), 0, 0);
     for value in entries {
@@ -375,15 +370,11 @@ pub fn load_from(store: &dyn TextStore) -> Kept {
             Err(_) => unusable += 1,
         }
     }
-    let mut dropped = Vec::new();
-    if unusable > 0 {
-        dropped.push(format!("{unusable} could not be read"));
-    }
-    if repeated > 0 {
-        dropped.push(format!("{repeated} repeated a pair"));
-    }
-    let note =
-        (!dropped.is_empty()).then(|| format!("Saved favorites left out: {}", dropped.join(", ")));
+    let counts = [
+        (unusable, "could not be read"),
+        (repeated, "repeated a pair"),
+    ];
+    let note = left_out("favorites", &counts, Vec::new());
     Kept { favorites, note }
 }
 

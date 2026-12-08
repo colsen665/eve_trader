@@ -328,6 +328,46 @@ mod tests {
     }
 
     #[test]
+    fn the_page_offers_no_presets_and_leaves_ctrl_s_and_ctrl_o_to_the_browser() {
+        use crate::presets::Preset;
+        use crate::tui::app::Overlay;
+        for (chord, name) in [('s', "Ctrl-S"), ('o', "Ctrl-O")] {
+            let event = from_dom(&chord.to_string(), true, false, false, false).unwrap();
+            assert_eq!(event, control(chord), "{name}");
+            assert!(!takes_from_browser(&event), "{name} stays the browser's");
+            // The opening form and the form over results, with a preset saved for Ctrl-O.
+            let make = |over_results: bool| {
+                let mut view = match over_results {
+                    true => app(3),
+                    false => App::new(Settings::default()),
+                };
+                if over_results {
+                    view.on_key(letter('f'));
+                }
+                view.presets.put(Preset::new("p", []));
+                view
+            };
+            for over_results in [false, true] {
+                let (mut terminal, mut page) = (make(over_results), make(over_results));
+                // As the page sets it up (`web::View::new`).
+                page.offers_presets = false;
+                terminal.on_key(event);
+                assert!(
+                    matches!(
+                        terminal.overlay,
+                        Overlay::PresetName(_) | Overlay::Presets(_)
+                    ),
+                    "{name}: the terminal's view has it"
+                );
+                let before = format!("{page:?}");
+                assert_eq!(page_action(&mut page, event), Action::None, "{name}");
+                assert_eq!(format!("{page:?}"), before, "{name}: nothing changed");
+                assert_eq!(page.overlay, Overlay::None);
+            }
+        }
+    }
+
+    #[test]
     fn keys_the_view_does_not_use_stay_with_the_browser() {
         for key in [
             "F5",

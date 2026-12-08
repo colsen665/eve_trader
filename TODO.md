@@ -40,6 +40,7 @@ implements, in `docs/decisions/`.
 | [0030](docs/decisions/0030-contracts-as-a-source.md) | Public contracts as a source | user on 2026-12-08 for contracts, items no buy order takes valued at 0, carrying what pays, the viable volume, and the item list; plan for the rest, to be confirmed after P11-2 | Accepted |
 | [0031](docs/decisions/0031-favorites.md) | Favorites | user on 2026-12-08 for station pairs, the window, the red strike-out until removal, the favorites as the list with the deal keys, and `r` fetching what an uncovered favorite lacks; plan for the rest | Accepted |
 | [0032](docs/decisions/0032-eve-login-and-waypoints.md) | EVE login and waypoints | user on 2026-12-08 for the login, a deal as one entry, the favorites as waypoints, and the client ID in a local file; plan for the rest | Accepted |
+| [0033](docs/decisions/0033-filter-presets.md) | Filter presets | user on 2026-12-08 for presets of the filters form, Ctrl-S and Ctrl-O, a question before overwriting, and `--preset`; plan for the rest | Accepted |
 
 ## To verify against ESI
 
@@ -1646,6 +1647,71 @@ phase waits on it. Tasks follow `docs/orchestration.md`.
       Marks: exit; user-run, a login in the terminal and in the page, a deal's route and the
       favorites' route set in game, a waypoint set with the character not in game, and `--logout`.
       Decision: none.
+
+### Phase 14: Filter presets
+
+Chosen by the user on 2026-12-08: the filters form's fields saved as named presets and loaded again
+instead of typed (0033). Tasks follow `docs/orchestration.md`.
+
+- [x] P14-1 Presets in the filters form and `--preset` (0033)
+      Depends on: P12-4 (both change the keys and overlays of `src/tui/app.rs`), P15-1 (the
+      footer's keys are written as P15-1 draws them). Areas: `src/presets.rs` (new: the presets, `presets.json` through `text_store`, as `src/saved.rs`
+      and `src/favorites.rs`), `src/tui/form.rs` and `src/tui/app.rs` (Ctrl-S, Ctrl-O, the name
+      prompt, the list, the overwrite question), `src/tui/session.rs` (saving), `src/tui/ui/`
+      (the prompt and the list), `src/options.rs` and `src/cli.rs` (`--preset`, the option table,
+      `--help`), `src/main.rs` (the order: saved settings, then the preset, then the command line),
+      the help, `README.md` (keys, options, *Files*). Model: Sonnet/high.
+      Acceptance: tests that a preset keeps the 13 fields of the filters form as typed, empty ones
+      included, and not the bids form's; that Ctrl-S saves under a typed name and asks before
+      overwriting one that exists, and that No keeps the old one; that Ctrl-O lists the presets in
+      the order saved, `Enter` loads one into the form and leaves the bids form as it was, and `d`
+      deletes one; that a loaded value that does not hold is shown as the form's mistake; that
+      `presets.json` round-trips, a damaged one is not used and is said, and a missing field keeps
+      its value; that `--preset` gives the preset's fields, a command-line option overrides one, and
+      an unknown name is an error that names the presets; that names are drawn cleaned of control
+      characters; the option table against `--help` and the README (the existing test); the help
+      and the footer; the Quick CI row; the page still builds and offers no presets.
+      Marks: full CI. Decision: none (0033).
+      The use case, from the user: save the filters form's fields under a name and load them again
+      instead of typing every field. Ctrl chords do not type into a field today (`form_key`), so
+      Ctrl-S and Ctrl-O are free there; whether a terminal passes Ctrl-S is an inference from raw
+      mode turning flow control off, to be seen in P14-2.
+      Done 2026-12-08. In the filters form, Ctrl-S opens a name prompt (Enter saves the 13 fields
+      as typed, a blank name stays, names up to 40 characters and trimmed); a name that is taken
+      asks, `y` overwrites in place, `n` or `Esc` keeps the old one and ends the save. Ctrl-O lists
+      the presets in the order saved in the popup window of the other lists; `Enter` types one into
+      the form without checking it (a value that no longer holds is the field's mistake on apply),
+      `d` deletes at once; the bids form is untouched, and Ctrl-S and Ctrl-O do nothing there.
+      `presets.json` holds `{"presets": [{"name", "fields"}]}`, fields keyed as in `settings.json`;
+      a damaged file, an unnamed or repeated entry and a wrong-typed field are left out and said.
+      `--preset NAME` (view and `--report`): saved settings, then the preset, then the command line
+      (`presets::starting`; `--report` starts from the defaults as before); an unknown name is an
+      error listing the presets, checked before the static data loads; with `--scan-stats`,
+      `--update-static` or `--clear-cache` it is an error (the agent's addition). The page offers no
+      presets (`App.offers_presets`, false in the page; the browser keeps Ctrl-S and Ctrl-O). To fit
+      80 columns the terminal's filters footer says `Tab move` for `Tab, Up, Down move` and the
+      opening form `Esc quits` for `Esc or Ctrl-C quits` (Ctrl-C still quits); ADR 0033 and the
+      README record it. Shared on the way: `Field::key`, `Field::said`, `Settings::set_typed`,
+      `text_store::read_list`/`not_used`/`left_out` (favorites use them), `edit_line` (the find and
+      name prompts), `Options::read_settings`. Quick CI row on the task's branch: 774 tests and the
+      example's 4; `trunk build --release` passed. Mutations: 54 of the first version, all caught
+      after two tests were fixed or added; 31 after the review fixes, all caught but one that only
+      the wasm build reaches (`offers_presets = false` in `src/tui/web.rs`); `main.rs`'s wiring has
+      no unit test. Reviews on Sonnet/medium: correctness none but a name with spaces that
+      `--preset` could not pick (fixed, tested); `/simplify`'s findings acted on, except
+      `Option<Presets>` for the page (a bool kept). Run by hand with scratch directories: the error
+      paths of `--preset`; not against ESI or in a terminal (P14-2).
+- [x] P14-2 Presets in a live view (0033)
+      Depends on: P14-1. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
+      Acceptance: what was seen, recorded here.
+      Marks: exit; user-run, in the terminal: saving two presets, loading each and searching,
+      overwriting one, deleting one, `--preset` with an option that overrides it, and the presets
+      after a restart. Decision: none.
+      Done 2026-12-08, user-run on the release build of `3d05a8b`, in a terminal. Reported working:
+      Ctrl-S (so the terminal passed it), Ctrl-O, the question before overwriting, moving in the
+      list with the arrows and `j`/`k`, `d`, `--preset`, and `--min-profit` over the preset's
+      value, as expected. The presets after a restart are inferred from `--preset`, which starts a
+      new run that read the saved file; a restart of the view was not reported on its own.
 
 ### Phase 15: Footer legibility
 

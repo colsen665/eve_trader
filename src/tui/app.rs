@@ -11,6 +11,7 @@ use crate::favorites::{Favorite, Favorites, Finding, Kept, Marked};
 use crate::market::fetch::Progress;
 use crate::market::outage::Unavailable;
 use crate::options::{Field, Settings};
+use crate::presets::{Presets, Put};
 use std::collections::{BTreeMap, VecDeque};
 
 /// How many log lines are kept.
@@ -46,6 +47,8 @@ pub enum Action {
     Mark,
     /// The favorites were changed in their list: keep them.
     SaveFavorites,
+    /// The presets were changed in the filters form: keep them (ADR 0033).
+    SavePresets,
 }
 
 /// An end of a deal.
@@ -101,7 +104,16 @@ pub enum Overlay {
     /// The selected deal's items as lines to order them with. With it, what came of sending them and
     /// whether that is a problem.
     Order(Option<(String, bool)>),
+    /// The name to save the filters form's fields under, being typed (ADR 0033).
+    PresetName(String),
+    /// The question whether to overwrite the preset of that name, which exists.
+    Overwrite(String),
+    /// The list of presets, with the position of the selected one.
+    Presets(usize),
 }
+
+/// The most characters of a preset's name.
+pub const NAME_LEN: usize = 40;
 
 /// How a fetch is going, from what it reported.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -170,6 +182,12 @@ pub struct App {
     pub log: VecDeque<String>,
     /// The station pairs kept between runs (ADR 0031). The session keeps them in the store.
     pub favorites: Favorites,
+    /// The presets of the filters form kept between runs (ADR 0033). The session keeps them in the
+    /// store. The page has none.
+    pub presets: Presets,
+    /// Whether the view offers presets: Ctrl-S and Ctrl-O in the filters form, and their footer
+    /// and help. The page does not (ADR 0033), and sets this off.
+    pub offers_presets: bool,
     /// Which list the table shows. `selected` and `detail_scroll` are those of that list.
     pub listing: Listing,
     /// Where the other list was left: its position and the scroll of its details.
@@ -186,6 +204,7 @@ impl App {
     pub fn new(settings: Settings) -> Self {
         Self {
             form: Some(Form::new(FormKind::Filters, &settings)),
+            offers_presets: true,
             settings,
             ..Self::default()
         }
@@ -501,6 +520,9 @@ impl App {
         }
         match self.overlay.clone() {
             Overlay::Find(text) => return self.find_key(key.code, control, text),
+            Overlay::PresetName(text) => return self.name_key(key.code, control, text),
+            Overlay::Overwrite(name) => return self.overwrite_key(key.code, control, &name),
+            Overlay::Presets(at) => return self.presets_key(key.code, control, at),
             Overlay::Order(_) if key.code == KeyCode::Char('c') => return Action::Send,
             Overlay::Help | Overlay::Warnings | Overlay::Order(_) => {
                 self.popup_key(key.code);
@@ -525,9 +547,12 @@ impl App {
     }
 
     fn form_key(&mut self, code: KeyCode, control: bool) -> Action {
+        let presets = self.offers_presets;
         let Some(form) = &mut self.form else {
             return Action::None;
         };
+        // Ctrl-S and Ctrl-O act in the filters form, where the view offers presets.
+        let presets = presets && form.kind == FormKind::Filters;
         match code {
             KeyCode::Enter => return Action::Apply,
             KeyCode::Esc => {
@@ -540,10 +565,125 @@ impl App {
             KeyCode::BackTab | KeyCode::Up => form.previous(),
             KeyCode::Backspace => form.backspace(),
             KeyCode::Char('u') if control => form.clear(),
+            KeyCode::Char('s') if control && presets => {
+                self.open(Overlay::PresetName(String::new()));
+            }
+            KeyCode::Char('o') if control && presets => match self.presets.is_empty() {
+                true => self.complain("There are no presets. Ctrl-S saves the fields as one"),
+                false => self.open(Overlay::Presets(0)),
+            },
             KeyCode::Char(letter) if !control => form.type_char(letter),
             _ => {}
         }
         Action::None
+    }
+
+    /// Keys of the prompt for the name of a preset: typing, Backspace and Ctrl-U as in a field,
+    /// Enter to save it, and Esc to leave.
+    fn name_key(&mut self, code: KeyCode, control: bool, mut text: String) -> Action {
+        match code {
+            KeyCode::Enter => return self.named(text.trim()),
+            KeyCode::Esc => {
+                self.overlay = Overlay::None;
+                return Action::None;
+            }
+            _ => edit_line(code, control, &mut text, NAME_LEN),
+        }
+        self.overlay = Overlay::PresetName(text);
+        Action::None
+    }
+
+    /// A name was typed: saves under it, or asks before it overwrites a preset of that name. A
+    /// blank name stays in the prompt.
+    fn named(&mut self, name: &str) -> Action {
+        if name.is_empty() {
+            self.complain("A preset needs a name");
+            return Action::None;
+        }
+        match self.presets.named(name) {
+            Some(_) => {
+                self.overlay = Overlay::Overwrite(name.to_string());
+                Action::None
+            }
+            None => self.save_preset(name),
+        }
+    }
+
+    /// Keeps the open form's fields under `name`, and closes what asked for it.
+    fn save_preset(&mut self, name: &str) -> Action {
+        self.overlay = Overlay::None;
+        let Some(form) = &self.form else {
+            return Action::None;
+        };
+        let preset = form.preset(name);
+        let shown = preset.shown();
+        let said = match self.presets.put(preset) {
+            Put::Added => format!("Saved the preset '{shown}'"),
+            Put::Replaced => format!("Saved the preset '{shown}' over the old one"),
+        };
+        self.say(said);
+        Action::SavePresets
+    }
+
+    /// Keys of the question whether to overwrite: `y` does, and `n` or Esc keeps the old preset
+    /// and leaves the prompt.
+    fn overwrite_key(&mut self, code: KeyCode, control: bool, name: &str) -> Action {
+        match code {
+            KeyCode::Char('y' | 'Y') if !control => return self.save_preset(name),
+            KeyCode::Char('n' | 'N') if !control => {}
+            KeyCode::Esc => {}
+            _ => return Action::None,
+        }
+        self.overlay = Overlay::None;
+        let shown = self.presets.named(name).map(|preset| preset.shown());
+        self.say(format!(
+            "Kept the old preset '{}'",
+            shown.unwrap_or_default()
+        ));
+        Action::None
+    }
+
+    /// Keys of the list of presets: the moves of a popup, `Enter` to load the selected one into
+    /// the form, `d` to delete it, and Esc to close the list.
+    fn presets_key(&mut self, code: KeyCode, control: bool, at: usize) -> Action {
+        let last = self.presets.len().saturating_sub(1);
+        match code {
+            KeyCode::Esc => self.overlay = Overlay::None,
+            KeyCode::Enter => self.load_preset(at),
+            KeyCode::Char('d') if !control => return self.delete_preset(at),
+            _ => {
+                // A page is the rows of the window, as the last frame drew it.
+                let page = self.layout.popup.1.max(1);
+                if let Some(to) = moved(code, at, last, page, true) {
+                    self.overlay = Overlay::Presets(to);
+                }
+            }
+        }
+        Action::None
+    }
+
+    /// Types the preset at `at` into the open form, which is then applied as usual.
+    fn load_preset(&mut self, at: usize) {
+        self.overlay = Overlay::None;
+        let (Some(preset), Some(form)) = (self.presets.get(at), &mut self.form) else {
+            return;
+        };
+        form.load(preset);
+        let said = format!("Loaded the preset '{}'. Enter runs it", preset.shown());
+        self.say(said);
+    }
+
+    /// Takes the preset at `at` out, and closes the list when none is left.
+    fn delete_preset(&mut self, at: usize) -> Action {
+        let Some(gone) = self.presets.remove(at) else {
+            return Action::None;
+        };
+        self.overlay = match self.presets.is_empty() {
+            true => Overlay::None,
+            false => Overlay::Presets(at.min(self.presets.len() - 1)),
+        };
+        self.say(format!("Deleted the preset '{}'", gone.shown()));
+        Action::SavePresets
     }
 
     fn popup_key(&mut self, code: KeyCode) {
@@ -671,12 +811,7 @@ impl App {
                 self.overlay = Overlay::None;
                 return Action::None;
             }
-            KeyCode::Backspace => {
-                text.pop();
-            }
-            KeyCode::Char('u') if control => text.clear(),
-            KeyCode::Char(letter) if !control => text.push(letter),
-            _ => {}
+            _ => edit_line(code, control, &mut text, usize::MAX),
         }
         self.overlay = Overlay::Find(text);
         Action::None
@@ -869,6 +1004,19 @@ impl App {
             }
             None => self.complain(format!("No deal has '{}' in a name", self.find)),
         }
+    }
+}
+
+/// Edits `text` as a line of at most `most` characters: a character is added, Backspace takes one
+/// off, and Ctrl-U clears it. Any other key does nothing.
+fn edit_line(code: KeyCode, control: bool, text: &mut String, most: usize) {
+    match code {
+        KeyCode::Backspace => {
+            text.pop();
+        }
+        KeyCode::Char('u') if control => text.clear(),
+        KeyCode::Char(letter) if !control && text.chars().count() < most => text.push(letter),
+        _ => {}
     }
 }
 

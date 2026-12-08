@@ -111,6 +111,31 @@ impl Field {
             Self::Structures | Self::HideFlagged | Self::IncludeNpcOrders
         )
     }
+
+    /// Its name in the files that keep settings: its option without the dashes.
+    pub fn key(self) -> &'static str {
+        self.option().trim_start_matches('-')
+    }
+
+    /// What a file's value says of this field: nothing where it is missing or null, text for a
+    /// text field, on or off for a flag, and otherwise that it is of the wrong type.
+    pub fn said(self, value: Option<&serde_json::Value>) -> Said<'_> {
+        match (value, self.is_flag()) {
+            (None | Some(serde_json::Value::Null), _) => Said::Nothing,
+            (Some(serde_json::Value::String(text)), false) => Said::Text(text),
+            (Some(serde_json::Value::Bool(on)), true) => Said::Flag(*on),
+            _ => Said::Wrong,
+        }
+    }
+}
+
+/// What a file's value says of a field (`Field::said`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Said<'a> {
+    Nothing,
+    Text(&'a str),
+    Flag(bool),
+    Wrong,
 }
 
 /// The text of every field that is set. A flag that is set has an empty text.
@@ -155,6 +180,16 @@ impl Settings {
 
     pub fn has(&self, field: Field) -> bool {
         self.0.contains_key(&field)
+    }
+
+    /// Sets a field from what is typed for it: trimmed, and a text field that is blank is at its
+    /// default. A flag is set by any text, which is empty, and is off for `None`.
+    pub fn set_typed(&mut self, field: Field, typed: Option<&str>) {
+        let text = typed.map(str::trim);
+        self.set(
+            field,
+            text.filter(|text| field.is_flag() || !text.is_empty()),
+        );
     }
 
     /// Sets a field, or with `None` leaves it at its default.
@@ -219,7 +254,17 @@ impl Options {
     /// Reads every option, or says everything that is wrong. A hold's size is needed only where
     /// deals are searched for.
     pub fn read(args: &Args, statics: &StaticData, needs_cargo: bool) -> Result<Self, Vec<String>> {
-        Self::parse(&Settings::from_args(args), statics, needs_cargo)
+        Self::read_settings(&Settings::from_args(args), statics, needs_cargo)
+    }
+
+    /// The same for `settings` that came from the command line, with the preset's fields under
+    /// them: each mistake names its option.
+    pub fn read_settings(
+        settings: &Settings,
+        statics: &StaticData,
+        needs_cargo: bool,
+    ) -> Result<Self, Vec<String>> {
+        Self::parse(settings, statics, needs_cargo)
             .map_err(|mistakes| mistakes.iter().map(Mistake::with_option).collect())
     }
 
@@ -610,5 +655,40 @@ mod tests {
         assert_eq!(both.get(Field::From), Some("a"));
         assert_eq!(both.get(Field::To), Some("c"));
         assert!(both.has(Field::Structures));
+    }
+
+    #[test]
+    fn a_file_value_says_what_its_field_takes() {
+        let value = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        let (text, flag) = (Field::Cargo, Field::Structures);
+        assert_eq!(text.key(), "cargo");
+        assert_eq!(Field::IncludeNpcOrders.key(), "include-npc-orders");
+        assert_eq!(text.said(None), Said::Nothing);
+        assert_eq!(text.said(Some(&value("null"))), Said::Nothing);
+        assert_eq!(text.said(Some(&value("\"60k\""))), Said::Text("60k"));
+        assert_eq!(flag.said(Some(&value("false"))), Said::Flag(false));
+        for (field, wrong) in [(text, "true"), (text, "5"), (flag, "\"yes\""), (flag, "[]")] {
+            assert_eq!(
+                field.said(Some(&value(wrong))),
+                Said::Wrong,
+                "{field:?} {wrong}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_text_is_trimmed_and_blank_is_the_default() {
+        let mut settings = Settings::default();
+        settings.set_typed(Field::Cargo, Some(" 60k "));
+        assert_eq!(settings.get(Field::Cargo), Some("60k"));
+        settings.set_typed(Field::Cargo, Some("  "));
+        assert_eq!(settings.get(Field::Cargo), None);
+        settings.set_typed(Field::Cargo, Some("1"));
+        settings.set_typed(Field::Cargo, None);
+        assert_eq!(settings.get(Field::Cargo), None);
+        settings.set_typed(Field::Structures, Some(""));
+        assert!(settings.has(Field::Structures), "a flag has an empty text");
+        settings.set_typed(Field::Structures, None);
+        assert!(!settings.has(Field::Structures));
     }
 }

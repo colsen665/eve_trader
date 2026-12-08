@@ -249,6 +249,21 @@ and `Esc` closes the form, or quits from the first one. In the help, the warning
 window, `Up`, `Down`, `j`, `k`, `PgUp`, and `PgDn` scroll, `c` sends the lines of the order window,
 and any other key closes it.
 
+In the filter form, `Ctrl-S` and `Ctrl-O` keep and load presets: the form's 13 fields, as they are
+typed with the empty ones too, under a name. The display form's fields are not part of a preset, and
+loading one leaves them as they are. `Ctrl-S` asks for a name, up to 40 characters, and saves; if a
+preset of that name is saved, it asks whether to overwrite it, `y` does and `n` or `Esc` keeps the
+old one. An overwritten preset stays in its place. `Ctrl-O` lists the presets in the order they were
+saved: `Up`, `Down`, `PgUp`, `PgDn`, `Home`, and `End` move, `Enter` types the selected one into the
+form, `d` deletes it at once, and `Esc` closes the list. A loaded preset is run as the form is, with
+`Enter`, and a value in it that does not hold, such as a place that is not known, is then shown at
+its field as a mistake is. The presets are in `presets.json` (see *Files*), and `--preset NAME` starts
+with one. To fit 80 columns, the form's footer line has `Tab` for `Tab, Up, Down`, and the first
+form's `Esc` for `Esc or Ctrl-C`, which still quits. The page has no presets, and `Ctrl-S` and
+`Ctrl-O` are the browser's there. `Ctrl-S` reached the program in the terminal it was tried in,
+since flow control, which takes it, is off in raw mode; that every terminal passes it is
+**unverified**.
+
 A favorite is a pair of stations, the source and the destination, kept between runs in
 `favorites.json` until it is removed. A `+` after the row's re-check mark says that its two stations
 are a favorite. `M` shows the favorites in place of the list, one row each in their order, with the
@@ -325,7 +340,7 @@ eve_trader --report --cargo 60k --interest
 ```
 
 `--report` scans with the given options and prints the best hauls to standard output, with the
-progress of the scan on standard error. `--cargo` is needed. Like a scan in the view, it scores the
+progress of the scan on standard error. `--cargo` is needed, from the options or from `--preset`. Like a scan in the view, it scores the
 items of interest afterwards. Standard error also has the tokens the order requests spent, by ESI's
 count, as with `--interest`.
 
@@ -378,6 +393,7 @@ unverified.
 | `--hide-flagged` | Leave flagged orders and items out of every cargo |
 | `--sort KEY` | `jump`, `profit`, `roi`, or `m3`. `jump` by default |
 | `--depth N` | How many hauls to list. 10 by default, at most 1000 |
+| `--preset NAME` | Start with the filter form's fields that were saved as `NAME` with `Ctrl-S`. Options given go over them, and they over the view's saved settings. `--report` does not use saved settings. A name no preset has is an error that lists the presets |
 | `--report` | Scan, and print the best hauls |
 | `--interest` | With `--report`: fetch only the items of interest |
 | `--scan-stats` | Scan, and print what was fetched and what it cost |
@@ -437,6 +453,13 @@ used.
   favorites, with the names of their stations as last known. A damaged `favorites.json` is not used
   and is overwritten by the next change of the favorites, and the view says so as it does for the
   settings; an entry in it that cannot be read is left out, and so is lost at the next write.
+  `presets.json` holds the presets of the filter form, `{"presets": [{"name": ..., "fields":
+  {"from": ..., "cargo": ..., "structures": false, ...}}]}`, in the order saved, each field named as
+  its option is without the dashes, with the text as typed (`""` for an empty field) or, for
+  `structures`, `true` or `false`. It is not read in the page. A damaged one is not used and is said,
+  as for the favorites, and is overwritten by the next save or delete; an entry without a name, or
+  that repeats one, is left out; a value of the wrong type is left out of its preset, which then
+  keeps the form's value for that field, as a field it lacks does.
 
 ## How hauls are found
 
@@ -540,6 +563,9 @@ These are assumptions the results depend on that have not been checked in the ga
   terminal on 2026-12-08, and in the page they are tested against a stand-in for ESI only. That the
   page draws crossed-out text is by the code of its renderer (Ratzilla 0.3.1 and beamterm 1.0.0 set
   the strikethrough bit of the cell for the modifier), and has not been seen in a browser:
+  **unverified**.
+- The presets: `Ctrl-S`, `Ctrl-O`, saving, overwriting, loading, deleting, and `--preset` with an
+  option over it were seen in one terminal on 2026-12-08; that other terminals pass `Ctrl-S` is
   **unverified**.
 - The deployed demo: the workflow's concurrency, its timeouts, and the deployment branch rule's
   refusal of another branch are from GitHub's documentation and **unverified**. That it builds and

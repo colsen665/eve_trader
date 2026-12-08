@@ -5,7 +5,8 @@
 //! the browser it is a key in `localStorage` ([`LocalStorage`], ADR 0027). [`TextStore`] is the
 //! part of either that they need, so reading and writing them is written once over it, and tested
 //! against [`MemoryTextStore`] without a browser. The names are the same on both: `settings.json`,
-//! `interest.json`, `station_names.json`, and `favorites.json`.
+//! `interest.json`, `station_names.json`, and `favorites.json`. The presets (ADR 0033), in
+//! `presets.json`, are kept natively only; the page has none.
 
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -36,6 +37,41 @@ pub fn read_object(
         Ok(values) => Ok(Some(values)),
         Err(error) => Err(format!("{name} is damaged, {error}")),
     }
+}
+
+/// The entries of the list under `key` in the object kept under `name`, for a file that is a list
+/// of entries. No entries where nothing is kept, or `key` is missing or null. `Err` has the reason
+/// the kept text cannot be used, for [`not_used`]: that of [`read_object`], or that `key` is not a
+/// list.
+pub fn read_list(
+    store: &dyn TextStore,
+    name: &str,
+    key: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let Some(mut values) = read_object(store, name)? else {
+        return Ok(Vec::new());
+    };
+    match values.remove(key) {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(entries)) => Ok(entries),
+        Some(_) => Err(format!("{name} is damaged, {key} is not a list")),
+    }
+}
+
+/// What to say of saved `what`, such as "favorites", that cannot be used, for `reason`.
+pub fn not_used(what: &str, reason: &str) -> String {
+    format!("The saved {what} are not used: {reason}")
+}
+
+/// What to say of saved `what` of which part was left out: each of `counts` that is not zero, as
+/// its number and its words, and then `others`. `None` where nothing was left out.
+pub fn left_out(what: &str, counts: &[(usize, &str)], others: Vec<String>) -> Option<String> {
+    let counted = counts
+        .iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, words)| format!("{count} {words}"));
+    let parts: Vec<String> = counted.chain(others).collect();
+    (!parts.is_empty()).then(|| format!("Saved {what} left out: {}", parts.join(", ")))
 }
 
 /// A store that can be given to the engine and the session.
@@ -218,5 +254,45 @@ mod tests {
         let files = std::fs::read_dir(dir.join("nested")).unwrap().count();
         assert_eq!(files, 1, "no temporary file is left");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_list_in_an_object_is_read_and_what_is_wrong_with_it_is_said() {
+        let store = MemoryTextStore::default();
+        let list = |store: &MemoryTextStore| read_list(store, "a.json", "items");
+        assert_eq!(list(&store), Ok(Vec::new()), "nothing kept");
+        for (text, entries) in [
+            (r#"{"items": [1, "b"]}"#, 2),
+            (r#"{"items": []}"#, 0),
+            (r#"{"items": null}"#, 0),
+            (r#"{"other": 1}"#, 0),
+        ] {
+            store.set("a.json", text).unwrap();
+            assert_eq!(list(&store).unwrap().len(), entries, "{text}");
+        }
+        for text in ["", "[]", r#"{"items": 3}"#, r#"{"items": {}}"#] {
+            store.set("a.json", text).unwrap();
+            let reason = list(&store).unwrap_err();
+            assert!(reason.contains("a.json is damaged"), "{text}: {reason}");
+        }
+        assert_eq!(
+            not_used("things", "it is damaged"),
+            "The saved things are not used: it is damaged"
+        );
+    }
+
+    #[test]
+    fn what_is_left_out_is_counted_and_listed_and_nothing_is_not_said() {
+        assert_eq!(left_out("things", &[(0, "a"), (0, "b")], Vec::new()), None);
+        let others = vec!["x is wrong".to_string()];
+        let said = left_out(
+            "things",
+            &[(2, "could not be read"), (0, "repeated")],
+            others,
+        );
+        assert_eq!(
+            said.as_deref(),
+            Some("Saved things left out: 2 could not be read, x is wrong")
+        );
     }
 }
