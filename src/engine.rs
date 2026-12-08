@@ -322,12 +322,15 @@ impl Engine {
 
     /// What each item earns alone in the hold, on its best pairs by profit per jump, in the books
     /// that were fetched in full (ADR 0015). The minimums are not applied, since an item below them
-    /// can still be part of a cargo that meets them. Everything else is as `params` say.
+    /// can still be part of a cargo that meets them, but a pair that earns less than its extra cost
+    /// does not score (ADR 0034). Everything else is as `params` say.
     pub fn score(&self, loaded: &Loaded, params: &Params, now: i64) -> Scored {
         let params = Params {
             sort: SortKey::ProfitPerJump,
             depth: PAIRS,
-            ..without_minimums(*params)
+            min_profit: 0.0,
+            min_roi: f64::NEG_INFINITY,
+            ..*params
         };
         let covered = fetched_in_full(&loaded.books);
         let found = alone(
@@ -866,10 +869,12 @@ impl Engine {
     }
 }
 
+/// `params` with no minimums at all, so that a haul whose profit, net of its extra cost (ADR
+/// 0034), is below 0 is still found, and can be told as below the minimums rather than gone.
 fn without_minimums(params: Params) -> Params {
     Params {
-        min_profit: 0.0,
-        min_roi: 0.0,
+        min_profit: f64::NEG_INFINITY,
+        min_roi: f64::NEG_INFINITY,
         ..params
     }
 }

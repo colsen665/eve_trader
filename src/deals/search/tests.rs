@@ -1,7 +1,7 @@
 use super::*;
-use crate::deals::Limits;
 use crate::deals::steady::BidFilter;
 use crate::deals::tax::OwnTax;
+use crate::deals::{Extra, Limits};
 use crate::esi::markets::OrderRange;
 use crate::graph::tests::{ANY, crowded_traded_world, crowded_world, traded_world};
 use crate::market::query::{Place, parse_floor};
@@ -109,6 +109,7 @@ fn params() -> Params {
             budget: f64::INFINITY,
             collateral: f64::INFINITY,
         },
+        extra: Extra::default(),
         tax: 0.0,
         min_profit: 0.0,
         min_roi: 0.0,
@@ -542,8 +543,11 @@ fn every_deal(setup: &Setup, query: &Query, params: &Params) -> Vec<Deal> {
             lines.sort_by(|a, b| b.profit.total_cmp(&a.profit));
             let total = |of: fn(&Line) -> f64| lines.iter().map(of).sum::<f64>();
             let (cost, sale) = (total(|line| line.cost), total(|line| line.sale));
-            let profit = total(|line| line.profit);
-            if profit < params.min_profit || profit / cost < params.min_roi {
+            // The extra cost of the haul's own jumps is taken from the profit and added to the cost
+            // that the return is of (ADR 0034).
+            let extra = params.extra.fixed + params.extra.per_jump * f64::from(distances[b]);
+            let profit = total(|line| line.profit) - extra;
+            if profit < params.min_profit || profit / (cost + extra) < params.min_roi {
                 continue;
             }
             let deal = Deal {
@@ -559,6 +563,7 @@ fn every_deal(setup: &Setup, query: &Query, params: &Params) -> Vec<Deal> {
                 cost,
                 sale,
                 profit,
+                extra: params.extra,
                 volume: filled.shares.iter().map(|share| share.units as f64).sum(),
                 lines,
                 as_of: None,
@@ -599,7 +604,9 @@ fn merged(mut deals: Vec<Deal>, params: &Params) -> Vec<Deal> {
                 let units: u64 = line.bids.iter().filter(same).map(|sold| sold.units).sum();
                 common += line.profit * units as f64 / line.units as f64;
             }
-            row.from == deal.from && common / deal.profit >= 0.8
+            // Of the cargo's profit, before the extra cost.
+            let gross: f64 = deal.lines.iter().map(|line| line.profit).sum();
+            row.from == deal.from && common / gross >= 0.8
         });
         match same {
             Some(row) => row.others.push(Other {
@@ -1188,6 +1195,7 @@ fn the_pruned_search_finds_what_evaluating_every_pair_finds() {
                 budget: maybe(&mut rng, 1500.0),
                 collateral: maybe(&mut rng, 2500.0),
             },
+            extra: random_extra(round),
             tax: 0.05,
             min_profit: [0.0, 30.0][rng.gen_range(0..2)],
             min_roi: [0.0, 0.3][rng.gen_range(0..2)],
@@ -1222,6 +1230,7 @@ fn a_pair_filled_by_itself_is_the_deal_the_search_found() {
         }
         params.limits.cargo = rng.gen_range(5.0..80.0);
         params.tax = 0.05;
+        params.extra = random_extra(round);
         let query = Query {
             from_security: ANY,
             to_security: ANY,
@@ -1657,7 +1666,26 @@ fn random_taxes(rng: &mut StdRng) -> Setup {
     }
 }
 
-/// With taxes that make a difference to what is profitable.
+/// No extra cost in half the rounds, and otherwise a fixed one, one per jump, or both, of about
+/// the size of the profits of a random world, so that some deals fall below the minimums and the
+/// order of the others changes. Drawn from `round` alone, apart from the rounds' own draws, so
+/// that the worlds and the other settings are those the tests had before the extra costs.
+fn random_extra(round: usize) -> Extra {
+    let rng = &mut StdRng::seed_from_u64(round as u64);
+    let some = |rng: &mut StdRng, high: f64| match rng.gen_bool(0.5) {
+        true => rng.gen_range(0.0..high),
+        false => 0.0,
+    };
+    match rng.gen_bool(0.5) {
+        true => Extra::default(),
+        false => Extra {
+            fixed: some(rng, 60.0),
+            per_jump: some(rng, 30.0),
+        },
+    }
+}
+
+/// With taxes that make a difference to what is profitable, and an extra cost of `random_extra`.
 fn random_params(rng: &mut StdRng, round: usize) -> Params {
     let maybe = |rng: &mut StdRng, high: f64| match rng.gen_bool(0.5) {
         true => f64::INFINITY,
@@ -1669,6 +1697,7 @@ fn random_params(rng: &mut StdRng, round: usize) -> Params {
             budget: maybe(rng, 1500.0),
             collateral: maybe(rng, 2500.0),
         },
+        extra: random_extra(round),
         tax: [0.05, 0.2, 0.4][rng.gen_range(0..3)],
         min_profit: [0.0, 30.0][rng.gen_range(0..2)],
         min_roi: [0.0, 0.3][rng.gen_range(0..2)],
@@ -1676,7 +1705,6 @@ fn random_params(rng: &mut StdRng, round: usize) -> Params {
         depth: rng.gen_range(1..8),
         hide_flagged: false,
         bids: BidFilter::default(),
-        // A quarter of the rounds leave NPC buy orders out, the rest let them in.
         // A quarter of the rounds leave NPC buy orders out, the rest let them in.
         include_npc: !(round / SortKey::ALL.len()).is_multiple_of(4),
     }
@@ -1807,7 +1835,11 @@ fn compare(
         for deal in &found.deals {
             let tax = setup.tax(params.tax, deal.to.location);
             assert_eq!(deal.own_tax.is_some(), tax != params.tax);
-            assert!(close(deal.profit, deal.sale * (1.0 - tax) - deal.cost));
+            let extra = params.extra.fixed + params.extra.per_jump * f64::from(deal.jumps);
+            assert!(close(
+                deal.profit,
+                deal.sale * (1.0 - tax) - deal.cost - extra
+            ));
             let best = deal.others.iter().all(|other| {
                 let score = match params.sort {
                     SortKey::Profit => other.profit,
@@ -2700,4 +2732,214 @@ fn each_item_alone_has_the_deals_a_search_of_it_alone_finds() {
         "{types} types, {count} deals, {several} with several, {none} with none, {merged} merged"
     );
     assert!(types > 1000 && count > 1000 && several > 200 && none > 100 && merged > 100);
+}
+
+// Extra costs (ADR 0034).
+
+fn with_extra(fixed: f64, per_jump: f64) -> Params {
+    Params {
+        extra: Extra { fixed, per_jump },
+        ..params()
+    }
+}
+
+#[test]
+fn an_extra_cost_comes_off_the_profit_and_onto_the_cost_its_return_is_of() {
+    let sells = vec![order(1, 1, 1, 10.0, 5)];
+    let buys = vec![order(2, 1, 4, 20.0, 3)];
+    let setup = Setup::new(line(), sells, buys);
+    let without = setup.search(&Query::default(), &params()).deals;
+    let found = setup.search(&Query::default(), &with_extra(3.0, 2.0)).deals;
+    let deal = &found[0];
+    // 3 jumps at 2, and 3 for the haul.
+    assert_eq!(deal.jumps, 3);
+    assert_eq!(
+        (deal.extra.for_jumps(deal.jumps), deal.extra.of(deal.jumps)),
+        (6.0, 9.0)
+    );
+    assert_eq!((deal.cost, deal.sale, deal.volume), (30.0, 60.0, 3.0));
+    assert_eq!((deal.profit, deal.total_cost()), (21.0, 39.0));
+    assert_eq!((deal.per_jump(), deal.roi()), (7.0, 21.0 / 39.0));
+    assert_eq!(deal.lines, without[0].lines, "the same goods");
+    assert_eq!(
+        deal.extra,
+        Extra {
+            fixed: 3.0,
+            per_jump: 2.0
+        }
+    );
+}
+
+#[test]
+fn a_haul_within_one_system_pays_nothing_per_jump() {
+    let statics = crowded_world(&[(1, 0.9, 1), (2, 0.9, 1)], &[(1, 2)], 2);
+    let sells = vec![order(1, 1, 1, 10.0, 5)];
+    let other_station = MarketOrder {
+        location_id: 60_001_001,
+        ..order(2, 1, 1, 20.0, 3)
+    };
+    let setup = Setup::new(statics, sells, vec![other_station]);
+    let found = setup.search(&Query::default(), &with_extra(0.0, 5.0)).deals;
+    let deal = &found[0];
+    assert_eq!((deal.to.location, deal.jumps), (60_001_001, 0));
+    assert_eq!((deal.profit, deal.total_cost()), (30.0, 30.0));
+    let found = setup.search(&Query::default(), &with_extra(4.0, 5.0)).deals;
+    assert_eq!((found[0].profit, found[0].total_cost()), (26.0, 34.0));
+}
+
+#[test]
+fn each_other_place_pays_for_its_own_jumps() {
+    let sells = vec![order(1, 1, 1, 10.0, 5)];
+    let ranged = MarketOrder {
+        range: OrderRange::Region,
+        ..order(2, 1, 3, 20.0, 5)
+    };
+    let setup = Setup::new(line(), sells, vec![ranged]);
+    let found = setup.search(&Query::default(), &with_extra(1.0, 4.0)).deals;
+    assert_eq!(found.len(), 1, "still one haul");
+    let deal = &found[0];
+    // 50 earned at either place: 1 jump to system 2, and 2 to system 3.
+    assert_eq!((deal.to.system, deal.jumps, deal.profit), (2, 1, 45.0));
+    let others: Vec<(i32, u16, f64)> = deal
+        .others
+        .iter()
+        .map(|other| (other.to.system, other.jumps, other.profit))
+        .collect();
+    assert_eq!(others, [(3, 2, 41.0)]);
+}
+
+#[test]
+fn the_budget_limits_the_goods_alone() {
+    let sells = vec![order(1, 1, 1, 10.0, 5)];
+    let buys = vec![order(2, 1, 4, 20.0, 5)];
+    let setup = Setup::new(line(), sells, buys);
+    let mut params = with_extra(10.0, 0.0);
+    params.limits.budget = 30.0;
+    let deal = &setup.search(&Query::default(), &params).deals[0];
+    assert_eq!(deal.lines[0].units, 3, "the extra is paid apart");
+    assert_eq!(
+        (deal.cost, deal.total_cost(), deal.profit),
+        (30.0, 40.0, 20.0)
+    );
+}
+
+#[test]
+fn the_minimums_see_the_profit_and_the_return_net_of_the_extra() {
+    let sells = vec![order(1, 1, 1, 10.0, 5)];
+    let buys = vec![order(2, 1, 2, 20.0, 5)];
+    let setup = Setup::new(line(), sells, buys);
+    // 50 earned on goods of 50, less 10: a return of 40 on 60.
+    let count = |min_profit: f64, min_roi: f64| {
+        let params = Params {
+            min_profit,
+            min_roi,
+            ..with_extra(10.0, 0.0)
+        };
+        setup.search(&Query::default(), &params).deals.len()
+    };
+    assert_eq!((count(40.0, 0.0), count(40.1, 0.0)), (1, 0));
+    assert_eq!((count(0.0, 0.66), count(0.0, 0.67)), (1, 0));
+    // So a deal whose extra is more than it earns is not one.
+    let params = with_extra(50.1, 0.0);
+    assert_eq!(setup.search(&Query::default(), &params).deals, []);
+}
+
+#[test]
+fn every_sort_sees_the_figures_net_of_the_extra() {
+    // 50 on goods of 50 over 3 jumps to system 4, and 25 on goods of 50 over 1 jump to system 2.
+    let sells = vec![order(1, 1, 1, 10.0, 5), order(2, 2, 1, 10.0, 5)];
+    let buys = vec![order(3, 1, 4, 20.0, 5), order(4, 2, 2, 15.0, 5)];
+    let setup = Setup::new(line(), sells, buys);
+    let first = |sort, extra: Params| {
+        let params = Params { sort, ..extra };
+        setup.search(&Query::default(), &params).deals[0].to.system
+    };
+    for sort in [SortKey::Profit, SortKey::Roi, SortKey::ProfitPerM3] {
+        assert_eq!(first(sort, params()), 4, "{sort:?}");
+        // 50 - 45 against 25 - 15.
+        assert_eq!(first(sort, with_extra(0.0, 15.0)), 2, "{sort:?}");
+    }
+    assert_eq!(first(SortKey::ProfitPerJump, params()), 2);
+    // 30 over 3 against 5 over 1.
+    assert_eq!(first(SortKey::ProfitPerJump, with_extra(20.0, 0.0)), 4);
+}
+
+#[test]
+fn the_bound_of_a_pair_is_net_of_its_extra() {
+    let sum = Sum {
+        profit: 100.0,
+        per_m3: 1e9,
+        per_cost: 1e9,
+        per_sale: 1e9,
+    };
+    let bound = |sort, min_profit, extra: Extra| {
+        let params = Params {
+            sort,
+            min_profit,
+            extra,
+            ..params()
+        };
+        bounded(sum, 0, 0, 2, &params).map(|pair| pair.bound)
+    };
+    let extra = Extra {
+        fixed: 10.0,
+        per_jump: 5.0,
+    };
+    let gross = 100.0 * ROUND_UP;
+    assert_eq!(bound(SortKey::Profit, 0.0, extra), Some(gross - 20.0));
+    assert_eq!(
+        bound(SortKey::ProfitPerJump, 0.0, extra),
+        Some((gross - 20.0) / 2.0)
+    );
+    // The return and the profit per m³ keep the looser bounds of the profit before the extra.
+    let none = Extra::default();
+    for sort in [SortKey::Roi, SortKey::ProfitPerM3] {
+        assert_eq!(bound(sort, 0.0, extra), bound(sort, 0.0, none), "{sort:?}");
+    }
+    // A pair that cannot earn the minimum once the extra is paid is not filled.
+    assert!(bound(SortKey::Profit, 85.0, none).is_some());
+    assert_eq!(bound(SortKey::Profit, 85.0, extra), None);
+}
+
+#[test]
+fn an_extra_cost_changes_no_goods_only_the_figures() {
+    let mut rng = StdRng::seed_from_u64(59);
+    let (mut same, mut dropped) = (0, 0);
+    for round in 0..200 {
+        let setup = random_taxes(&mut rng);
+        let query = random_query(&mut rng);
+        let mut params = Params {
+            hide_flagged: rng.gen_bool(0.3),
+            bids: match rng.gen_bool(0.4) {
+                true => random_filter(&mut rng),
+                false => BidFilter::default(),
+            },
+            ..random_params(&mut rng, round)
+        };
+        (params.extra, params.min_profit, params.min_roi) = (Extra::default(), 0.0, 0.0);
+        let extra = Extra {
+            fixed: rng.gen_range(0.0..60.0),
+            per_jump: rng.gen_range(0.0..30.0),
+        };
+        let with = Params { extra, ..params };
+        for deal in setup.search(&query, &params).deals {
+            let found = between(&setup.market(), &query, &with, deal.from, deal.to);
+            let net = deal.profit - extra.of(deal.jumps);
+            match found {
+                Some(found) => {
+                    assert_eq!(found.lines, deal.lines, "round {round}");
+                    assert_eq!((found.cost, found.sale), (deal.cost, deal.sale));
+                    assert_eq!(found.profit, net, "round {round}");
+                    assert_eq!(found.total_cost(), deal.cost + extra.of(deal.jumps));
+                    same += 1;
+                }
+                None => {
+                    assert!(net < 0.0, "round {round}: {net}");
+                    dropped += 1;
+                }
+            }
+        }
+    }
+    println!("{same} deals kept their goods and {dropped} fell below a profit of 0");
+    assert!(same > 300 && dropped > 50, "{same} {dropped}");
 }

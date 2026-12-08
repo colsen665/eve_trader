@@ -2,7 +2,7 @@
 
 use crate::deals::change::{Change, changes};
 use crate::deals::flags::Flags;
-use crate::deals::{Deal, Spot};
+use crate::deals::{Deal, Extra, Spot};
 use crate::engine::{Engine, Filter, LeftOut, Loaded, Rechecked};
 use crate::favorites::{self, Favorite, Figures, Finding};
 use crate::market::query::Query;
@@ -175,6 +175,7 @@ fn figures_deal(favorite: &Favorite) -> Deal {
         cost: 0.0,
         sale: 0.0,
         profit: figures.profit,
+        extra: Extra::default(),
         volume: figures.volume,
         lines: Vec::new(),
         as_of: Some(figures.seen),
@@ -311,7 +312,7 @@ pub struct Without {
 }
 
 fn totals(deal: &Deal) -> [f64; 3] {
-    [deal.profit, deal.cost, deal.volume]
+    [deal.profit, deal.total_cost(), deal.volume]
 }
 
 impl Without {

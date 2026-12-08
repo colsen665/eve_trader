@@ -100,10 +100,19 @@ impl Report<'_> {
             "   profit {} ({} per jump), cost {}, ROI {:.1}%, sells for {}",
             short(deal.profit),
             short(deal.per_jump()),
-            short(deal.cost),
+            short(deal.total_cost()),
             deal.roi() * 100.0,
             short(deal.sale),
         );
+        if let Some([goods, fixed, jumps]) = deal.cost_parts() {
+            let _ = writeln!(
+                text,
+                "   goods {}, fixed extra {}, per-jump extra {}",
+                short(goods),
+                short(fixed),
+                short(jumps),
+            );
+        }
         if let Some(tax) = &deal.own_tax {
             let _ = writeln!(text, "   {}", tax.text());
         }

@@ -10,12 +10,13 @@ const NAMES: [&str; 9] = [
     "jumps", "sec", "m3", "cost", "profit", "/jump", "ROI", "flags", "age",
 ];
 
-/// The figures of a row, in the order of the columns. A favorite's row without a deal has no cost,
-/// and so no ROI. Its age is from the file, which may have any, so it saturates.
+/// The figures of a row, in the order of the columns. The cost is the goods' and the extra cost
+/// (ADR 0034). A favorite's row without a deal has no cost, and so no ROI. Its age is from the
+/// file, which may have any, so it saturates.
 pub(super) fn figures(row: &Row, now: i64) -> [String; 9] {
     let deal = &row.deal;
     let (cost, roi) = match row.has_deal() {
-        true => (short(deal.cost), percent(deal.roi() * 100.0)),
+        true => (short(deal.total_cost()), percent(deal.roi() * 100.0)),
         false => ("?".to_string(), "?".to_string()),
     };
     [

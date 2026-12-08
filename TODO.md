@@ -41,6 +41,7 @@ implements, in `docs/decisions/`.
 | [0031](docs/decisions/0031-favorites.md) | Favorites | user on 2026-12-08 for station pairs, the window, the red strike-out until removal, the favorites as the list with the deal keys, and `r` fetching what an uncovered favorite lacks; plan for the rest | Accepted |
 | [0032](docs/decisions/0032-eve-login-and-waypoints.md) | EVE login and waypoints | user on 2026-12-08 for the login, a deal as one entry, the favorites as waypoints, and the client ID in a local file; plan for the rest | Accepted |
 | [0033](docs/decisions/0033-filter-presets.md) | Filter presets | user on 2026-12-08 for presets of the filters form, Ctrl-S and Ctrl-O, a question before overwriting, and `--preset`; plan for the rest | Accepted |
+| [0034](docs/decisions/0034-extra-costs.md) | Extra costs of a haul | user on 2026-12-08 for `--extra-cost` and `--extra-cost-per-jump` on the filters form, in the profit and return but not the budget, over the haul's jumps, the cost column with the extra, and both in a preset; plan for the rest | Accepted |
 
 ## To verify against ESI
 
@@ -1744,3 +1745,75 @@ the main view's white and yellow, with the keys in yellow. Tasks follow `docs/or
       low confidence not acted on (the test-only `footer_keys`, a second char count in
       `cut_spans`, small allocations per frame). The page's drawing of the default colour is
       inferred from Ratzilla mapping `Color::Reset` as for other text, not seen.
+
+### Phase 16: Extra costs of a haul
+
+Chosen by the user on 2026-12-08: a fixed extra cost and an extra cost per jump, as options and on
+the filters form, counted in each haul's profit and return (0034). Tasks follow
+`docs/orchestration.md`.
+
+- [x] P16-1 `--extra-cost` and `--extra-cost-per-jump` (0034, 0033, 0012, 0013)
+      Depends on: P14-1. Areas: `src/options.rs` and `src/cli.rs` (two fields, the option table,
+      `--help`), `src/presets.rs` (`FIELDS`, 15 fields), `src/tui/form.rs` (the filters form),
+      `src/deals/` (where profit, return and profit per jump are worked out for a deal and its
+      others, `Params`, the search's bounds), `src/engine.rs` and the items of interest's scoring if
+      they compute profit apart, `src/tui/ui/` (the cost column, the details pane), the help,
+      `README.md` (options, the form, the list's columns, *Limitations*), ADR 0033 (15 fields).
+      Model: Opus/high.
+      Acceptance: tests that the two options parse ISK amounts as the others do, default to 0, are
+      on the filters form after the collateral, are saved with the settings, and are in a preset
+      (an older preset without them keeps the form's values); that a deal's profit is sales minus
+      goods, tax and extra, its return profit over goods plus extra, its cost column goods plus
+      extra, and its per-jump extra the per-jump amount times its own jumps (0 in one system),
+      for a row and for each of its other places; that `--budget` limits the goods alone; that
+      `--min-profit`, `--min-roi` and the sorts see the net figures; that a change of either field
+      searches in memory without a scan; that the search's randomized oracle tests (ADR 0012, 0013)
+      pass with random extra costs, so the bounds stay bounds; the details pane's lines; the option
+      table against `--help` and the README; the Quick CI row; the page built with `trunk`.
+      Marks: full CI. Decision: none (0034).
+      The use case, from the user: add a fixed amount and an amount per jump to the total cost of
+      a haul, with the route settings in force. A fixed extra does not change which goods fill a
+      pair, nor does a per-jump extra on one route, so the fill should need no change (inference,
+      to be confirmed in the code). Whether a change of the two fields is searched in memory follows
+      ADR 0021: they change no query.
+      Done 2026-12-08. `Extra { fixed, per_jump }` is in `Params.extra` and on each `Deal`; a deal's
+      profit is the lines' profit minus `extra.of(jumps)`, made in one place where the search builds
+      the deal, and each other place (ADR 0019) is charged its own jumps; `total_cost()` (goods and
+      extra) gives the cost column, the details, `--report` and the re-check totals, and `roi()` is
+      profit over it; `--budget` limits the goods alone. The details pane and `--report` show
+      goods, fixed extra and per-jump extra apart when an extra is set (`Deal::cost_parts`). The
+      pair bound of `bounded` has the extra of the pair's jumps taken off, exact since every deal of
+      a pair has its jumps; the ROI and per-m³ bounds stay upper bounds, looser. The fill is
+      unchanged, confirmed by the code and by a random test (the same lines, cost and sale over 484
+      deals). Items of interest are scored net, with a profit floor of 0 stated in `score`; a
+      favorite's figures come from the deal. The form has 15 fields, the two after Collateral; it
+      fits 80x24 with 2 rows to spare; presets hold 15 fields (ADR 0033). Quick CI row on the
+      task's branch: 794 tests and the example's 4; `trunk build --release` passed; 34 mutations,
+      all caught. Reviews: read-only correctness on Sonnet/medium found the re-check marking a haul
+      that earns less than its extra as gone, since `without_minimums` zeroed minimums that a net
+      profit can fall below (fixed: minimums of minus infinity there, three tests that failed
+      first; the row now reads below the minimum with its figures); `/simplify`'s findings acted
+      on, except moving the extra off `Deal`. The program was not run (the harness refused the
+      scratch directories): P16-2.
+- [x] P16-2 Extra costs in a live view (0034)
+      Depends on: P16-1. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
+      Acceptance: what was seen, recorded here.
+      Marks: exit; user-run, in the terminal: a search without and with each extra cost, the order
+      of the list changing, the cost column and the details, `--min-profit` with an extra cost, a
+      preset with the two fields, and the options on the command line. Decision: none.
+      Done 2026-12-08, user-run on the release build of `3d05a8b`, in the terminal, by the steps
+      given for it (a search without extras, then 5M and 500k on `f` searched in memory, the cost
+      column, the details' goods and extra lines, `--min-profit` above a haul's net profit, `r`'s
+      totals, and `--report` with both options): the user reported that it works, with no step
+      differing.
+      Correction (2026-12-08, after P14-2): the line above said a preset with the two fields was
+      covered by P14-2's check. Neither check's steps saved or loaded a preset with them, so that
+      stays tested against key events only, and unverified.
+      The user also ran `--cargo 130 --depth 1 --report` with and without `--extra-cost 2M
+      --extra-cost-per-jump 150k`; the same haul came first (10 jumps, the same 8 lines), and its
+      figures agree with ADR 0034, checked by hand by the orchestrator: profit 8.71M without, and
+      8.71M - 2M - 10 x 150k = 5.21M with (521k per jump); cost 2.75M, and 2.75M + 3.5M = 6.25M;
+      return 5.21 / 6.25 = 83.4%. Each other place paid its own jumps: 11 jumps 5.06M, 12 jumps
+      4.91M, 13 jumps 4.76M, each 8.71M less 2M and its jumps at 150k. With the extras, 540 pairs
+      could be profitable against 2,857 without (the pair bound net of the extra), and 3 items
+      paid alone in the hold against 1,229 (scored net, with the floor of 0).

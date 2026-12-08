@@ -183,6 +183,8 @@ pub fn label(field: Field) -> &'static str {
         Field::Cargo => "Cargo m3",
         Field::Budget => "Budget",
         Field::Collateral => "Collateral",
+        Field::ExtraCost => "Extra cost",
+        Field::ExtraCostPerJump => "Extra per jump",
         Field::MaxJumps => "Max jumps",
         Field::MinProfit => "Min profit",
         Field::MinRoi => "Min ROI %",
@@ -210,6 +212,8 @@ pub fn hint(field: Field) -> &'static str {
         Field::Cargo => "the hold's size, such as 60k. Needed",
         Field::Budget => "most to pay, as 2B. Blank: no limit",
         Field::Collateral => "most it may sell for. Blank: no limit",
+        Field::ExtraCost => "ISK of each haul, as 2M. Blank: 0",
+        Field::ExtraCostPerJump => "ISK times the haul's jumps. Blank: 0",
         Field::MaxJumps => "a whole number. Blank: no limit",
         Field::MinProfit => "of a deal, 0 for none. Blank: 1M",
         Field::MinRoi => "in percent of the cost. Blank: none",
@@ -323,7 +327,7 @@ mod tests {
             .into_iter()
             .filter(|field| preset.value(*field).is_some())
             .collect();
-        assert_eq!(kept.len(), 13);
+        assert_eq!(kept.len(), 15);
         assert!(
             kept.iter()
                 .all(|field| FormKind::Filters.fields().contains(field))

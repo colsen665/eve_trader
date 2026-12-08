@@ -1,6 +1,6 @@
 use super::*;
-use crate::deals::Other;
 use crate::deals::flags::Flags;
+use crate::deals::{Extra, Other};
 use crate::esi::markets::Side;
 use crate::graph::Graph;
 use crate::graph::tests::world;
@@ -42,6 +42,7 @@ fn deal(from: Spot, to: Spot, profit: f64) -> Deal {
         cost: 100.0,
         sale: 100.0 + profit,
         profit,
+        extra: Extra::default(),
         volume: 50.0,
         lines: Vec::new(),
         as_of: Some(1000),

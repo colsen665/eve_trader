@@ -59,8 +59,8 @@ pub fn changes(before: &Deal, after: Option<&Deal>) -> Vec<Change> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::deals::Spot;
     use crate::deals::flags::Flags;
+    use crate::deals::{Extra, Spot};
 
     fn line(type_id: i32, units: u64, profit: f64) -> Line {
         Line {
@@ -89,6 +89,7 @@ mod tests {
             cost: 1.0,
             sale: 2.0,
             profit: 1.0,
+            extra: Extra::default(),
             volume: 1.0,
             lines,
             as_of: None,

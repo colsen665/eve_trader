@@ -20,8 +20,13 @@ fn text(preset: &Preset, field: Field) -> Option<&str> {
 }
 
 #[test]
-fn a_preset_has_the_forms_thirteen_fields_and_no_others() {
-    assert_eq!(FIELDS.len(), 13);
+fn a_preset_has_the_forms_fifteen_fields_and_no_others() {
+    assert_eq!(FIELDS.len(), 15);
+    // The extra costs follow the collateral (ADR 0034).
+    let at = |field| FIELDS.iter().position(|it| *it == field);
+    let collateral = at(Field::Collateral).unwrap();
+    assert_eq!(at(Field::ExtraCost), Some(collateral + 1));
+    assert_eq!(at(Field::ExtraCostPerJump), Some(collateral + 2));
     let bids = [Field::SkipBids, Field::MinBids, Field::Depth, Field::Sort];
     let mut values: Vec<(Field, Value)> = bids
         .into_iter()
@@ -143,6 +148,48 @@ fn what_cannot_be_used_of_a_file_is_left_out_and_said() {
     for part in ["budget", "depth", "sort"] {
         assert!(!note.contains(part), "{part} in {note}");
     }
+}
+
+#[test]
+fn a_preset_saved_before_the_extra_costs_keeps_the_forms_values_for_them() {
+    let store = MemoryTextStore::default();
+    let file = r#"{"presets": [{"name": "old", "fields": {"cargo": "60k", "budget": ""}}]}"#;
+    store.set("presets.json", file).unwrap();
+    let kept = load_from(&store);
+    assert_eq!(kept.note, None);
+    let old = kept.presets.named("old").unwrap();
+    assert_eq!(old.value(Field::ExtraCost), None);
+    assert_eq!(old.value(Field::ExtraCostPerJump), None);
+    let mut saved = Settings::default();
+    saved.set(Field::ExtraCost, Some("2M"));
+    saved.set(Field::ExtraCostPerJump, Some("150k"));
+    saved.set(Field::Budget, Some("2B"));
+    let settings = old.over(&saved);
+    assert_eq!(settings.get(Field::ExtraCost), Some("2M"));
+    assert_eq!(settings.get(Field::ExtraCostPerJump), Some("150k"));
+    assert_eq!(
+        settings.get(Field::Budget),
+        None,
+        "what it has goes over them"
+    );
+    // A preset with them keeps them, an empty one as the default.
+    let new = Preset::new(
+        "new",
+        [
+            (Field::ExtraCost, Value::Text("3M".into())),
+            (Field::ExtraCostPerJump, Value::Text(String::new())),
+        ],
+    );
+    let mut presets = Presets::default();
+    assert_eq!(presets.put(new), Put::Added);
+    save_to(&store, &presets).unwrap();
+    let file = store.get("presets.json").unwrap().unwrap();
+    assert!(file.contains("\"extra-cost\": \"3M\""), "{file}");
+    assert!(file.contains("\"extra-cost-per-jump\": \"\""), "{file}");
+    let read = load_from(&store);
+    let settings = read.presets.named("new").unwrap().over(&saved);
+    assert_eq!(settings.get(Field::ExtraCost), Some("3M"));
+    assert_eq!(settings.get(Field::ExtraCostPerJump), None);
 }
 
 #[test]

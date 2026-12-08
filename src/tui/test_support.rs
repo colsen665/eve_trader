@@ -4,7 +4,7 @@ use super::app::App;
 use super::keys::{KeyCode, KeyEvent, KeyModifiers};
 use super::row::{Answer, Checked, Results, Row, State};
 use crate::deals::flags::Flags;
-use crate::deals::{Deal, Line, Other, Spot};
+use crate::deals::{Deal, Extra, Line, Other, Spot};
 use crate::favorites::Favorite;
 use crate::graph::tests::world;
 use crate::options::{Field, Options, Settings};
@@ -74,6 +74,7 @@ pub(crate) fn row(number: usize) -> Row {
             cost: profit * 4.0,
             sale: profit * 5.0,
             profit,
+            extra: Extra::default(),
             volume: 1234.0,
             lines,
             as_of: Some(NOW - 60 * (number as i64 + 1)),

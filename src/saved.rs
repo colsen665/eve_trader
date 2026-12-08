@@ -115,6 +115,8 @@ mod tests {
             (Field::Cargo, "60k"),
             (Field::Budget, "2B"),
             (Field::Collateral, "3B"),
+            (Field::ExtraCost, "2M"),
+            (Field::ExtraCostPerJump, "150k"),
             (Field::MinProfit, "0"),
             (Field::MinRoi, "5%"),
             (Field::Sort, "roi"),

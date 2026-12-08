@@ -301,6 +301,11 @@ pub fn alone(
 
 /// The pair of a source and a delivery system with the most its deals can score, when they can be
 /// profitable and meet the minimums.
+///
+/// Every deal of the pair has its jumps, so the extra cost (ADR 0034) is taken from the bound of
+/// the profit as it is from the deal's: subtracting the same amount from a larger number leaves the
+/// larger one. The return and the profit per m³ keep the bounds of the profit before it, which are
+/// looser: the extra lowers a profit and raises a cost, and the goods' cost is not known here.
 fn bounded(sum: Sum, source: usize, system: usize, jumps: u16, params: &Params) -> Option<Pair> {
     let limits = &params.limits;
     let profit = sum
@@ -308,7 +313,8 @@ fn bounded(sum: Sum, source: usize, system: usize, jumps: u16, params: &Params) 
         .min(limits.cargo * sum.per_m3)
         .min(limits.budget * sum.per_cost)
         .min(limits.collateral * sum.per_sale)
-        * ROUND_UP;
+        * ROUND_UP
+        - params.extra.of(jumps);
     let roi = sum.per_cost * ROUND_UP;
     let bound = match params.sort {
         SortKey::ProfitPerJump => per_jump(profit, jumps),
@@ -789,7 +795,10 @@ impl<'a> Index<'a> {
             jumps: pair.jumps,
             cost: total(|line| line.cost),
             sale: total(|line| line.sale),
-            profit: total(|line| line.profit),
+            // The fill chose the goods by their profit alone: the extra is the same for any cargo of
+            // the pair, so it moves no choice of the fill (ADR 0034).
+            profit: total(|line| line.profit) - params.extra.of(pair.jumps),
+            extra: params.extra,
             volume: total(|line| line.volume),
             as_of: lines.iter().filter_map(taken).min(),
             flags: lines
@@ -995,21 +1004,19 @@ impl Row {
     }
 
     /// The share of `deal`'s profit that comes from what this row sells too, at the same price. A
-    /// line's profit is spread evenly over its units.
+    /// line's profit is spread evenly over its units. The profit is that of the cargo, before the
+    /// extra cost, which is no part of what is sold.
     fn shared(&self, deal: &Deal) -> f64 {
-        let shared: f64 = deal
-            .lines
-            .iter()
-            .map(|line| {
-                let in_both = line
-                    .bids
-                    .iter()
-                    .filter(|sold| self.sold.contains(&key(line, sold)));
-                let units: u64 = in_both.map(|sold| sold.units).sum();
-                line.profit * units as f64 / line.units as f64
-            })
-            .sum();
-        shared / deal.profit
+        let (shared, gross) = deal.lines.iter().fold((0.0, 0.0), |(shared, gross), line| {
+            let in_both = line
+                .bids
+                .iter()
+                .filter(|sold| self.sold.contains(&key(line, sold)));
+            let units: u64 = in_both.map(|sold| sold.units).sum();
+            let part = line.profit * units as f64 / line.units as f64;
+            (shared + part, gross + line.profit)
+        });
+        shared / gross
     }
 
     fn is_same_haul(&self, deal: &Deal) -> bool {

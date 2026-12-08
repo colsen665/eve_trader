@@ -77,6 +77,18 @@ const OPTIONS: &[Spec] = &[
         "The most the goods may sell for, on every route. No limit by default",
     ),
     with(
+        "--extra-cost",
+        "ISK",
+        "A fixed cost of each haul, such as 2M, taken from its profit and added to its cost, not \
+         to the budget. 0 by default",
+    ),
+    with(
+        "--extra-cost-per-jump",
+        "ISK",
+        "A cost of each jump of a haul, source to destination, counted as --extra-cost is. 0 by \
+         default",
+    ),
+    with(
         "--min-profit",
         "ISK",
         "The least profit of a deal, 1M by default. 0 for none",

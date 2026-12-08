@@ -2,7 +2,7 @@
 
 use crate::cli::Args;
 use crate::deals::steady::BidFilter;
-use crate::deals::{Limits, Params, SortKey, sales_tax};
+use crate::deals::{Extra, Limits, Params, SortKey, sales_tax};
 use crate::format::{parse_amount, parse_whole};
 use crate::market::query::{Places, Query, parse_floor, parse_security};
 use crate::static_data::StaticData;
@@ -33,6 +33,8 @@ pub enum Field {
     Cargo,
     Budget,
     Collateral,
+    ExtraCost,
+    ExtraCostPerJump,
     MinProfit,
     MinRoi,
     Sort,
@@ -51,7 +53,7 @@ pub enum Field {
 
 impl Field {
     /// In the order mistakes are reported.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 24] = [
         Self::From,
         Self::To,
         Self::FromSecurity,
@@ -60,6 +62,8 @@ impl Field {
         Self::Cargo,
         Self::Budget,
         Self::Collateral,
+        Self::ExtraCost,
+        Self::ExtraCostPerJump,
         Self::MinProfit,
         Self::MinRoi,
         Self::Sort,
@@ -87,6 +91,8 @@ impl Field {
             Self::Cargo => "--cargo",
             Self::Budget => "--budget",
             Self::Collateral => "--collateral",
+            Self::ExtraCost => "--extra-cost",
+            Self::ExtraCostPerJump => "--extra-cost-per-jump",
             Self::MinProfit => "--min-profit",
             Self::MinRoi => "--min-roi",
             Self::Sort => "--sort",
@@ -282,6 +288,7 @@ impl Options {
                     budget: f64::INFINITY,
                     collateral: f64::INFINITY,
                 },
+                extra: Extra::default(),
                 tax: sales_tax(0),
                 min_profit: DEFAULT_MIN_PROFIT,
                 min_roi: 0.0,
@@ -324,11 +331,9 @@ impl Options {
             Field::Cargo => parse_amount(text).map(|m3| params.limits.cargo = m3),
             Field::Budget => parse_amount(text).map(|isk| params.limits.budget = isk),
             Field::Collateral => parse_amount(text).map(|isk| params.limits.collateral = isk),
-            Field::MinProfit => match text.trim() {
-                "0" => Ok(0.0),
-                text => parse_amount(text),
-            }
-            .map(|isk| params.min_profit = isk),
+            Field::ExtraCost => amount_or_none(text).map(|isk| params.extra.fixed = isk),
+            Field::ExtraCostPerJump => amount_or_none(text).map(|isk| params.extra.per_jump = isk),
+            Field::MinProfit => amount_or_none(text).map(|isk| params.min_profit = isk),
             Field::MinRoi => parse_amount(text.trim_end_matches('%'))
                 .map(|percent| params.min_roi = percent / 100.0),
             Field::Sort => SortKey::parse(text).map(|key| params.sort = key),
@@ -378,6 +383,14 @@ impl Options {
             }
         };
         read.map_err(Problem::Invalid)
+    }
+}
+
+/// Reads an amount, or 0 for none.
+fn amount_or_none(text: &str) -> Result<f64, String> {
+    match text.trim() {
+        "0" => Ok(0.0),
+        text => parse_amount(text),
     }
 }
 
@@ -460,6 +473,46 @@ mod tests {
             (SortKey::Roi, 3, true)
         );
         assert!(params.include_npc);
+    }
+
+    #[test]
+    fn the_extra_costs_are_amounts_of_isk_and_none_by_default() {
+        let plain = read(&["--cargo", "1"]).unwrap();
+        assert_eq!(plain.params.extra, Extra::default());
+        let set = read(&[
+            "--cargo",
+            "1",
+            "--extra-cost",
+            "2M",
+            "--extra-cost-per-jump",
+            "150k",
+        ])
+        .unwrap();
+        let extra = Extra {
+            fixed: 2e6,
+            per_jump: 1.5e5,
+        };
+        assert_eq!(set.params.extra, extra);
+        assert_eq!(set.query, plain.query, "they change no query (ADR 0021)");
+        assert_eq!(set.params.limits, plain.params.limits, "nor the budget");
+        let zero = read(&[
+            "--cargo",
+            "1",
+            "--extra-cost",
+            " 0 ",
+            "--extra-cost-per-jump",
+            "0",
+        ]);
+        assert_eq!(zero.unwrap().params.extra, Extra::default());
+        for option in ["--extra-cost", "--extra-cost-per-jump"] {
+            for bad in ["x", "-1", "2Q", ""] {
+                let errors = read(&["--cargo", "1", option, bad]).unwrap_err();
+                let expected = format!(
+                    "{option}: '{bad}' is not an amount above zero, such as 60k, 1.5M, or 2B"
+                );
+                assert_eq!(errors, [expected], "{bad}");
+            }
+        }
     }
 
     #[test]

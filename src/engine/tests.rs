@@ -1,7 +1,7 @@
 use super::*;
 use crate::EsiConfig;
-use crate::deals::Limits;
 use crate::deals::steady::BidFilter;
+use crate::deals::{Extra, Limits};
 use crate::esi::cache::scratch_dir;
 use crate::esi::markets::FIRST_STRUCTURE_ID;
 use crate::esi::test_market::{TAKEN, TestMarket, order, statics, traded_statics};
@@ -15,6 +15,7 @@ fn params() -> Params {
             budget: f64::INFINITY,
             collateral: f64::INFINITY,
         },
+        extra: Extra::default(),
         tax: 0.0,
         min_profit: 0.0,
         min_roi: 0.0,
@@ -243,6 +244,31 @@ async fn a_haul_with_nothing_left_is_gone_and_one_below_the_minimum_is_not() {
     let found = engine.recheck(&data, &strict, &deal, |_| ()).await.unwrap();
     assert_eq!(found.deal, None);
     assert!(found.replaced);
+}
+
+#[tokio::test]
+async fn a_haul_that_earns_less_than_its_extra_is_below_the_minimum_and_not_gone() {
+    let market = TestMarket::start().await;
+    let (engine, data) = loaded(&market).await;
+    let extra = Params {
+        extra: Extra {
+            fixed: 100.0,
+            per_jump: 0.0,
+        },
+        ..params()
+    };
+    let deal = first(&engine, &data, &extra);
+    market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders[3].1.price = 10.5;
+        state.orders[4].1.price = 10.5;
+    });
+    let found = engine.recheck(&data, &extra, &deal, |_| ()).await.unwrap();
+    // 60 earned, less 100.
+    let now = found.deal.expect("its figures");
+    assert_eq!(now.profit, 120.0 * 0.5 - 100.0);
+    assert!(!now.meets_minimums(&extra));
+    assert_eq!(found.left_out, None);
 }
 
 #[tokio::test]
@@ -652,6 +678,28 @@ async fn a_haul_that_the_bid_filters_leave_out_is_not_gone() {
 }
 
 #[tokio::test]
+async fn a_haul_left_out_that_earns_less_than_its_extra_is_still_named_with_its_figures() {
+    let (market, engine, data, deal) = two_bids_each().await;
+    market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders.retain(|(_, order)| order.order_id < 24);
+    });
+    let params = Params {
+        extra: Extra {
+            fixed: 1500.0,
+            per_jump: 0.0,
+        },
+        ..skipping(params(), 1)
+    };
+    let found = engine.recheck(&data, &params, &deal, |_| ()).await.unwrap();
+    assert_eq!(found.deal, None);
+    let left_out = found.left_out.expect("left out, not gone");
+    assert_eq!(left_out.by, Filter::BIDS);
+    assert_eq!(left_out.deal.profit, 80.0 * 10.0 + 40.0 * 5.0 - 1500.0);
+    assert!(!left_out.deal.meets_minimums(&params));
+}
+
+#[tokio::test]
 async fn a_spread_that_leaves_a_haul_out_is_not_gone_either() {
     let (market, engine, data, deal) = two_bids_each().await;
     market.change(|state| {
@@ -939,6 +987,57 @@ async fn the_report_says_of_another_place_that_its_tax_is_its_own() {
 }
 
 #[tokio::test]
+async fn the_report_gives_the_cost_with_the_extra_and_each_part() {
+    let market = TestMarket::start().await;
+    let (engine, data) = half_tax(&market, &FOR_GOOD).await;
+    let held = data.read().unwrap();
+    let report = |extra| {
+        let params = Params { extra, ..taxed() };
+        let found = engine.search(&held, &params, TAKEN);
+        let options = crate::options::Options {
+            query: held.query.clone(),
+            params,
+        };
+        let names = engine.names.lock().unwrap();
+        let text = crate::report::Report {
+            found: &found,
+            options: &options,
+            books: &held.books,
+            statics: &engine.statics,
+            graph: &engine.graph,
+            names: &names,
+            now: TAKEN,
+        }
+        .text();
+        (found.deals[0].clone(), text)
+    };
+    let (plain, text) = report(Extra::default());
+    assert!(!text.contains("extra"), "{text}");
+    let (deal, text) = report(Extra {
+        fixed: 30.0,
+        per_jump: 7.0,
+    });
+    let jumps = f64::from(deal.jumps);
+    assert!(deal.jumps > 0);
+    assert_eq!(deal.cost, plain.cost);
+    assert_eq!(deal.profit, plain.profit - 30.0 - 7.0 * jumps);
+    let short = crate::format::short;
+    let figures = format!(
+        "   profit {} ({} per jump), cost {}, ROI",
+        short(deal.profit),
+        short(deal.per_jump()),
+        short(plain.cost + 30.0 + 7.0 * jumps)
+    );
+    let parts = format!(
+        "   goods {}, fixed extra 30.00, per-jump extra {}\n",
+        short(plain.cost),
+        short(7.0 * jumps)
+    );
+    assert!(text.contains(&figures), "{text}");
+    assert!(text.contains(&parts), "{text}");
+}
+
+#[tokio::test]
 async fn the_report_cleans_the_names_of_places_of_control_characters() {
     let market = TestMarket::start().await;
     let (engine, data) = half_tax(&market, &FOR_GOOD).await;
@@ -1076,6 +1175,31 @@ async fn each_item_is_scored_alone_without_the_minimums() {
     );
     assert!(scored.items.values().flatten().all(|paid| paid.at == TAKEN));
     assert_eq!(scored.covered.len(), 4);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn an_item_is_scored_net_of_the_extra_costs() {
+    let market = TestMarket::start().await;
+    let dir = scratch_dir("engine_score_extra");
+    let (engine, data) = everything(&market, &dir).await;
+    let score = |fixed, per_jump| {
+        let params = Params {
+            extra: Extra { fixed, per_jump },
+            ..params()
+        };
+        per_jumps(&engine.score(&data.read().unwrap(), &params, TAKEN))
+    };
+    // 800 and 200 in 3 jumps, and 80 in 1, less 50 and 20 a jump.
+    assert_eq!(
+        score(50.0, 20.0),
+        [(1, 1, 2, 230.0), (2, 1, 2, 30.0), (3, 1, 1, 10.0)]
+    );
+    // An item that earns less than its extra is not scored.
+    assert_eq!(
+        score(70.0, 20.0),
+        [(1, 1, 2, 670.0 / 3.0), (2, 1, 2, 70.0 / 3.0)]
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 

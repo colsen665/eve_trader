@@ -105,7 +105,7 @@ pub(super) fn lines(row: &Row, width: usize, now: i64) -> Vec<Styled> {
             "Profit {} ({} per jump), cost {}, ROI {:.1}%, sells for {}, {} m3",
             short(deal.profit),
             short(deal.per_jump()),
-            short(deal.cost),
+            short(deal.total_cost()),
             deal.roi() * 100.0,
             short(deal.sale),
             format_number(deal.volume, 1)
@@ -113,6 +113,18 @@ pub(super) fn lines(row: &Row, width: usize, now: i64) -> Vec<Styled> {
         2,
         plain,
     );
+    // The cost above is the goods' and the extra cost; each part has a line (ADR 0034).
+    if let Some([goods, fixed, jumps]) = deal.cost_parts() {
+        add(format!("Goods {}", short(goods)), 2, plain);
+        add(format!("Fixed extra {}", short(fixed)), 2, plain);
+        let text = format!(
+            "Per-jump extra {} ({} jumps at {})",
+            short(jumps),
+            deal.jumps,
+            short(deal.extra.per_jump)
+        );
+        add(text, 2, plain);
+    }
     if let Some(tax) = &deal.own_tax {
         add(sentence(&tax.text()), 2, Style::new().yellow());
     }

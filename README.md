@@ -206,16 +206,20 @@ Without `--report`, `--scan-stats`, `--update-static`, `--clear-cache`, `--versi
 the program opens the view. It needs a terminal of at least 80 columns and 24 rows.
 
 The view starts with the filter form: the places, the three securities, the hold, the budget, the
-collateral, the most jumps, the minimum profit and return, the Accounting level, and whether player
-structures take part. Enter scans, and the list of hauls follows. The settings are kept for the next
-run, and options given on the command line go over them. From and To each take one place or several
-separated by commas, as `--from` and `--to` do; a list in another order counts as the same places.
+collateral, the extra cost of a haul and of each of its jumps, the most jumps, the minimum profit and
+return, the Accounting level, and whether player structures take part. Enter scans, and the list of
+hauls follows. The settings are kept for the next run, and options given on the command line go over
+them. From and To each take one place or several separated by commas, as `--from` and `--to` do; a
+list in another order counts as the same places.
 
 The list has one row per haul: where it starts and ends, its jumps, the lowest security of its
 route with its ends included (`sec`), its volume, cost, profit, profit per jump, return, flags, and
-the age of the oldest orders it uses. The details under the list have each item with the price to
-buy up to, the route, the tax where it is not the usual one, and the other stations the same cargo
-can be delivered to.
+the age of the oldest orders it uses. The cost is that of the goods and the extra costs together,
+and the profit and the return are net of the extra costs (see `--extra-cost`). The details under the
+list have each item with the price to buy up to, the route, the tax where it is not the usual one,
+and the other stations the same cargo can be delivered to, each with its profit net of the extra
+cost of its own jumps. With an extra cost set, the details give the goods, the fixed extra, and the
+per-jump extra on lines of their own.
 
 Keys of the list, which `?` also shows:
 
@@ -249,20 +253,20 @@ and `Esc` closes the form, or quits from the first one. In the help, the warning
 window, `Up`, `Down`, `j`, `k`, `PgUp`, and `PgDn` scroll, `c` sends the lines of the order window,
 and any other key closes it.
 
-In the filter form, `Ctrl-S` and `Ctrl-O` keep and load presets: the form's 13 fields, as they are
+In the filter form, `Ctrl-S` and `Ctrl-O` keep and load presets: the form's 15 fields, as they are
 typed with the empty ones too, under a name. The display form's fields are not part of a preset, and
 loading one leaves them as they are. `Ctrl-S` asks for a name, up to 40 characters, and saves; if a
 preset of that name is saved, it asks whether to overwrite it, `y` does and `n` or `Esc` keeps the
 old one. An overwritten preset stays in its place. `Ctrl-O` lists the presets in the order they were
-saved: `Up`, `Down`, `PgUp`, `PgDn`, `Home`, and `End` move, `Enter` types the selected one into the
-form, `d` deletes it at once, and `Esc` closes the list. A loaded preset is run as the form is, with
-`Enter`, and a value in it that does not hold, such as a place that is not known, is then shown at
-its field as a mistake is. The presets are in `presets.json` (see *Files*), and `--preset NAME` starts
-with one. To fit 80 columns, the form's footer line has `Tab` for `Tab, Up, Down`, and the first
-form's `Esc` for `Esc or Ctrl-C`, which still quits. The page has no presets, and `Ctrl-S` and
-`Ctrl-O` are the browser's there. `Ctrl-S` reached the program in the terminal it was tried in,
-since flow control, which takes it, is off in raw mode; that every terminal passes it is
-**unverified**.
+saved: `Up`, `Down`, `j`, `k`, `PgUp`, `PgDn`, `Home`, and `End` move, `Enter` types the selected
+one into the form, `d` deletes it at once, and `Esc` closes the list. A loaded preset is run as the
+form is, with `Enter`, and a value in it that does not hold, such as a place that is not known, is
+then shown at its field as a mistake is. The presets are in `presets.json` (see *Files*), and
+`--preset NAME` starts with one. To fit 80 columns, the form's footer line has `Tab` for `Tab, Up,
+Down`, and the first form's `Esc` for `Esc or Ctrl-C`, which still quits. The page has no presets,
+and `Ctrl-S` and `Ctrl-O` are the browser's there. `Ctrl-S` reached the program in the terminal it
+was tried in, since flow control, which takes it, is off in raw mode; that every terminal passes it
+is **unverified**.
 
 A favorite is a pair of stations, the source and the destination, kept between runs in
 `favorites.json` until it is removed. A `+` after the row's re-check mark says that its two stations
@@ -381,6 +385,8 @@ unverified.
 | `--cargo M3` | The hold's size, such as `60k` |
 | `--budget ISK` | The most the goods may cost, such as `2B`. No limit by default |
 | `--collateral ISK` | The most the goods may sell for, before tax. No limit by default |
+| `--extra-cost ISK` | A fixed cost of each haul, such as `2M`, for fuel, time, or a courier's fee: taken from its profit and added to the cost its return is of, but not to the budget, which limits the goods alone. 0 by default |
+| `--extra-cost-per-jump ISK` | A cost of each jump of a haul, source to destination, as the route security and structures settings count them, counted as `--extra-cost` is. A haul within one system adds nothing, and each other delivery place of a row is charged its own jumps. 0 by default |
 | `--min-profit ISK` | The least profit of a haul. `1M` by default, and `0` for none |
 | `--min-roi PERCENT` | The least profit in percent of the cost. None by default |
 | `--accounting LEVEL` | The Accounting skill, 0 to 5, for the sales tax. 0 by default |
@@ -466,6 +472,10 @@ used.
 - A haul is one source station, one delivery station, and the mix of items that fills the hold within
   the limits: the hold's m³, the budget, the collateral, and the minimum profit and return. Volumes
   are packaged volumes.
+- The extra costs, `--extra-cost` and `--extra-cost-per-jump` times the haul's jumps, are taken from
+  the profit after the hold is filled: they are the same for any cargo between two places, so they
+  change no choice of goods, only the figures and the order of the list. The minimum profit and
+  return, the sort, and the profit per jump see the net figures.
 - The hold is filled greedily, under several weightings of m³, cost, and sale value, and with each
   item alone, and the most profitable result is kept. It is never worse than the best single item,
   and it is not guaranteed to be the best mix.
@@ -487,6 +497,9 @@ used.
   source, since the ship's position is not known.
 - Only one pickup and one delivery: collecting from several stations on a route, and round trips, are
   not found.
+- The extra costs are the same for every haul of a given length. They are not the hauler's real
+  costs, which the program does not know: fuel, time, and risk differ by ship and by route, and the
+  per-jump cost is not charged for the way back.
 - Orders placed at the destination are not considered, only those already on the market.
 - Wormholes, jump bridges, and jump drives are not used for routes.
 - Player structures are left out unless `--structures` is given. Without a login their names, and
@@ -567,6 +580,9 @@ These are assumptions the results depend on that have not been checked in the ga
 - The presets: `Ctrl-S`, `Ctrl-O`, saving, overwriting, loading, deleting, and `--preset` with an
   option over it were seen in one terminal on 2026-12-08; that other terminals pass `Ctrl-S` is
   **unverified**.
+- The extra costs: the list, the cost column, the details, `--min-profit`, the re-check, and
+  `--report` were seen in a terminal on 2026-12-08. A preset holding `--extra-cost` and
+  `--extra-cost-per-jump` is tested against key events only: **unverified**.
 - The deployed demo: the workflow's concurrency, its timeouts, and the deployment branch rule's
   refusal of another branch are from GitHub's documentation and **unverified**. That it builds and
   deploys from `master`, builds without deploying from another branch, and that the link at the

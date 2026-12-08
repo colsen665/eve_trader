@@ -417,6 +417,37 @@ async fn limits_for_the_same_places_search_in_memory_and_other_places_are_scanne
     assert_eq!(view.app.selected_row().unwrap().to_system, "S2");
 }
 
+#[tokio::test]
+async fn the_extra_costs_search_in_memory_and_are_saved() {
+    let mut view = View::with_deals("extra costs").await;
+    let before = view.requests();
+    let first = view.app.selected_row().unwrap().deal.clone();
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::ExtraCost, "2");
+    view.fill(Field::ExtraCostPerJump, "1");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Search), "no scan");
+    view.idle().await;
+    assert_eq!(view.requests(), before);
+    let deal = &view.app.selected_row().unwrap().deal;
+    assert_eq!((deal.from, deal.to), (first.from, first.to));
+    let extra = 2.0 + f64::from(deal.jumps);
+    assert_eq!(deal.profit, first.profit - extra);
+    assert_eq!(deal.total_cost(), first.cost + extra);
+    let saved = view.saved();
+    assert_eq!(saved.get(Field::ExtraCost), Some("2"));
+    assert_eq!(saved.get(Field::ExtraCostPerJump), Some("1"));
+    // Either alone searches in memory too.
+    for field in [Field::ExtraCost, Field::ExtraCostPerJump] {
+        view.press(KeyCode::Char('f'));
+        view.fill(field, "3");
+        view.press(KeyCode::Enter);
+        assert_eq!(view.app.job, Some(Job::Search), "{field:?}");
+        view.idle().await;
+        assert_eq!(view.requests(), before, "{field:?}");
+    }
+}
+
 fn places(view: &View) -> (Option<&str>, Option<&str>) {
     let settings = &view.app.settings;
     (settings.get(Field::From), settings.get(Field::To))
@@ -883,6 +914,34 @@ async fn a_missing_book_that_fails_is_a_warning() {
 }
 
 #[tokio::test]
+async fn a_recheck_gives_the_cost_with_the_extra() {
+    let mut view = View::with_deals("recheck extra").await;
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::ExtraCost, "2");
+    view.fill(Field::ExtraCostPerJump, "1");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    let before = view.app.selected_row().unwrap().deal.clone();
+    assert!(before.extra.of(before.jumps) > 0.0);
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders[0].1.price = 12.0;
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    let checked = row.checked.as_ref().unwrap();
+    assert_eq!(checked.state, State::Changed);
+    assert_eq!(checked.before[..2], [before.profit, before.total_cost()]);
+    let after = checked.after.unwrap();
+    assert_eq!(after[..2], [row.deal.profit, row.deal.total_cost()]);
+    assert_eq!(
+        row.deal.total_cost() - row.deal.cost,
+        before.extra.of(before.jumps)
+    );
+}
+
+#[tokio::test]
 async fn a_recheck_shows_what_changed_and_its_age() {
     let mut view = View::with_deals("recheck").await;
     let before = view.app.selected_row().unwrap().deal.clone();
@@ -1094,6 +1153,30 @@ async fn a_haul_below_the_minimum_is_told_from_one_that_is_gone() {
     let checked = view.app.selected_row().unwrap().checked.clone().unwrap();
     assert_eq!(checked.state, State::BelowMinimum);
     assert!(checked.after.unwrap()[0] > 0.0);
+    assert!(view.status().contains("minimums"));
+}
+
+#[tokio::test]
+async fn a_haul_that_earns_less_than_its_extra_is_below_the_minimum_with_its_figures() {
+    let mut view = View::with_deals("recheck_extra_below").await;
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::ExtraCost, "100");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    // About 76 earned after the tax, less 100.
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders[3].1.price = 11.5;
+        state.orders[4].1.price = 11.5;
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    let checked = row.checked.clone().unwrap();
+    assert_eq!(checked.state, State::BelowMinimum);
+    let after = checked.after.unwrap();
+    assert!(after[0] < 0.0, "{after:?}");
+    assert_eq!(after[0], row.deal.profit);
     assert!(view.status().contains("minimums"));
 }
 

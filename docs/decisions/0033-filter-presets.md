@@ -7,14 +7,15 @@
   the rest
 
 ## Context
-The filters form (`f`) has 13 fields: the places, the three securities, the cargo, the budget, the
-collateral, the maximum jumps, the minimum profit and ROI, the accounting, and the structures. The
-view keeps the last values used (`settings.json`), but going between a few searches the user runs
-often, such as one ship's hold and budget from one hub and another's from another, means typing
-them again each time.
+The filters form (`f`) has 15 fields: the places, the three securities, the cargo, the budget, the
+collateral, the extra cost and the extra cost per jump, the maximum jumps, the minimum profit and
+ROI, the accounting, and the structures. It had 13 when this was decided; ADR 0034 added the two
+extra costs on 2026-12-08. The view keeps the last values used (`settings.json`), but going between
+a few searches the user runs often, such as one ship's hold and budget from one hub and another's
+from another, means typing them again each time.
 
 ## Decision
-- A preset is a name and the values of the filters form's 13 fields as typed, an empty field
+- A preset is a name and the values of the filters form's 15 fields as typed, an empty field
   included, so that loading it gives the same form. The bids form (`v`) is not part of it and keeps
   its values when a preset is loaded. Chosen by the user.
 - In the filters form, Ctrl-S asks for a name and saves the fields as they are typed; Ctrl-O opens

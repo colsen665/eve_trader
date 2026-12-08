@@ -67,9 +67,38 @@ pub struct Limits {
     pub collateral: f64,
 }
 
+/// What a haul costs besides its goods and the sales tax (ADR 0034). It is paid apart from the
+/// budget, and counts in the profit and the return.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Extra {
+    /// For each haul.
+    pub fixed: f64,
+    /// For each of the haul's jumps.
+    pub per_jump: f64,
+}
+
+impl Extra {
+    /// What the jumps cost: none for a haul within one system.
+    pub fn for_jumps(&self, jumps: u16) -> f64 {
+        self.per_jump * f64::from(jumps)
+    }
+
+    /// The whole extra of a haul of `jumps`.
+    pub fn of(&self, jumps: u16) -> f64 {
+        self.fixed + self.for_jumps(jumps)
+    }
+
+    /// Whether there is none: both amounts 0.
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Params {
     pub limits: Limits,
+    /// Taken from each haul's profit.
+    pub extra: Extra,
     /// The share of the sale that goes to sales tax, where a station has none of its own.
     pub tax: f64,
     pub min_profit: f64,
@@ -135,10 +164,14 @@ pub struct Deal {
     pub from: Spot,
     pub to: Spot,
     pub jumps: u16,
+    /// Of the goods alone.
     pub cost: f64,
     /// Before tax.
     pub sale: f64,
+    /// After the tax and the extra cost.
     pub profit: f64,
+    /// What the extra cost was figured from.
+    pub extra: Extra,
     pub volume: f64,
     /// The most profitable item first.
     pub lines: Vec<Line>,
@@ -156,7 +189,7 @@ pub struct Deal {
 pub struct Other {
     pub to: Spot,
     pub jumps: u16,
-    /// Of the cargo for this place, at the tax there.
+    /// Of the cargo for this place, at the tax there, less the extra cost of its own jumps.
     pub profit: f64,
     /// As in [`Deal`].
     pub own_tax: Option<OwnTax>,
@@ -167,8 +200,20 @@ impl Deal {
         per_jump(self.profit, self.jumps)
     }
 
+    /// The goods and the extra cost.
+    pub fn total_cost(&self) -> f64 {
+        self.cost + self.extra.of(self.jumps)
+    }
+
+    /// The parts of the cost where there is an extra cost: the goods, the fixed extra, and the
+    /// extra of the haul's jumps. `None` without one, when the cost is the goods'.
+    pub fn cost_parts(&self) -> Option<[f64; 3]> {
+        let extra = &self.extra;
+        (!extra.is_none()).then(|| [self.cost, extra.fixed, extra.for_jumps(self.jumps)])
+    }
+
     pub fn roi(&self) -> f64 {
-        self.profit / self.cost
+        self.profit / self.total_cost()
     }
 
     pub fn meets_minimums(&self, params: &Params) -> bool {

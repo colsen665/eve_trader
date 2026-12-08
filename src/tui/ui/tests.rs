@@ -2440,7 +2440,7 @@ fn the_name_prompt_shows_what_is_typed_over_the_form() {
         has(&shown, "Name: _");
         has(
             &shown,
-            "Saves the 13 fields of the filters as they are typed",
+            "Saves the 15 fields of the filters as they are typed",
         );
         has(&shown, "Filters: what is fetched and carried");
         for it in "Jita run".chars() {
@@ -2598,4 +2598,95 @@ fn pgdn_in_the_list_of_presets_moves_the_rows_of_its_window() {
         view.on_key(key(KeyCode::PageUp));
         assert_eq!(view.overlay, Overlay::Presets(0));
     }
+}
+
+// Extra costs (ADR 0034).
+
+/// A row of 200M of goods earning 50M over 2 jumps, with 2M for the haul and 1.5M a jump taken off.
+fn with_extra_costs() -> Row {
+    let mut row = row(0);
+    row.deal.extra = crate::deals::Extra {
+        fixed: 2e6,
+        per_jump: 1.5e6,
+    };
+    row.deal.profit -= 5e6;
+    row
+}
+
+#[test]
+fn the_cost_column_has_the_extra_and_the_details_each_part() {
+    let mut app = app(1);
+    first_row(&mut app).deal = with_extra_costs().deal;
+    for (width, height) in SIZES {
+        // 45M on 205M.
+        has(
+            &text(&app, width, height),
+            "2 0.5 1.23k 205M 45.0M 22.5M 22.0%",
+        );
+    }
+    for width in [80, 120] {
+        let text = all_details(&with_extra_costs(), width);
+        has(&text, "Profit 45.0M (22.5M per jump), cost 205M, ROI 22.0%");
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| line.starts_with("Profit "))
+            .unwrap();
+        assert_eq!(
+            lines[at + 1..at + 4],
+            [
+                "Goods 200M",
+                "Fixed extra 2.00M",
+                "Per-jump extra 3.00M (2 jumps at 1.50M)"
+            ],
+            "{text}"
+        );
+        let plain = all_details(&row(0), width);
+        has(&plain, "cost 200M");
+        has_not(&plain, "Goods");
+        has_not(&plain, "extra");
+        // Either amount alone is an extra cost.
+        let mut per_jump = row(0);
+        per_jump.deal.extra.per_jump = 1e6;
+        let text = all_details(&per_jump, width);
+        has(&text, "Goods 200M");
+        has(&text, "Fixed extra 0.00");
+        has(&text, "Per-jump extra 2.00M (2 jumps at 1.00M)");
+    }
+}
+
+#[test]
+fn the_extra_costs_on_screen_are_those_of_the_deals() {
+    let mut app = app(1);
+    let results = app.results.as_mut().unwrap();
+    results.settings.set(Field::ExtraCost, Some("2M"));
+    results.settings.set(Field::ExtraCostPerJump, Some("150k"));
+    has(
+        &text(&app, 120, 40),
+        "60k m3, extra 2M, extra/jump 150k, min profit 1M, accounting 0",
+    );
+}
+
+#[test]
+fn the_fifteen_filters_fit_at_80_by_24_with_a_note_and_a_mistake() {
+    let statics = world(&[(1, 0.9, 1)], &[]);
+    let mut app = App::new(settings("60k"));
+    let form = app.form.as_mut().unwrap();
+    let typed = form_with(form, Field::To, "A Place That Is Not There At All");
+    form.set_mistakes(Options::parse(&typed, &statics, true).unwrap_err());
+    form.note = Some("The saved settings are not used".to_string());
+    let (rows, _) = screen(&app, 80, 24);
+    let at = |part: &str| rows.iter().position(|row| row.contains(part));
+    // A border, the fields, an empty row, the note and the mistake in full, the border, the footer.
+    let first = at("From ").unwrap();
+    let last = at("Structures").unwrap();
+    assert_eq!((first, last), (1, 15), "{rows:#?}");
+    assert_eq!(at("Extra cost"), Some(at("Collateral").unwrap() + 1));
+    assert_eq!(at("Extra per jump"), Some(at("Collateral").unwrap() + 2));
+    assert_eq!(at("The saved settings are not used"), Some(17));
+    assert_eq!(at("To: there is no region"), Some(18));
+    assert!(
+        rows[19..22].iter().all(|row| !row.contains("Tab")),
+        "{rows:#?}"
+    );
 }
