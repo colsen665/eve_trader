@@ -16,26 +16,83 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let width = usize::from(inner.width);
-    let mut lines: Vec<Line> = form
-        .kind
-        .fields()
+    let height = usize::from(inner.height);
+    let fields = form.kind.fields();
+    let mut lines: Vec<Line> = fields
         .iter()
         .map(|&field| line(form, field, width))
         .collect();
     let notes = notes(form, width);
-    // An empty row sets the notes apart where it pushes none of them out: at 80x24 the eighteen
-    // filters leave room for a note and a mistake alone (ADR 0035).
-    if notes.len() < usize::from(inner.height).saturating_sub(lines.len()) {
-        lines.push(Line::default());
+    // The notes keep their rows at the bottom, after an empty row. Where the fields and the notes
+    // do not fit, the fields scroll in the rows the notes leave, at least `LEAST` of them: the
+    // notes are cut from their end before the focused field goes out of view (ADR 0035).
+    let kept = notes.len() + 1;
+    let room = match lines.len() + kept <= height {
+        true => lines.len(),
+        false => (height.saturating_sub(kept))
+            .max(LEAST.min(lines.len()))
+            .min(height),
+    };
+    let at = fields.iter().position(|&field| field == form.focus);
+    let shown = window(at.unwrap_or(0), lines.len(), room);
+    let mut rows: Vec<Line> = Vec::new();
+    let more = |arrow: &str, count: usize| {
+        Line::styled(format!("  {arrow} {count} more"), Style::new().dark_gray())
+    };
+    if shown.above > 0 {
+        rows.push(more("↑", shown.above));
     }
-    let room = usize::from(inner.height).saturating_sub(lines.len());
-    lines.extend(
+    rows.extend(lines.drain(shown.start..shown.start + shown.len));
+    if shown.below > 0 {
+        rows.push(more("↓", shown.below));
+    }
+    rows.push(Line::default());
+    rows.extend(
         notes
             .into_iter()
-            .take(room)
             .map(|(text, style)| Line::styled(text, style)),
     );
-    frame.render_widget(Paragraph::new(lines), inner);
+    rows.truncate(height);
+    frame.render_widget(Paragraph::new(rows), inner);
+}
+
+/// The fewest rows the fields keep where they scroll: the focused one between the two lines that
+/// count the hidden ones.
+const LEAST: usize = 3;
+
+/// Which fields are shown out of `count`, in `room` rows, with the focus in view.
+#[derive(Debug, PartialEq)]
+struct Window {
+    start: usize,
+    len: usize,
+    above: usize,
+    below: usize,
+}
+
+/// The widest window of fields around `focus` that fits `room` rows with a line above and one
+/// below for the fields hidden there. The window is a function of the focus alone, so the same
+/// focus always draws the same rows; moving the focus by one moves it by at most two fields, two
+/// where the window loses a field to a line that counts the hidden ones.
+fn window(focus: usize, count: usize, room: usize) -> Window {
+    for len in (1..=room.min(count)).rev() {
+        let start = focus.saturating_sub(len / 2).min(count - len);
+        let (above, below) = (start, count - start - len);
+        if len + usize::from(above > 0) + usize::from(below > 0) <= room {
+            return Window {
+                start,
+                len,
+                above,
+                below,
+            };
+        }
+    }
+    // Not even one field and its two lines: the focused field alone.
+    Window {
+        start: focus.min(count.saturating_sub(1)),
+        len: room.min(1),
+        above: 0,
+        below: 0,
+    }
 }
 
 /// How many columns are left beside a field for its hint or mistake.
@@ -79,7 +136,7 @@ fn line(form: &Form, field: Field, width: usize) -> Line<'static> {
 }
 
 /// What does not fit beside a field: what belongs to no field, the focused field's mistake or hint
-/// in full where it is cut beside the field, and how the form works.
+/// in full, and how the form works.
 fn notes(form: &Form, width: usize) -> Vec<Styled> {
     let red = Style::new().red();
     let grey = Style::new().dark_gray();
@@ -105,9 +162,7 @@ fn notes(form: &Form, width: usize) -> Vec<Styled> {
         Some(mistake) => (mistake, red),
         None => (hint(form.focus).to_string(), grey),
     };
-    if width_of(&side) > beside(width) {
-        add(&format!("{}: {side}", label(form.focus)), style);
-    }
+    add(&format!("{}: {side}", label(form.focus)), style);
     if form.kind == FormKind::Display {
         add("", grey);
         add(
@@ -125,4 +180,42 @@ fn notes(form: &Form, width: usize) -> Vec<Styled> {
         );
     }
     notes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_keeps_the_focus_and_counts_every_field_for_any_size() {
+        for count in 1..=20 {
+            for room in 1..=24 {
+                for focus in 0..count {
+                    let shown = window(focus, count, room);
+                    assert!(
+                        (shown.start..shown.start + shown.len).contains(&focus),
+                        "{count} {room} {focus}"
+                    );
+                    assert!(room < 3 || shown.above + shown.len + shown.below == count);
+                    let rows =
+                        shown.len + usize::from(shown.above > 0) + usize::from(shown.below > 0);
+                    // The two lines are given up only where no field and its two lines fit.
+                    assert!(rows <= room || room < 3, "{count} {room} {focus}");
+                    if count <= room {
+                        assert_eq!((shown.above, shown.below), (0, 0));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_window_moves_by_at_most_two_fields_as_the_focus_does_by_one() {
+        for room in 5..=19 {
+            for focus in 1..18 {
+                let (before, after) = (window(focus - 1, 18, room), window(focus, 18, room));
+                assert!(before.start.abs_diff(after.start) <= 2, "{room} {focus}");
+            }
+        }
+    }
 }

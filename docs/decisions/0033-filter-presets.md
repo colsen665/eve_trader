@@ -68,7 +68,9 @@ time.
   P11-13; the note's wording and how a marked field and a mistake are told apart: plan.
   Settled in P14-3: the note reads "Not in the preset, kept as they were: Min item ROI %, Contract
   count. Ctrl-S saves them into it.", in red like the form's other notes, wrapped at the form's
-  width (two rows at 80 columns, below the eighteen fields, where it is not cut). A marked field
+  width (two rows at 80 columns). Settled in P15-2: at 80x24 the eighteen fields scroll above the
+  notes, which stay at the bottom, with the marks note and the focused field's hint always shown
+  (ADR 0035). A marked field
   has its label alone in red (bold while focused); a mistake reddens the label
   and the text beside the field, not the value, and wins where a field has both. The page offers no presets and
   needs nothing. The marks are cleared in `apply` after the form is accepted and before the run

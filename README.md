@@ -212,9 +212,11 @@ collateral, the extra cost of a haul and of each of its jumps, the most jumps, t
 return, the least return of each unit carried, the Accounting level, whether player structures take
 part, whether public contracts do, and how many contracts a scan asks the items of. Beside each
 field is what it takes or, in red, what is wrong with it; under the form are a note that belongs to
-no field and the focused field's hint or mistake where it is cut beside the field. At 80x24 the 18
-fields leave two rows for these, so the empty row above them is left out where it would push one
-out. Enter scans, and the list of
+no field and the focused field's hint or mistake in full, after an empty row. Where the fields and
+these notes do not fit, as the 18 fields do not at 80x24 with a note and a mistake, the fields
+scroll with the focused one always in view, the notes stay at the bottom, and a dim line at the
+top or the bottom of the fields says how many are hidden ("↑ 2 more", "↓ 3 more"). Nothing
+scrolls at 120x40. Enter scans, and the list of
 hauls follows. The settings are kept for the next run, and options given on the command line go over
 them. From and To each take one place or several separated by commas, as `--from` and `--to` do; a
 list in another order counts as the same places.

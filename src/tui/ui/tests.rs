@@ -886,14 +886,9 @@ fn the_filters_fit_with_their_hints_and_a_mistake() {
     form.set_mistakes(Options::parse(&form_settings, &statics, true).unwrap_err());
     for (width, height) in SIZES {
         let shown = text(&app, width, height);
-        // In full: under the form where it is cut beside the field, at 80 columns, and beside the
-        // field alone where it fits there, at 120.
+        // In full under the form at both sizes, as before P11-13 (P15-2).
         let said = "there is no region or system 'A Place That Is Not There At All'";
-        has(&shown, said);
-        match width {
-            80 => has(&shown, &format!("To: {said}")),
-            _ => has_not(&shown, &format!("To: {said}")),
-        }
+        has(&shown, &format!("To: {said}"));
         has(&shown, "… Is Not There At All_");
     }
     app.form.as_mut().unwrap().note = Some("The saved settings are not used".to_string());
@@ -2550,13 +2545,17 @@ fn the_fields_a_preset_lacks_have_red_labels_and_a_note_at_80_by_24_and_120_by_4
         assert!(flat(&rows.join("\n")).contains(note), "{rows:#?}");
         let at = |part: &str| rows.iter().position(|row| row.contains(part));
         assert_eq!(at("From "), Some(1));
-        assert_eq!(at("Contract count"), Some(18), "{rows:#?}");
         if height == 24 {
-            // The note wraps to the two rows below the form and is not cut.
-            assert_eq!(at("Not in the preset"), Some(19), "{rows:#?}");
-            assert_eq!(at("saves them into it."), Some(20), "{rows:#?}");
+            // The note wraps to two rows, pinned above the focused field's hint; the fields
+            // scroll (P15-2), the focus being on the first.
+            assert_eq!(at("Not in the preset"), Some(18), "{rows:#?}");
+            assert_eq!(at("saves them into it."), Some(19), "{rows:#?}");
+            assert_eq!(at("From: any"), Some(20), "{rows:#?}");
             assert!(rows[21].starts_with('└'), "{rows:#?}");
+            assert!(at("↓ 3 more").is_some(), "{rows:#?}");
+            continue;
         }
+        assert_eq!(at("Contract count"), Some(18), "{rows:#?}");
         for (label, red) in [
             ("Min item ROI %", true),
             ("Contract count", true),
@@ -2833,38 +2832,6 @@ fn the_extra_costs_on_screen_are_those_of_the_deals() {
 }
 
 #[test]
-fn the_eighteen_filters_fit_at_80_by_24_with_a_note_and_a_mistake() {
-    let statics = world(&[(1, 0.9, 1)], &[]);
-    let mut app = App::new(settings("60k"));
-    let form = app.form.as_mut().unwrap();
-    let typed = form_with(form, Field::To, "A Place That Is Not There At All");
-    form.set_mistakes(Options::parse(&typed, &statics, true).unwrap_err());
-    form.note = Some("The saved settings are not used".to_string());
-    let (rows, _) = screen(&app, 80, 24);
-    let at = |part: &str| rows.iter().position(|row| row.contains(part));
-    // A border, the fields, the note and the mistake in full with no empty row before them, the
-    // border, the footer (ADR 0035).
-    let first = at("From ").unwrap();
-    let last = at("Contract count").unwrap();
-    assert_eq!((first, last), (1, 18), "{rows:#?}");
-    assert_eq!(at("Min item ROI %"), Some(at("Min ROI %").unwrap() + 1));
-    assert_eq!(at("Structures"), Some(16));
-    assert_eq!(at("Contracts"), Some(17));
-    assert_eq!(at("Extra cost"), Some(at("Collateral").unwrap() + 1));
-    assert_eq!(at("Extra per jump"), Some(at("Collateral").unwrap() + 2));
-    assert_eq!(at("The saved settings are not used"), Some(19));
-    let said = "To: there is no region or system 'A Place That Is Not There At All'";
-    assert_eq!(at(said), Some(20), "{rows:#?}");
-    // The note and the mistake use the last two rows inside the border; a third row of notes would
-    // be cut.
-    assert!(rows[21].starts_with('└'), "{rows:#?}");
-    assert!(
-        rows[19..22].iter().all(|row| !row.contains("Tab")),
-        "{rows:#?}"
-    );
-}
-
-#[test]
 fn a_refused_least_return_of_a_unit_is_shown_in_full_at_80_by_24_with_a_note() {
     let statics = world(&[(1, 0.9, 1)], &[]);
     for typed in ["0", "x", "-1", "1e3"] {
@@ -2875,28 +2842,30 @@ fn a_refused_least_return_of_a_unit_is_shown_in_full_at_80_by_24_with_a_note() {
         form.note = Some("The saved settings are not used".to_string());
         let (rows, _) = screen(&app, 80, 24);
         let at = |part: &str| rows.iter().position(|row| row.contains(part));
-        assert_eq!(at("> Min item ROI %"), Some(14), "{rows:#?}");
+        assert!(at("> Min item ROI %").unwrap() < 17, "{rows:#?}");
         assert_eq!(at("The saved settings are not used"), Some(19));
         let said =
             format!("Min item ROI %: '{typed}' is not a percentage above zero, such as 5 or 2.5");
         assert_eq!(at(&said), Some(20), "{rows:#?}");
+        assert!(at("more").is_some(), "{rows:#?}");
         assert!(rows[21].starts_with('└'), "{rows:#?}");
     }
 }
 
 #[test]
-fn the_hint_of_the_focused_field_is_not_said_twice_where_it_fits_beside_it() {
+fn the_hint_of_the_focused_field_is_said_under_the_form_at_every_size() {
     let mut app = App::new(settings("60k"));
     let form = app.form.as_mut().unwrap();
     form.focus = Field::MinItemRoi;
     for (width, height) in SIZES {
         let shown = text(&app, width, height);
         has(&shown, "of each unit carried. Blank: none");
-        has_not(&shown, "Min item ROI %: of each unit carried");
-        // With room below the fields, an empty row sets the notes apart, as before (ADR 0035).
+        // Beside the field and under the form, with an empty row before it (ADR 0035).
+        has(&shown, "Min item ROI %: of each unit carried. Blank: none");
         let (rows, _) = screen(&app, width, height);
         let last = rows.iter().position(|row| row.contains("Contract count"));
         assert!(rows[last.unwrap() + 1].trim_matches(['│', ' ']).is_empty());
+        assert!(rows[last.unwrap() + 2].contains("Min item ROI %: of each"));
     }
 }
 
@@ -2911,7 +2880,7 @@ fn a_refused_contract_count_is_shown_in_full_at_80_by_24_with_a_note() {
         form.note = Some("The saved settings are not used".to_string());
         let (rows, _) = screen(&app, 80, 24);
         let at = |part: &str| rows.iter().position(|row| row.contains(part));
-        assert_eq!(at("Contract count"), Some(18), "{rows:#?}");
+        assert!(at("> Contract count").is_some(), "{rows:#?}");
         assert_eq!(at("The saved settings are not used"), Some(19));
         let said = "Contract count: takes a whole number from 1 to 50,000, not '";
         assert_eq!(at(said), Some(20), "{rows:#?}");
@@ -3623,4 +3592,208 @@ fn the_fetch_between_scans_shows_above_the_list_and_not_while_it_has_nothing_to_
             "Contract items: 1,200 left to fetch",
         );
     }
+}
+
+// Forms that scroll where their fields and notes do not fit (ADR 0035, P15-2).
+
+/// The row of `field`'s label inside a drawn form, if it is shown.
+fn field_row(rows: &[String], field: Field) -> Option<usize> {
+    let label = format!("{:<16}", crate::tui::form::label(field));
+    rows.iter().position(|row| {
+        let inside = row.trim_start_matches('│');
+        inside.get(2..).is_some_and(|rest| rest.starts_with(&label))
+            && matches!(inside.chars().next(), Some('>' | ' '))
+    })
+}
+
+/// How many fields of `kind` are shown, and the numbers the two lines of hidden ones give.
+fn shown_and_hidden(rows: &[String], kind: FormKind) -> (usize, usize, usize) {
+    let shown = kind
+        .fields()
+        .iter()
+        .filter(|&&field| field_row(rows, field).is_some())
+        .count();
+    let number = |arrow: &str| {
+        rows.iter()
+            .find_map(|row| row.find(arrow).map(|at| &row[at + arrow.len()..]))
+            .map(|rest| rest.split_whitespace().next().unwrap().parse().unwrap())
+            .unwrap_or(0)
+    };
+    (shown, number("↑ "), number("↓ "))
+}
+
+/// The filters form with a note and a mistake on the To field.
+fn filters_with_note_and_mistake() -> App {
+    let statics = world(&[(1, 0.9, 1)], &[]);
+    let mut app = App::new(settings("60k"));
+    let form = app.form.as_mut().unwrap();
+    let typed = form_with(form, Field::To, "A Place That Is Not There At All");
+    form.set_mistakes(Options::parse(&typed, &statics, true).unwrap_err());
+    form.note = Some("The saved settings are not used".to_string());
+    app
+}
+
+/// Checks a form drawn at 80x24: the focus in view and marked, and the shown fields and the
+/// numbers in the two lines adding up to every field.
+fn check_scrolled(rows: &[String], form: &Form) {
+    let kind = form.kind;
+    let at = field_row(rows, form.focus).unwrap_or_else(|| panic!("focus out of view {rows:#?}"));
+    assert!(
+        rows[at].trim_start_matches('│').starts_with('>'),
+        "{rows:#?}"
+    );
+    let (shown, above, below) = shown_and_hidden(rows, kind);
+    assert_eq!(shown + above + below, kind.fields().len(), "{rows:#?}");
+    assert_eq!(above > 0, rows[1].contains("↑ "), "{rows:#?}");
+    assert!(rows[21].starts_with('└'), "{rows:#?}");
+}
+
+#[test]
+fn the_filters_form_scrolls_at_80_by_24_with_a_note_and_a_mistake() {
+    let mut app = filters_with_note_and_mistake();
+    let fields = FormKind::Filters.fields();
+    let at = |rows: &[String], part: &str| rows.iter().position(|row| row.contains(part));
+    for (name, focus) in [
+        ("the first", fields[0]),
+        ("a middle one", Field::ExtraCostPerJump),
+        ("the last", *fields.last().unwrap()),
+    ] {
+        app.form.as_mut().unwrap().focus = focus;
+        let (rows, _) = screen(&app, 80, 24);
+        check_scrolled(&rows, app.form.as_ref().unwrap());
+        // Pinned at the bottom: an empty row, the note, the mistake.
+        assert_eq!(
+            at(&rows, "The saved settings are not used"),
+            Some(19),
+            "{name}"
+        );
+        assert!(
+            rows[20].starts_with(&format!("│{}: ", crate::tui::form::label(focus))),
+            "{rows:#?}"
+        );
+        assert!(rows[18].trim_matches(['│', ' ']).is_empty(), "{rows:#?}");
+        match name {
+            "the first" => {
+                assert_eq!(field_row(&rows, focus), Some(1), "{rows:#?}");
+                assert_eq!(at(&rows, "↓ 2 more"), Some(17), "{rows:#?}");
+                assert!(at(&rows, "↑").is_none());
+            }
+            "the last" => {
+                assert_eq!(field_row(&rows, focus), Some(17), "{rows:#?}");
+                assert_eq!(at(&rows, "↑ 2 more"), Some(1), "{rows:#?}");
+                assert!(at(&rows, "↓").is_none());
+            }
+            _ => {
+                assert_eq!(at(&rows, "↑ "), Some(1), "{rows:#?}");
+                assert_eq!(at(&rows, "↓ "), Some(17), "{rows:#?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn moving_the_focus_keeps_it_in_view_and_wraps_round_both_ways() {
+    let mut app = filters_with_note_and_mistake();
+    let count = FormKind::Filters.fields().len();
+    let moves: [(&str, KeyCode); 4] = [
+        ("Tab", KeyCode::Tab),
+        ("Down", KeyCode::Down),
+        ("Shift-Tab", KeyCode::BackTab),
+        ("Up", KeyCode::Up),
+    ];
+    for (name, code) in moves {
+        for step in 0..2 * count + 2 {
+            let (rows, _) = screen(&app, 80, 24);
+            check_scrolled(&rows, app.form.as_ref().unwrap());
+            assert!(rows[19].contains("The saved settings"), "{name} {step}");
+            app.on_key(key(code));
+        }
+    }
+    // From the last to the first and back.
+    app.form.as_mut().unwrap().focus = *FormKind::Filters.fields().last().unwrap();
+    app.on_key(key(KeyCode::Tab));
+    let (rows, _) = screen(&app, 80, 24);
+    assert!(rows[1].contains("> From"), "{rows:#?}");
+    assert!(!rows.join("\n").contains('↑'), "{rows:#?}");
+    app.on_key(key(KeyCode::BackTab));
+    let (rows, _) = screen(&app, 80, 24);
+    assert!(rows[17].contains("> Contract count"), "{rows:#?}");
+    assert!(rows[1].contains("↑ 2 more"), "{rows:#?}");
+}
+
+#[test]
+fn the_bids_form_pins_its_notes_and_keeps_the_focus_in_view_at_80_by_24() {
+    let mut app = app(3);
+    app.on_key(letter('v'));
+    // A note and a mistake with the explanatory text: all fit and nothing is hidden.
+    let form = app.form.as_mut().unwrap();
+    form.focus = Field::Depth;
+    form.clear();
+    form.type_char('x');
+    let statics = world(&[(1, 0.9, 1)], &[]);
+    let typed = form.settings(&Settings::default());
+    form.set_mistakes(Options::parse(&typed, &statics, true).unwrap_err());
+    form.note = Some("The saved settings are not used".to_string());
+    let (rows, _) = screen(&app, 80, 24);
+    let (shown, above, below) = shown_and_hidden(&rows, FormKind::Display);
+    assert_eq!((shown, above, below), (7, 0, 0), "{rows:#?}");
+    has(&rows.join("\n"), "The saved settings are not used");
+    has(&rows.join("\n"), "Depth: ");
+    has(&rows.join("\n"), "Nothing else here fetches anything.");
+    // A long note leaves the fields three rows: the focused one with the lines for the hidden, the
+    // notes cut from their end.
+    app.form.as_mut().unwrap().note = Some("word ".repeat(150));
+    for _ in 0..FormKind::Display.fields().len() + 1 {
+        let (rows, _) = screen(&app, 80, 24);
+        let form = app.form.as_ref().unwrap();
+        let (shown, above, below) = shown_and_hidden(&rows, FormKind::Display);
+        assert!((1..=2).contains(&shown), "{rows:#?}");
+        assert_eq!(shown + above + below, 7);
+        assert!(field_row(&rows, form.focus).is_some(), "{rows:#?}");
+        assert!(rows[4].trim_matches(['│', ' ']).is_empty(), "{rows:#?}");
+        assert!(rows[5].starts_with("│word word"), "{rows:#?}");
+        assert!(rows[21].starts_with('└'), "{rows:#?}");
+        app.on_key(key(KeyCode::Tab));
+    }
+}
+
+#[test]
+fn the_marks_of_a_loaded_preset_are_pinned_while_the_filters_scroll_at_80_by_24() {
+    let fields = FormKind::Filters.fields();
+    for focus in [fields[0], Field::MinProfit, *fields.last().unwrap()] {
+        let mut view = with_two_fields_marked();
+        view.form.as_mut().unwrap().focus = focus;
+        let (rows, _) = screen(&view, 80, 24);
+        check_scrolled(&rows, view.form.as_ref().unwrap());
+        assert!(
+            rows[18].contains("Not in the preset, kept as they were"),
+            "{rows:#?}"
+        );
+        assert!(rows[19].contains("saves them into it."), "{rows:#?}");
+        assert!(rows[20].starts_with(&format!("│{}: ", crate::tui::form::label(focus))));
+    }
+}
+
+#[test]
+fn nothing_scrolls_at_120_by_40_and_the_empty_row_and_hint_are_shown() {
+    let mut view = with_two_fields_marked();
+    view.form.as_mut().unwrap().note = Some("The saved settings are not used".to_string());
+    let fields = FormKind::Filters.fields();
+    for focus in [fields[0], Field::MinProfit, *fields.last().unwrap()] {
+        view.form.as_mut().unwrap().focus = focus;
+        let (rows, _) = screen(&view, 120, 40);
+        assert_eq!(shown_and_hidden(&rows, FormKind::Filters), (18, 0, 0));
+        assert!(!rows.join("\n").contains("more"), "{rows:#?}");
+        assert!(rows[19].trim_matches(['│', ' ']).is_empty(), "{rows:#?}");
+        assert!(rows[20].contains("The saved settings"), "{rows:#?}");
+        assert!(
+            rows[22].starts_with(&format!("│{}: ", crate::tui::form::label(focus))),
+            "{rows:#?}"
+        );
+    }
+    let mut bids = app(3);
+    bids.on_key(letter('v'));
+    let (rows, _) = screen(&bids, 120, 40);
+    assert_eq!(shown_and_hidden(&rows, FormKind::Display), (7, 0, 0));
+    assert!(!rows.join("\n").contains("more"), "{rows:#?}");
 }

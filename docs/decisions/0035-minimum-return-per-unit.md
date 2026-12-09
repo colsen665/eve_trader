@@ -48,11 +48,26 @@ which such a line hardly moves.
   by the user, over the bids form (`v`), which is not part of a preset. The form's notes are made
   shorter so that the form still fits 80x24 with a note and a mistake shown. Chosen by the user.
   Settled in P11-13: the label is *Min item ROI %*, after the option, and the hint "of each unit
-  carried. Blank: none". The focused field's hint or mistake is repeated under the form only where
-  it is cut beside the field, and the empty row between the fields and the notes is left out where
-  it would push a note out. At 80x24 the 18 fields take rows 1 to 18 inside the border and a note
-  and a mistake rows 19 and 20, with no row spare (observed in the render tests); at 120x40, and in
-  the bids form, the empty row stays.
+  carried. Blank: none". The focused field's hint or mistake was repeated under the form only where
+  it was cut beside the field, and the empty row between the fields and the notes left out where
+  it would push a note out; at 80x24 the 18 fields then took rows 1 to 18 inside the border and a
+  note and a mistake rows 19 and 20, with no row spare (observed in the render tests).
+  Settled in P15-2, replacing that: the empty row and the focused field's full hint or mistake are
+  always shown under the form, and where the fields and the notes do not fit the fields scroll (see
+  below).
+- Forms that scroll (P15-2, chosen by the user on 2026-12-09: the focused field kept in view, the
+  notes pinned at the bottom, a dim line where fields are hidden; both forms; the details are the
+  agent's proposals). The notes (a note, the marks of a loaded preset, the focused field's hint or
+  mistake, the bids form's text) keep their rows at the bottom after an empty row. The fields take
+  the rows the notes leave, and at least three of them, so the notes are cut from their end before
+  the focused field leaves the view. A line "↑ N more" above, and "↓ N more" below, each in a row of
+  its own and dim, counts the fields hidden there; a form that fits shows neither. The window is
+  worked out in each frame from the focus alone, centred on it as far as the ends allow, so the form
+  keeps no scroll offset; the widest window that fits with its lines is used, so the window shrinks
+  by a field where a line appears and the list can move by two fields in one step. With room for
+  fewer than three rows the focused field is shown alone, without the lines. At 80x24 the filters
+  form scrolls with a note and a mistake (two hidden), with a loaded preset's marks (three), and
+  the bids form scrolls only under a long note; nothing scrolls at 120x40.
 - A change of the field searches what is in memory, as a change of `--min-roi` does (ADR 0021):
   it changes no query. Settled in P11-13: the field is a part of `Params` and not of the query,
   which is what `Session::in_memory` compares; a test sees no request after the change.

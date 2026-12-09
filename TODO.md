@@ -2368,6 +2368,60 @@ the main view's white and yellow, with the keys in yellow. Tasks follow `docs/or
       low confidence not acted on (the test-only `footer_keys`, a second char count in
       `cut_spans`, small allocations per frame). The page's drawing of the default colour is
       inferred from Ratzilla mapping `Color::Reset` as for other text, not seen.
+- [x] P15-2 Forms that scroll where their fields do not fit (0035, 0033)
+      Depends on: P14-3. Areas: `src/tui/ui/forms.rs` (the layout of a form, the scroll, the
+      hidden-field lines), `src/tui/form.rs` if the form keeps an offset, `src/tui/ui/tests.rs`,
+      `README.md` (the forms), ADR 0035 and ADR 0033 (what they say of the 80x24 layout).
+      Model: Sonnet/medium.
+      Acceptance: tests that where a form's fields and notes do not fit, the fields scroll so the
+      focused one is always in view, moving by Tab, Up, Down and Shift-Tab, the first and the last
+      field included and wrapping from the last to the first; that the notes (a note, a mistake,
+      the marks of a loaded preset, the focused field's hint, the bids form's text) keep their
+      rows at the bottom; that a dim line says how many fields are hidden above and below where
+      some are, and nothing where all fit; that nothing scrolls at 120x40; that the empty row above
+      the notes and the focused field's full hint under the form are always shown again, as before
+      P11-13; the filters form and the bids form at 80x24 with a note and a mistake, and the
+      filters form at 80x24 with the marks of a loaded preset; the page's forms, which draw
+      through the same code; the Quick CI row; the page built with `trunk`.
+      Marks: full CI; user-run, in the terminal at 80x24: moving through the filters form, a
+      mistake, and loading an older preset. Decision: none (0035 and 0033 updated).
+      Chosen by the user on 2026-12-09: the fields scroll with the focused one kept in view, the
+      notes pinned at the bottom, a dim line where fields are hidden; P11-13's shorter notes undone
+      (the empty row and the full hint shown again); both forms, in the terminal and the page;
+      run after P14-3, which changes the same code. Plan: the wording of the hidden-field lines
+      (proposed "↑ 3 more" and "↓ 2 more"), whether they take a row of their own or share one, and
+      how few rows a form may have before it shows nothing but the focused field; the agent
+      proposes them.
+      Done 2026-12-09 (975c119). `draw` in `src/tui/ui/forms.rs` works out per frame which fields
+      are shown (`window`, from the focus alone; no offset kept in the form): the notes keep their
+      rows at the bottom after an empty row, the fields take the rows left, at least 3 (`LEAST`),
+      and the notes are cut from their end where even that does not fit; the window is centred on
+      the focused field as far as the ends allow, with "↑ N more" and "↓ N more" in dark gray on
+      rows of their own where fields are hidden. The focused field's full hint or mistake is under
+      the form again at every size, and the empty row always. Chosen by the user on 2026-12-09,
+      from the agent's proposals: the centred window, which moves on most steps and by two fields
+      where it loses a field to a hidden-field line, the lines' wording and rows, and the least of
+      3 rows. Observed in the render tests: at 80x24 the filters form with a note and a mistake
+      shows 16 of 18 fields and "↓ 2 more" with the focus at the top, "↑ 2 more" with it on the
+      last; with a loaded older preset's marks, 15 fields and "↓ 3 more"; the bids form with a
+      short note and a mistake fits; at 120x40 nothing scrolls. Observed in a unit test: for 1 to
+      20 fields in 1 to 24 rows, the focus is always shown. Inferred, not rendered: the fallback
+      below 3 rows, the focused field alone. Mutations, by hand: 8, all caught; the least of 3
+      rows by one test only. A doc comment that said the window moves by at most one field was
+      corrected by the orchestrator to two. Quick CI row on 3ae207f, run by the orchestrator with
+      `pipefail`: 968 library tests, 6 more than at P14-3, 1 ignored, plus 4 of the example; the
+      comment's correction rechecked with `cargo fmt --check` and clippy. `trunk build --release`
+      passed, run by the agent. Reviews: `/code-review low` found nothing; `/simplify` was not
+      run. Correction to the P11-13 and P14-3 records: from P15-2 on, the filters form at 80x24
+      with a note and a mistake scrolls, with 16 of its 18 fields shown, rather than fitting.
+      Not seen in a running terminal or the page: the user-run mark is open.
+      User-run, 2026-12-09, in the terminal, on the release build of a5a562f, at 80x24: moving
+      through the filters form, all 18 fields fit with the focused field's hint under them and the
+      empty row, since a mistake takes the hint's row and does not add one; the orchestrator's
+      steps had said wrongly that a mistake alone would make the form scroll. With a From of a
+      long name that does not exist, whose mistake takes two rows, the user reported that the
+      fields scroll. The pasted screen was of the form before Enter; the scrolled form was not
+      pasted. Not seen: the page.
 
 ### Phase 16: Extra costs of a haul
 
