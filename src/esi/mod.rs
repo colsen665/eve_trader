@@ -4,6 +4,7 @@
 #[cfg(any(target_arch = "wasm32", test))]
 mod browser_store;
 pub mod cache;
+pub mod contracts;
 pub mod error;
 mod limits;
 pub mod markets;
@@ -40,6 +41,16 @@ const DEFAULT_BASE_URL: &str = "https://esi.evetech.net";
 
 /// How long a response without an `Expires` header counts as current.
 const DEFAULT_LIFETIME: i64 = 60;
+
+/// The longest a response is kept that does not change before a time the caller gives, as a
+/// contract's items until the contract expires: a bound for a time from ESI that is far off, not a
+/// rule of the game.
+const LONGEST_KEPT: i64 = 90 * 24 * 3600;
+
+/// The most pages a listing is believed to have; a page that says more is an error. The Forge's
+/// orders were 419 pages in all, both sides together (ADR 0003), and its contracts 34 (P11-2), so
+/// this is about 24 times the larger; it bounds the requests a wrong count would start.
+pub const MOST_PAGES: u32 = 10_000;
 
 /// What the program tells ESI and CCP's static data server it is: its name and version, and the
 /// repository, which is where to reach the project (ADR 0017).
@@ -83,6 +94,10 @@ pub struct ClientStats {
 /// Receives the client's log lines.
 pub type LogSink = Arc<dyn Fn(String) + Send + Sync>;
 
+/// Is shown every response ESI sends, before it is read: the URL's path, the status, and the
+/// headers. A response from the cache is not shown.
+pub type ResponseSink = Arc<dyn Fn(&str, u16, &HeaderMap) + Send + Sync>;
+
 pub struct EsiConfig {
     pub base_url: String,
     pub timeout: Duration,
@@ -99,6 +114,8 @@ pub struct EsiConfig {
     /// How often a request is sent again after a server error or a dropped connection.
     pub retries: u32,
     pub log: Option<LogSink>,
+    /// For a program that looks at the headers, such as `examples/count_contracts.rs`.
+    pub on_response: Option<ResponseSink>,
 }
 
 impl Default for EsiConfig {
@@ -114,6 +131,7 @@ impl Default for EsiConfig {
             max_inflight: 4,
             retries: retry::MAX_RETRIES,
             log: None,
+            on_response: None,
         }
     }
 }
@@ -227,6 +245,13 @@ impl EsiClient {
         self.limits.error_limit(&route_of("GET", path))
     }
 
+    /// The errors that the last response on `path`'s route said are left in ESI's error window,
+    /// and when the window ends, while it has not ended. `None` when no response said, or the
+    /// window it said has ended: what it said is then no longer so.
+    pub fn errors_left_on(&self, path: &str) -> Option<(u32, crate::rt::time::Instant)> {
+        self.limits.errors_left(&route_of("GET", path))
+    }
+
     fn log(&self, line: String) {
         if let Some(sink) = &self.config.log {
             sink(line);
@@ -252,7 +277,7 @@ impl EsiClient {
         query: &[(&str, String)],
         freshness: Freshness,
     ) -> Result<T, EsiError> {
-        let entry = self.entry(&self.url(path, query)?, freshness).await?;
+        let entry = self.entry(&self.url(path, query)?, freshness, None).await?;
         Ok(serde_json::from_slice(&entry.body)?)
     }
 
@@ -271,7 +296,8 @@ impl EsiClient {
     }
 
     /// GET one page. ESI answers 404 past the last page, which is an empty page with a count of 0
-    /// for page 2 and later. For page 1 it is an error: the endpoint itself is missing.
+    /// for page 2 and later. For page 1 it is an error: the endpoint itself is missing. An empty
+    /// body does not read, and is an error as any body that does not.
     pub async fn page<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -279,22 +305,138 @@ impl EsiClient {
         number: u32,
         freshness: Freshness,
     ) -> Result<Page<T>, EsiError> {
+        self.page_kept(path, query, number, freshness, None).await
+    }
+
+    /// [`page`](Self::page) for a response that does not change before `until`, in unix seconds
+    /// of ESI's clock, as a contract's items until the contract expires (ADR 0030). The response
+    /// is stored with that time ([`Meta::keep_until`]), at most 90 days from now: until then it
+    /// answers from the cache whatever the freshness and `--expire` say, and is not pruned. A body
+    /// that does not deserialize is not kept so, and is asked for again once ESI's own expiry has
+    /// passed. Here an empty body, as a 204's, is an empty page with a count of 0, which for a
+    /// contract's items says the contract is gone, and a 404 on a later page is an error, not the
+    /// end of the pages.
+    pub(crate) async fn page_until<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        number: u32,
+        until: i64,
+    ) -> Result<Page<T>, EsiError> {
+        self.page_kept(path, &[], number, Freshness::Cached, Some(until))
+            .await
+    }
+
+    /// The page of [`page_until`](Self::page_until) from the cache alone, while it is kept there:
+    /// `None` when it would have to be asked for, or does not read. Nothing is asked of ESI.
+    pub(crate) async fn kept_page<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        number: u32,
+    ) -> Option<Page<T>> {
+        let url = self.url(path, &[("page", number.to_string())]).ok()?;
+        let entry = self.cache.as_ref()?.read(&cache::key_of(&url)).await?;
+        let now = unix_now();
+        if !entry.meta.keep_until.is_some_and(|until| now < until) {
+            return None;
+        }
+        let page = self.page_of(&url, entry, number, true).await.ok()?;
+        self.count(|stats| stats.cache_hits += 1);
+        Some(page)
+    }
+
+    async fn page_kept<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        number: u32,
+        freshness: Freshness,
+        until: Option<i64>,
+    ) -> Result<Page<T>, EsiError> {
         let mut query = query.to_vec();
         query.push(("page", number.to_string()));
-        match self.entry(&self.url(path, &query)?, freshness).await {
-            Ok(entry) => Ok(Page {
-                number,
-                items: serde_json::from_slice(&entry.body)?,
-                pages: entry.meta.pages.unwrap_or(1),
-                modified: entry.meta.modified,
-            }),
-            Err(error) if error.is_not_found() && number > 1 => Ok(Page {
+        let url = self.url(path, &query)?;
+        let entry = match self.entry(&url, freshness, until).await {
+            Ok(entry) => entry,
+            Err(error) if error.is_not_found() && number > 1 && until.is_none() => {
+                return Ok(Page {
+                    number,
+                    items: Vec::new(),
+                    pages: 0,
+                    modified: None,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        self.page_of(&url, entry, number, until.is_some()).await
+    }
+
+    /// The page a response holds. For one `kept` until a later time an empty body, as a 204's, is
+    /// an empty page with a count of 0. A count over [`MOST_PAGES`] or a body that does not read
+    /// is an error, and a response kept until a later time is then kept no longer.
+    async fn page_of<T: DeserializeOwned>(
+        &self,
+        url: &url::Url,
+        entry: Entry,
+        number: u32,
+        kept: bool,
+    ) -> Result<Page<T>, EsiError> {
+        if kept && entry.body.is_empty() {
+            return Ok(Page {
                 number,
                 items: Vec::new(),
                 pages: 0,
-                modified: None,
+                modified: entry.meta.modified,
+            });
+        }
+        let pages = entry.meta.pages.unwrap_or(1);
+        let read = match pages > MOST_PAGES {
+            true => Err(EsiError::TooManyPages {
+                pages: pages.into(),
             }),
-            Err(error) => Err(error),
+            false => serde_json::from_slice(&entry.body).map_err(EsiError::from),
+        };
+        match read {
+            Ok(items) => Ok(Page {
+                number,
+                items,
+                pages,
+                modified: entry.meta.modified,
+            }),
+            Err(error) => {
+                if entry.meta.keep_until.is_some() {
+                    self.unkeep(url, entry).await;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Stores a response kept until a later time again without that time, so that its own
+    /// expiry governs it.
+    async fn unkeep(&self, url: &url::Url, mut entry: Entry) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        entry.meta.keep_until = None;
+        if let Err(error) = cache.write(&cache::key_of(url), entry).await {
+            self.log(format!("[CACHE WRITE FAILED] {}: {error}", url.path()));
+        }
+    }
+
+    /// Pages 1 to `last` of `path`, stored by [`page_until`](Self::page_until), kept no longer:
+    /// they answer as any response until ESI's own expiry and are then asked for again.
+    pub(crate) async fn unkeep_pages(&self, path: &str, last: u32) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        for number in 1..=last {
+            let Ok(url) = self.url(path, &[("page", number.to_string())]) else {
+                continue;
+            };
+            let entry = cache.read(&cache::key_of(&url)).await;
+            if let Some(entry) = entry.filter(|entry| entry.meta.keep_until.is_some()) {
+                self.unkeep(&url, entry).await;
+            }
         }
     }
 
@@ -306,6 +448,24 @@ impl EsiClient {
         let key = cache::key_of(&self.url(path, &query).ok()?);
         let entry = self.cache.as_ref()?.read(&key).await?;
         entry.meta.pages
+    }
+
+    /// When the cached pages of a listing stop being current, in unix seconds: the earliest of
+    /// them, with the client's grace. `None` when its first page, or any page that the first
+    /// announced, is not cached. Nothing is asked of ESI.
+    pub async fn cached_until(&self, path: &str) -> Option<i64> {
+        let cache = self.cache.as_ref()?;
+        let grace = self.config.cache_grace.as_secs() as i64;
+        let read = |number: u32| async move {
+            let url = self.url(path, &[("page", number.to_string())]).ok()?;
+            cache.read(&cache::key_of(&url)).await
+        };
+        let first = read(1).await?;
+        let mut until = first.meta.expires;
+        for number in 2..=first.meta.pages.unwrap_or(1) {
+            until = until.min(read(number).await?.meta.expires);
+        }
+        Some(until + grace)
     }
 
     /// GET several pages of one endpoint in parallel, each reported as it arrives. The client's own
@@ -350,17 +510,33 @@ impl EsiClient {
         results
     }
 
-    /// The response for a URL, from the cache when it is current, else from ESI.
-    async fn entry(&self, url: &url::Url, freshness: Freshness) -> Result<Entry, EsiError> {
+    /// Whether a cached response answers without asking ESI: one kept until a later time does
+    /// until then, whatever `freshness` and `--expire` say.
+    fn answers_from_cache(&self, meta: &Meta, freshness: Freshness) -> bool {
+        let now = unix_now();
+        if meta.keep_until.is_some_and(|until| now < until) {
+            return true;
+        }
+        freshness == Freshness::Cached
+            && !self.config.expire
+            && now < meta.expires + self.config.cache_grace.as_secs() as i64
+    }
+
+    /// The response for a URL, from the cache when it answers, else from ESI. With `until`, a new
+    /// response is stored as kept until then ([`page_until`](Self::page_until)).
+    async fn entry(
+        &self,
+        url: &url::Url,
+        freshness: Freshness,
+        until: Option<i64>,
+    ) -> Result<Entry, EsiError> {
         let key = cache::key_of(url);
         let cached = match &self.cache {
             Some(cache) => cache.read(&key).await,
             None => None,
         };
         if let Some(entry) = &cached
-            && freshness == Freshness::Cached
-            && !self.config.expire
-            && unix_now() < entry.meta.expires + self.config.cache_grace.as_secs() as i64
+            && self.answers_from_cache(&entry.meta, freshness)
         {
             self.count(|stats| stats.cache_hits += 1);
             return Ok(cached.expect("checked above"));
@@ -368,7 +544,7 @@ impl EsiClient {
 
         let etag = cached.as_ref().and_then(|entry| entry.meta.etag.clone());
         let answer = self.send(Method::GET, url, None, etag.as_deref()).await;
-        let entry = match (answer, cached) {
+        let mut entry = match (answer, cached) {
             (Ok(Answer::Body(entry)), _) => entry,
             // The body is the cached one. Headers the 304 left out keep their cached value.
             (Ok(Answer::NotModified(meta)), Some(cached)) => Entry {
@@ -377,12 +553,17 @@ impl EsiClient {
                     modified: meta.modified.or(cached.meta.modified),
                     pages: meta.pages.or(cached.meta.pages),
                     expires: meta.expires,
+                    keep_until: None,
                 },
                 body: cached.body,
             },
             (Ok(Answer::NotModified(_)), None) => return Err(EsiError::UnexpectedNotModified),
             (Err(error), _) => return Err(error),
         };
+        let now = unix_now();
+        entry.meta.keep_until = until
+            .map(|until| until.min(now + LONGEST_KEPT))
+            .filter(|&until| until > now);
         // The body is in hand, so a cache that cannot take it costs the next run a fetch rather
         // than costing this one the result.
         if let Some(cache) = &self.cache
@@ -473,6 +654,9 @@ impl EsiClient {
             };
             let status = response.status();
             let headers = response.headers().clone();
+            if let Some(sink) = &self.config.on_response {
+                sink(url.path(), status.as_u16(), &headers);
+            }
             self.limits.record(&route, &headers);
             self.limits.count(&route, &headers);
             if let Some(used) = number(&headers, "x-ratelimit-used") {
@@ -482,7 +666,8 @@ impl EsiClient {
             let resets_in = number(&headers, "x-esi-error-limit-reset");
             if let (Some(remain), Some(reset)) = (errors_left, resets_in) {
                 // With no errors left, ESI answers everything with 420 until the window resets.
-                // A response that succeeded is kept, since its body is valid.
+                // What would be retried, a 420, a 429, or a server error, is the limit; any other
+                // response is the answer it is, as a body that succeeded or a 404.
                 if remain == 0 {
                     if self.limits.hold(reset) {
                         self.log(format!(
@@ -490,7 +675,10 @@ impl EsiClient {
                             reset + 1
                         ));
                     }
-                    if !status.is_success() && status != StatusCode::NOT_MODIFIED {
+                    let limited = status.as_u16() == 420
+                        || status == StatusCode::TOO_MANY_REQUESTS
+                        || status.is_server_error();
+                    if limited {
                         return Err(EsiError::RateLimit {
                             remain: 0,
                             reset: reset as u32,
@@ -655,7 +843,8 @@ fn meta(headers: &HeaderMap) -> Meta {
         etag: text(headers, "etag").map(str::to_string),
         modified: date(headers, "last-modified"),
         expires: now + lifetime,
-        pages: number(headers, "x-pages").map(|pages| pages as u32),
+        pages: number(headers, "x-pages").map(|pages| u32::try_from(pages).unwrap_or(u32::MAX)),
+        keep_until: None,
     }
 }
 

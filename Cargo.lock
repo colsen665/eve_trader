@@ -639,6 +639,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "unicode-width",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",

@@ -159,7 +159,8 @@ impl<'de> Deserialize<'de> for OrderRange {
     }
 }
 
-fn unix_seconds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+/// An RFC 3339 time, as ESI writes them, in unix seconds.
+pub(super) fn unix_seconds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
     struct TimeVisitor;
     impl Visitor<'_> for TimeVisitor {
         type Value = i64;
@@ -173,6 +174,16 @@ fn unix_seconds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Er
         }
     }
     deserializer.deserialize_str(TimeVisitor)
+}
+
+/// [`unix_seconds`] for a time that may be missing or `null`. One that is there and does not read
+/// is an error.
+pub(super) fn optional_unix_seconds<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i64>, D::Error> {
+    #[derive(Deserialize)]
+    struct Time(#[serde(deserialize_with = "unix_seconds")] i64);
+    Ok(Option::<Time>::deserialize(deserializer)?.map(|Time(time)| time))
 }
 
 #[cfg(test)]

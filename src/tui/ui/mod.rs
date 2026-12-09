@@ -24,6 +24,7 @@ use crate::deals::SortKey;
 use crate::deals::steady::BidFilter;
 use crate::esi::{Budget, ClientStats, ErrorLimit};
 use crate::format::{age, format_number, short};
+use crate::market::contracts::with_found;
 use crate::options::{Field, Settings};
 use crate::static_data::StaticData;
 use ratatui::Frame;
@@ -31,11 +32,11 @@ use ratatui::layout::{Constraint, Layout as Split, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
-use text::{cut, distinct, tail, wrap, wrap_parts};
+use text::{cut, distinct, pad_end, tail, width_of, wrap, wrap_parts};
 
 pub(super) const MIN_WIDTH: u16 = 80;
 
-/// The fifteen filters need this much, with room for a mistake under them.
+/// The seventeen filters need this much, with room for a mistake under them.
 pub(super) const MIN_HEIGHT: u16 = 24;
 
 /// What is drawn and is not part of the state.
@@ -112,6 +113,10 @@ fn results_screen(
     if !bids.is_empty() {
         head.push((cut(&format!("Bids: {bids}"), width), Style::new().cyan()));
     }
+    if let Some(text) = &app.background {
+        let text = with_found(text, app.found);
+        head.push((cut(&text, width), Style::new().cyan()));
+    }
     if let Some(line) = warning_line(results, width) {
         head.push((line, Style::new().red().bold()));
     }
@@ -168,8 +173,12 @@ fn places(settings: &Settings) -> String {
         true => ", with structures",
         false => "",
     };
+    let contracts = match settings.has(Field::Contracts) {
+        true => ", with contracts",
+        false => "",
+    };
     format!(
-        "{} ({}) to {} ({}), route {}{jumps}{structures}",
+        "{} ({}) to {} ({}), route {}{jumps}{structures}{contracts}",
         get(Field::From, "any"),
         get(Field::FromSecurity, "0.5.."),
         get(Field::To, "any"),

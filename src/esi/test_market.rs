@@ -33,6 +33,46 @@ pub(crate) struct State {
     /// Parts of the targets whose `Last-Modified` is 204 s before that of the others, as ESI's
     /// listings of one type were on 2026-12-02.
     pub older: Vec<&'static str>,
+    /// Public contracts with their region, each listed on page 1 of its region (ADR 0030).
+    pub contracts: Vec<(i32, serde_json::Value)>,
+    /// The items of each contract by its ID. A contract without them answers 404, as one that is
+    /// gone. As P11-2 saw, neither contract route sends `X-Ratelimit-*` headers.
+    pub items: std::collections::HashMap<i64, serde_json::Value>,
+    /// What the contract replies say of ESI's error limit: the errors left, and the seconds until
+    /// its window resets.
+    pub error_limit: (u32, u32),
+    /// How many seconds the contract listing is current by its `Expires`, against its `Date`.
+    /// `None` leaves both out, and the client takes its default.
+    pub listing_lifetime: Option<i64>,
+}
+
+/// A public item exchange at a station, in ESI's shape as P11-2 read it: issued at `issued` and
+/// expiring 30 days later, in unix seconds.
+pub(crate) fn contract_json(id: i64, station: i64, price: f64, issued: i64) -> serde_json::Value {
+    let time = |at: i64| {
+        chrono::DateTime::from_timestamp(at, 0)
+            .unwrap()
+            .to_rfc3339()
+    };
+    serde_json::json!({
+        "contract_id": id, "type": "item_exchange", "price": price, "volume": 1.0,
+        "start_location_id": station, "end_location_id": station, "for_corporation": false,
+        "date_issued": time(issued), "date_expired": time(issued + 30 * 86_400),
+        "issuer_id": 2_112_000_001, "issuer_corporation_id": 98_000_001, "title": "",
+    })
+}
+
+/// Items of a contract, each given: a type and a quantity.
+pub(crate) fn items_json(items: &[(i32, i64)]) -> serde_json::Value {
+    let items: Vec<_> = items
+        .iter()
+        .enumerate()
+        .map(|(record, &(type_id, quantity))| {
+            serde_json::json!({"record_id": record, "type_id": type_id, "quantity": quantity,
+                "is_included": true, "item_id": record})
+        })
+        .collect();
+    serde_json::json!(items)
 }
 
 /// What ESI answered during its downtime on 2026-12-02, measured by the user: a 502 for `/status/`
@@ -116,6 +156,10 @@ impl TestMarket {
             down: Vec::new(),
             down_delay: Duration::ZERO,
             older: Vec::new(),
+            contracts: Vec::new(),
+            items: std::collections::HashMap::new(),
+            error_limit: (100, 55),
+            listing_lifetime: None,
         }));
         let shared = state.clone();
         let server = Server::start(move |request| answer(&shared.lock().unwrap(), request)).await;
@@ -154,6 +198,38 @@ fn answer(state: &State, request: &Request) -> Reply {
         return Reply::new(400, "refused")
             .header("x-ratelimit-used", 5)
             .delay(delay);
+    }
+    if let Some(rest) = target.strip_prefix("/contracts/public/items/") {
+        let id: i64 = rest.split('/').next().unwrap().parse().unwrap();
+        return match state.items.get(&id) {
+            Some(items) => Reply::new(200, items.to_string()).header("x-pages", 1),
+            None => Reply::new(404, r#"{"error":"Contract not found!"}"#),
+        }
+        .header("x-esi-error-limit-remain", state.error_limit.0)
+        .header("x-esi-error-limit-reset", state.error_limit.1)
+        .delay(delay);
+    }
+    if let Some(rest) = target.strip_prefix("/contracts/public/") {
+        let region: i32 = rest.split('/').next().unwrap().parse().unwrap();
+        let listed: Vec<_> = state
+            .contracts
+            .iter()
+            .filter(|(of, _)| *of == region && request.page() == 1)
+            .map(|(_, contract)| contract.clone())
+            .collect();
+        let mut reply = Reply::new(200, serde_json::json!(listed).to_string())
+            .header("x-pages", 1)
+            .header("x-esi-error-limit-remain", 100)
+            .header("x-esi-error-limit-reset", 55)
+            .delay(delay);
+        if let Some(lifetime) = state.listing_lifetime {
+            let at = |seconds: i64| {
+                let time = chrono::Utc::now() + chrono::Duration::seconds(seconds);
+                time.to_rfc2822().replace("+0000", "GMT")
+            };
+            reply = reply.header("date", at(0)).header("expires", at(lifetime));
+        }
+        return reply;
     }
     let reply = if target.starts_with("/universe/names") {
         let ids: Vec<i64> = serde_json::from_str(&request.body).unwrap();

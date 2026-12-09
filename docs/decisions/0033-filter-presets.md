@@ -7,15 +7,17 @@
   the rest
 
 ## Context
-The filters form (`f`) has 15 fields: the places, the three securities, the cargo, the budget, the
+The filters form (`f`) has 17 fields: the places, the three securities, the cargo, the budget, the
 collateral, the extra cost and the extra cost per jump, the maximum jumps, the minimum profit and
-ROI, the accounting, and the structures. It had 13 when this was decided; ADR 0034 added the two
-extra costs on 2026-12-08. The view keeps the last values used (`settings.json`), but going between
-a few searches the user runs often, such as one ship's hold and budget from one hub and another's
-from another, means typing them again each time.
+ROI, the accounting, the structures, the contracts, and the contract count. It had 13 when this was
+decided; ADR 0034 added the two extra costs on 2026-12-08, ADR 0030's `--contracts` made it 16, and
+its `--contract-scan-count` (P11-10) made it 17. The view keeps
+the last values used (`settings.json`), but going between a few searches the user runs often, such
+as one ship's hold and budget from one hub and another's from another, means typing them again each
+time.
 
 ## Decision
-- A preset is a name and the values of the filters form's 15 fields as typed, an empty field
+- A preset is a name and the values of the filters form's 17 fields as typed, an empty field
   included, so that loading it gives the same form. The bids form (`v`) is not part of it and keeps
   its values when a preset is loaded. Chosen by the user.
 - In the filters form, Ctrl-S asks for a name and saves the fields as they are typed; Ctrl-O opens
@@ -37,9 +39,9 @@ from another, means typing them again each time.
 - The presets are kept in `presets.json` beside `settings.json`, through the same store, by name,
   in the order saved (plan). A damaged file is not used and is said, as for the favorites (plan).
   Settled in P14-1: `{"presets": [{"name": ..., "fields": {...}}]}`, each field under its option's
-  name without the dashes, a text field as the typed string and `structures` as a boolean. An entry
-  without a name or repeating one is left out, and a value of the wrong type is left out of its
-  preset, each said.
+  name without the dashes, a text field as the typed string and the flags, `structures` and
+  `contracts`, as booleans (the contract count is text, under `contract-scan-count`). An entry without a name or repeating one is left out, and a value of
+  the wrong type is left out of its preset, each said.
 - `--preset` takes the saved settings, puts the preset's fields over them (an empty field or a
   flag that is off is the default, not the saved value), and puts the options given over that.
   `--report` has no saved settings, so the preset is over the defaults. With `--scan-stats`,

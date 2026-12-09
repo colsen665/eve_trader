@@ -3,7 +3,8 @@
 - Status: Accepted
 - Date: 2026-12-01
 - Chosen by: user for the key, the lines, `c`, and the price check; plan for the rest, confirmed by the
-  user on review, which deals are exported included
+  user on review, which deals are exported included; on 2026-12-08, the user for no window for a deal
+  of contracts alone (ADR 0030) and for replacing the characters that reorder text
 
 ## Context
 Buying a mixed cargo by hand takes one order per item, and a cargo can have dozens. The game's multibuy
@@ -24,9 +25,14 @@ window imports pasted lines of an item and an amount, separated by a tab. It ign
   tab is drawn as spaces there, so only `c` gives tabs.
 - A name that does not fit is cut in the window, differently from any other, and a line says how many
   are. Names and figures are drawn apart, so a name cannot reach into the figures.
-- A control character in a name becomes U+FFFD, in the window and in what is sent. No name in the
-  static data has one.
+- A control character in a name becomes U+FFFD, in the window and in what is sent, and so does a
+  character that reorders text (U+200E-200F, U+202A-202E, U+2066-2069, U+061C), by `printable`
+  since P11-4. No name in the static data has one.
 - It closes as the other popups do, on every key that does not scroll or send: Esc, `e`, and `q` too.
+- A deal of contracts alone opens no window, and a line says that multibuy cannot buy a contract and
+  that the details list it; a mixed deal exports its market lines and says how many contracts were
+  left out (ADR 0030). `c` never sends an empty clipboard sequence, which most terminals take as
+  clearing the clipboard.
 - A deal that a re-check found gone or left out by the filters is not exported, and a line says why. A
   re-check that fetched nothing leaves a deal as the one before it found it, here as in the list and
   the details (0021).

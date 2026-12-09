@@ -250,3 +250,163 @@ fn a_deal_that_was_found_not_to_be_there_is_refused_and_no_other() {
         assert_eq!(refusal(&row), why, "{state:?}");
     }
 }
+
+/// The three items of [`three`], and a contract with items of its own.
+fn three_and_a_contract() -> Row {
+    let mut row = three();
+    let with = crate::tui::test_support::with_contract();
+    row.deal.lots = with.deal.lots;
+    row.lot_items = with.lot_items;
+    row
+}
+
+/// The screen as one text per row.
+fn rows(app: &App) -> Vec<String> {
+    let (statics, stats) = (StaticData::default(), ClientStats::default());
+    let info = ui::Info {
+        statics: &statics,
+        stats: &stats,
+        orders_budget: None,
+        orders_error_limit: ErrorLimit::Unanswered,
+        now: NOW,
+        page: false,
+    };
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    terminal
+        .draw(|frame| {
+            ui::draw(frame, app, &info);
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    let row = |y| -> String {
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect()
+    };
+    (0..buffer.area.height).map(row).collect()
+}
+
+#[test]
+fn a_contract_is_left_out_of_the_lines_and_the_window_and_c_say_so() {
+    let row = three_and_a_contract();
+    // Neither its items nor its number are among the lines.
+    assert_eq!(text(&row), THREE);
+    assert_eq!(left_out(&three()), None);
+    let one = "1 contract is left out: multibuy cannot buy one. The details list it";
+    assert_eq!(left_out(&row).as_deref(), Some(one));
+    let mut two = row.clone();
+    two.deal.lots.push(two.deal.lots[0].clone());
+    let both = "2 contracts are left out: multibuy cannot buy one. The details list them";
+    assert_eq!(left_out(&two).as_deref(), Some(both));
+
+    let mut view = view_of(row);
+    let flat = |rows: Vec<String>| {
+        rows.join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    // The window says it before anything is sent.
+    let before = flat(rows(&view));
+    assert!(before.contains(one), "{before}");
+    let mut out = Vec::new();
+    send(&mut out, &mut view);
+    assert_eq!(clipboard(&out), [THREE]);
+    let sent = "Sent 3 lines to the clipboard through the terminal, which may block it";
+    let said = match &view.overlay {
+        Overlay::Order(Some((text, false))) => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(said, format!("{sent}. {one}"));
+    let after = flat(rows(&view));
+    assert!(after.contains(&said), "{after}");
+}
+
+#[test]
+fn the_window_keeps_its_lines_where_they_are_when_c_says_what_it_left_out() {
+    let mut view = view_of(three_and_a_contract());
+    let at = |rows: &[String], part: &str| rows.iter().position(|row| row.contains(part));
+    let before = rows(&view);
+    send(&mut Vec::new(), &mut view);
+    let after = rows(&view);
+    for part in ["First \"Quoted\" Item", "Zeta 5", "Order, cost"] {
+        assert!(at(&before, part).is_some(), "{part}");
+        assert_eq!(at(&before, part), at(&after, part), "{part}");
+    }
+    // What is said starts on the row of the note it replaces, so nothing moves.
+    let (note, sent) = (
+        at(&before, "1 contract is left out"),
+        at(&after, "Sent 3 lines"),
+    );
+    assert!(note.is_some());
+    assert_eq!(note, sent);
+}
+
+#[test]
+fn a_failed_copy_with_a_contract_says_only_what_failed() {
+    let mut view = view_of(three_and_a_contract());
+    send(&mut Broken { takes: false }, &mut view);
+    let said = "The terminal could not be written to: no terminal".to_string();
+    assert_eq!(view.overlay, Overlay::Order(Some((said, true))));
+}
+
+/// A deal of one contract and no market goods.
+fn only_a_contract() -> Row {
+    let mut row = crate::tui::test_support::with_contract();
+    row.deal.lines.clear();
+    row.items.clear();
+    row.deal.cost = row.deal.lots[0].price;
+    row
+}
+
+#[test]
+fn a_deal_of_only_contracts_has_no_order_window_and_says_the_details_list_them() {
+    let mut view = app(1);
+    view.results.as_mut().unwrap().rows[0] = only_a_contract();
+    view.on_key(letter('e'));
+    assert_eq!(view.overlay, Overlay::None);
+    let said = "Not exported: the deal has only contracts, which multibuy cannot buy. The details list them";
+    assert_eq!(view.status, Some((said.to_string(), true)));
+    // A deal with goods as well opens, as it did.
+    let mut view = app(1);
+    view.results.as_mut().unwrap().rows[0] = three_and_a_contract();
+    view.on_key(letter('e'));
+    assert_eq!(view.overlay, Overlay::Order(None));
+}
+
+#[test]
+fn c_never_sends_an_empty_clipboard_sequence() {
+    let mut view = app(1);
+    view.results.as_mut().unwrap().rows[0] = only_a_contract();
+    view.overlay = Overlay::Order(None);
+    let mut out = Vec::new();
+    send(&mut out, &mut view);
+    assert_eq!(out, b"");
+    let said = match &view.overlay {
+        Overlay::Order(Some((text, true))) => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(said.contains("only contracts"), "{said}");
+    assert!(!said.contains("Sent"), "{said}");
+}
+
+#[test]
+fn the_window_names_the_cost_of_its_lines_and_not_the_contracts_price() {
+    let mut row = three_and_a_contract();
+    // As a search sets it: the goods' cost and the price of every contract bought whole.
+    let goods: f64 = row.deal.lines.iter().map(|line| line.cost).sum();
+    row.deal.cost = goods + row.deal.lots[0].price;
+    assert_eq!((goods, row.deal.cost), (24e6, 174e6));
+    let view = view_of(row);
+    let shown = rows(&view).join("\n");
+    assert!(shown.contains("Order, cost 24,000,000.00 ISK"), "{shown}");
+    assert!(!shown.contains("174,000,000.00"), "{shown}");
+}
+
+#[test]
+fn a_deal_with_neither_goods_nor_contracts_is_not_refused_for_having_only_contracts() {
+    let mut row = only_a_contract();
+    assert_eq!(refusal(&row), Some(ONLY_CONTRACTS));
+    row.deal.lots.clear();
+    assert_eq!(refusal(&row), None);
+}

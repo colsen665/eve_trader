@@ -1,8 +1,9 @@
 //! The orders of a scan, grouped by type.
 
+use crate::esi::contracts::{Contract, ContractItem};
 use crate::esi::markets::{MarketOrder, Side};
 use crate::static_data::StaticData;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// One side of one region's orders, as downloaded.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,7 +42,22 @@ pub struct Snapshot {
     pub as_of: BTreeMap<(i32, Side), i64>,
     /// When ESI took the orders of a type that a re-check fetched apart from its book.
     pub rechecked: BTreeMap<(i32, Side, i32), i64>,
+    /// Open item exchanges whose items are known, by start location, in order of ID (ADR 0030).
+    pub contracts: BTreeMap<i64, Vec<OpenContract>>,
+    /// When ESI took each region's contracts.
+    pub contracts_as_of: BTreeMap<i32, i64>,
     pub left_out: LeftOut,
+}
+
+/// A public item exchange that anyone can accept and that asks for nothing, with its items (ADR
+/// 0030).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenContract {
+    pub contract: Contract,
+    /// The system of its start location.
+    pub system: i32,
+    /// What it gives.
+    pub items: Vec<ContractItem>,
 }
 
 /// How many orders were left out, and why.
@@ -53,6 +69,8 @@ pub struct LeftOut {
     /// the static data.
     pub unknown_types: BTreeSet<i32>,
     pub of_unknown_types: usize,
+    /// Contracts that ask for items in return, known only from their items (ADR 0030).
+    pub contracts_asking: usize,
 }
 
 impl Snapshot {
@@ -188,6 +206,74 @@ impl Snapshot {
         if let Some(as_of) = book.as_of {
             self.as_of.insert(key, as_of);
         }
+    }
+
+    /// The system of every player structure with orders. ESI gives a contract's start location
+    /// without its system, and a structure's system is not known without a login otherwise.
+    pub fn structure_systems(&self) -> HashMap<i64, i32> {
+        let orders = self.sells.values().chain(self.buys.values()).flatten();
+        orders
+            .filter(|order| order.in_structure())
+            .map(|order| (order.location_id, order.system_id))
+            .collect()
+    }
+
+    /// Adds contracts with their items, each at the system of its start location. Only an item
+    /// exchange that anyone can accept is taken, and not one that asks for any item in return,
+    /// which is counted. A contract already here is not added again.
+    pub fn add_contracts(&mut self, contracts: impl IntoIterator<Item = OpenContract>) {
+        let mut added = BTreeSet::new();
+        for open in contracts {
+            let contract = &open.contract;
+            let Some(location) = contract.start_location_id else {
+                continue;
+            };
+            if !contract.is_open_item_exchange() {
+                continue;
+            }
+            if open.items.iter().any(|item| !item.is_included) {
+                self.left_out.contracts_asking += 1;
+                continue;
+            }
+            self.contracts.entry(location).or_default().push(open);
+            added.insert(location);
+        }
+        // Sorted once, as an insert into the middle of each list would move it whole; the sort
+        // is stable, so of two with one ID the one here first is kept.
+        for location in added {
+            let here = self.contracts.get_mut(&location).expect("added here");
+            here.sort_by_key(|held| held.contract.contract_id);
+            here.dedup_by_key(|held| held.contract.contract_id);
+        }
+    }
+
+    /// Leaves out the contracts at `location` that a new listing of their region no longer has,
+    /// as a re-check does (ADR 0030). A listing with a page that failed changes nothing, and says
+    /// why.
+    pub fn keep_listed(
+        &mut self,
+        listing: &crate::market::contracts::RegionContracts,
+        location: i64,
+    ) -> Result<(), String> {
+        if let Some((_, error)) = listing.failed.first() {
+            return Err(format!(
+                "The contracts of region {} could not be listed again: {error}",
+                listing.region
+            ));
+        }
+        let ids: HashSet<i64> = listing.contracts.iter().map(|c| c.contract_id).collect();
+        if let Some(here) = self.contracts.get_mut(&location) {
+            here.retain(|open| ids.contains(&open.contract.contract_id));
+        }
+        if let Some(as_of) = listing.as_of {
+            self.contracts_as_of.insert(listing.region, as_of);
+        }
+        Ok(())
+    }
+
+    /// How many contracts are here.
+    pub fn contract_count(&self) -> usize {
+        self.contracts.values().map(Vec::len).sum()
     }
 
     /// When ESI took the orders of a type in one book.

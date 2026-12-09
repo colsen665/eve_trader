@@ -1,11 +1,16 @@
 //! The details of the selected deal.
 
 use super::*;
-use crate::deals::change::{Change, Figures};
+use crate::deals::change::{Change, Figures, LotChange, LotFigures, LotItemFigures};
+use crate::deals::{LotItem, LotUse};
 use crate::favorites::Favorite;
+use crate::report::{lot_head, lot_item_entry, lot_item_label};
 use crate::tui::row::Checked;
+use std::collections::{BTreeMap, BTreeSet};
 
 const COLUMNS: [&str; 5] = ["units", "buy up to", "sell down to", "profit", "m3"];
+/// The columns of a contract's items. Then come the flags and what is done with the item.
+const LOT_COLUMNS: [&str; 4] = ["units", "carried", "sells for", "m3"];
 
 /// Draws the details and returns how many rows they have and how many are on screen.
 pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App, now: i64) -> (usize, usize) {
@@ -132,8 +137,11 @@ pub(super) fn lines(row: &Row, width: usize, now: i64) -> Vec<Styled> {
         let text = format!("Flags {}: {}", deal.flags.letters(), flag_text(row));
         add(text, 2, Style::new().yellow());
     }
-    add(String::new(), 0, plain);
-    lines.extend(items(row, width));
+    if !deal.lines.is_empty() {
+        add(String::new(), 0, plain);
+        lines.extend(items(row, width));
+    }
+    lines.extend(lots(row, width, now));
     lines.extend(route(row, width));
     if !row.others.is_empty() {
         lines.push((String::new(), plain));
@@ -235,34 +243,68 @@ fn flag_text(row: &Row) -> String {
     .join(", ")
 }
 
-/// The items, one row each where the width allows it. Where it does not, each name has rows of its
-/// own above its figures, so that no name is cut.
-fn items(row: &Row, width: usize) -> Vec<Styled> {
-    let figures: Vec<[String; 5]> = row
-        .deal
-        .lines
+/// One row of a table of items: the name, the figures, and the last column's text.
+struct Entry {
+    name: String,
+    cells: Vec<String>,
+    tail: String,
+    style: Style,
+}
+
+/// A table of items, one row each where the width allows it. Where it does not, each name has rows
+/// of its own above its figures, so that no name is cut. `head` is the title of the names' column,
+/// `columns` those of the figures, and the last column, `tail`, has a title and a text for each.
+fn grid(
+    head: String,
+    columns: &[&str],
+    tail_head: &str,
+    entries: &[Entry],
+    width: usize,
+) -> Vec<Styled> {
+    let widths: Vec<usize> = columns
         .iter()
-        .map(|line| {
-            [
-                format_number(line.units as f64, 0),
-                format_number(line.highest_ask, 2),
-                format_number(line.lowest_bid, 2),
-                short(line.profit),
-                format_number(line.volume, 1),
-            ]
+        .enumerate()
+        .map(|(column, title)| {
+            let widest = entries.iter().map(|it| width_of(&it.cells[column]));
+            widest.max().unwrap_or(0).max(title.len())
         })
         .collect();
-    let widths: [usize; 5] = std::array::from_fn(|column| {
-        let widest = figures.iter().map(|row| row[column].chars().count()).max();
-        widest.unwrap_or(0).max(COLUMNS[column].len())
-    });
-    let cells = |cells: &[String; 5], flags: &str| {
+    let tail_width = entries.iter().map(|it| width_of(&it.tail)).max();
+    let tail_width = tail_width.unwrap_or(0).max(tail_head.len());
+    let cells = |cells: &[String], tail: &str| {
         let mut text = String::new();
-        for (cell, width) in cells.iter().zip(widths) {
+        for (cell, width) in cells.iter().zip(&widths) {
             text.push_str(&format!(" {cell:>width$}"));
         }
-        format!("{text} {flags:<5}")
+        format!("{text} {tail:<tail_width$}")
     };
+    let name = entries.iter().map(|it| width_of(&it.name)).max();
+    let name = name.unwrap_or(0).max(width_of(&head));
+    let figures: usize = widths.iter().map(|width| width + 1).sum();
+    let together = name + figures + 1 + tail_width <= width;
+    let titles: Vec<String> = columns.iter().map(|title| title.to_string()).collect();
+    let heads = cells(&titles, tail_head);
+    let title = match together {
+        true => format!("{}{heads}", pad_end(&head, name)),
+        false => format!(" {heads}"),
+    };
+    let mut lines = vec![(title, Style::new().bold())];
+    for entry in entries {
+        let figures = cells(&entry.cells, &entry.tail);
+        if together {
+            let name = pad_end(&entry.name, name);
+            lines.push((format!("{name}{figures}"), entry.style));
+        } else {
+            let rows = wrap(&entry.name, width, 4);
+            lines.extend(rows.into_iter().map(|row| (row, entry.style)));
+            lines.push((format!(" {figures}"), entry.style));
+        }
+    }
+    lines
+}
+
+/// The items, one row each where the width allows it.
+fn items(row: &Row, width: usize) -> Vec<Styled> {
     // A column for the mark of an item of interest, where the deal has one.
     let marks = !row.of_interest.is_empty();
     let mark = |type_id: i32| match (marks, row.of_interest.contains(&type_id)) {
@@ -270,30 +312,87 @@ fn items(row: &Row, width: usize) -> Vec<Styled> {
         (true, true) => "i ",
         (true, false) => "  ",
     };
-    let name = row.items.iter().map(|name| name.chars().count()).max();
-    let name = name.unwrap_or(0).max("item".len()) + mark(0).len();
-    let together = name + widths.iter().map(|width| width + 1).sum::<usize>() + 6 <= width;
-    let heads = cells(&COLUMNS.map(str::to_string), "flags");
-    let title = match together {
-        true => format!("{:<name$}{heads}", format!("{}item", mark(0))),
-        false => format!(" {heads}"),
+    let entries: Vec<Entry> = row
+        .items
+        .iter()
+        .zip(&row.deal.lines)
+        .map(|(item, line)| Entry {
+            name: format!("{}{item}", mark(line.type_id)),
+            cells: vec![
+                format_number(line.units as f64, 0),
+                format_number(line.highest_ask, 2),
+                format_number(line.lowest_bid, 2),
+                short(line.profit),
+                format_number(line.volume, 1),
+            ],
+            tail: line.flags.letters(),
+            style: match line.flags.any() {
+                true => Style::new().yellow(),
+                false => Style::new(),
+            },
+        })
+        .collect();
+    let head = format!("{}item", mark(0));
+    grid(head, &COLUMNS, "flags", &entries, width)
+}
+
+/// The colour of a contract's item by what is done with it: green for those needed for the viable
+/// volume, cyan for the other carried ones, and dimmed for those left behind.
+fn lot_style(item: &LotItem) -> Style {
+    match item.usage() {
+        LotUse::Needed => Style::new().green(),
+        LotUse::Carried => Style::new().cyan(),
+        LotUse::Left => Style::new().dark_gray(),
+    }
+}
+
+/// The contracts of the deal, each after an empty row: what it is, its two volumes, and every item
+/// in order of sale value per m3. Text of the contract that ESI gives is made printable.
+fn lots(row: &Row, width: usize, now: i64) -> Vec<Styled> {
+    let (plain, bold) = (Style::new(), Style::new().bold());
+    let mut lines: Vec<Styled> = Vec::new();
+    let add = |lines: &mut Vec<Styled>, text: String, style: Style| {
+        let rows = wrap(&text, width, 2);
+        lines.extend(rows.into_iter().map(|row| (row, style)));
     };
-    let mut lines = vec![(title, Style::new().bold())];
-    for ((item, line), figures) in row.items.iter().zip(&row.deal.lines).zip(&figures) {
-        let letters = line.flags.letters();
-        let style = match line.flags.any() {
-            true => Style::new().yellow(),
-            false => Style::new(),
-        };
-        let figures = cells(figures, &letters);
-        let item = format!("{}{item}", mark(line.type_id));
-        if together {
-            lines.push((format!("{item:<name$}{figures}"), style));
-        } else {
-            let rows = wrap(&item, width, 4);
-            lines.extend(rows.into_iter().map(|row| (row, style)));
-            lines.push((format!(" {figures}"), style));
-        }
+    for (lot, names) in row.deal.lots.iter().zip(&row.lot_items) {
+        lines.push((String::new(), plain));
+        add(&mut lines, lot_head(lot, now), bold);
+        let text = format!(
+            "{} m3 pays its price and the minimum profit, {} m3 in all",
+            format_number(lot.viable, 1),
+            format_number(lot.total_volume, 1)
+        );
+        add(&mut lines, text, plain);
+        let text = format!(
+            "Carries {} m3, which sells for {}, profit {} after its price",
+            format_number(lot.volume, 1),
+            short(lot.sale),
+            short(lot.profit)
+        );
+        add(&mut lines, text, plain);
+        let entries: Vec<Entry> = lot
+            .items
+            .iter()
+            .zip(names)
+            .map(|(item, name)| {
+                let flags = item.flags.letters();
+                Entry {
+                    name: lot_item_entry(name, item),
+                    cells: vec![
+                        format_number(item.units as f64, 0),
+                        format_number(item.carried as f64, 0),
+                        short(item.sale),
+                        item.carried_volume()
+                            .map_or("?".to_string(), |each| format_number(each, 1)),
+                    ],
+                    tail: format!("{flags:<5} {}", item.usage_text()),
+                    style: lot_style(item),
+                }
+            })
+            .collect();
+        let head = "item".to_string();
+        lines.extend(grid(head, &LOT_COLUMNS, "flags use", &entries, width));
     }
     lines
 }
@@ -402,7 +501,8 @@ fn findings(checked: &Checked, when: &str) -> Vec<Styled> {
             totals(&without.totals)
         );
         entries.push((text, Style::new().yellow()));
-        if checked.state == State::Filtered && !checked.changes.is_empty() {
+        let changed = !checked.changes.is_empty() || !checked.lots.is_empty();
+        if checked.state == State::Filtered && changed {
             let text = "What changed in its items, only without your filters:";
             entries.push((text.to_string(), Style::new().yellow()));
         }
@@ -410,10 +510,72 @@ fn findings(checked: &Checked, when: &str) -> Vec<Styled> {
     for (name, change) in &checked.changes {
         entries.push((format!("{name}: {}", change_text(change)), Style::new()));
     }
+    for lot in &checked.lots {
+        let text = lot_change_text(lot, &checked.lot_names);
+        entries.push((
+            format!("Contract {}: {text}", lot.contract_id),
+            Style::new(),
+        ));
+    }
     for problem in &checked.problems {
         entries.push((format!("! {problem}"), Style::new().red()));
     }
     entries
+}
+
+/// What changed in a contract: that it came or went, or its profit and the units carried of each
+/// item, or that they sell to other orders.
+fn lot_change_text(change: &LotChange, names: &BTreeMap<i32, String>) -> String {
+    let label = |item: &LotItemFigures| {
+        let name = names.get(&item.type_id).map_or("?", String::as_str);
+        lot_item_label(name, item.blueprint_copy)
+    };
+    let carried = |figures: &LotFigures| {
+        let carried = figures.items.iter().filter(|item| item.carried > 0);
+        let each: Vec<String> = carried
+            .map(|item| format!("{} {}", label(item), format_number(item.carried as f64, 0)))
+            .collect();
+        match each.is_empty() {
+            true => "nothing".to_string(),
+            false => each.join(", "),
+        }
+    };
+    let (before, after) = match (&change.before, &change.after) {
+        (Some(before), None) => {
+            let (profit, what) = (short(before.profit), carried(before));
+            return format!("no longer in the deal, was profit {profit}, carrying {what}");
+        }
+        (None, Some(after)) => {
+            let (profit, what) = (short(after.profit), carried(after));
+            return format!("new, profit {profit}, carrying {what}");
+        }
+        (Some(before), Some(after)) => (before, after),
+        (None, None) => return String::new(),
+    };
+    let mut parts = Vec::new();
+    if short(before.profit) != short(after.profit) {
+        let (was, now) = (short(before.profit), short(after.profit));
+        parts.push(format!("profit {was} to {now}"));
+    }
+    let key = |item: &LotItemFigures| (item.type_id, item.blueprint_copy);
+    let kinds: BTreeSet<_> = before.items.iter().chain(&after.items).map(key).collect();
+    for kind in kinds {
+        let was = before.items.iter().find(|it| key(it) == kind);
+        let now = after.items.iter().find(|it| key(it) == kind);
+        let units = |item: Option<&LotItemFigures>| item.map_or(0, |it| it.carried);
+        let item = now.or(was).expect("one side has the kind");
+        if units(was) != units(now) {
+            let (was, now) = (units(was) as f64, units(now) as f64);
+            let (was, now) = (format_number(was, 0), format_number(now, 0));
+            parts.push(format!("{} units {was} to {now}", label(item)));
+        } else if was != now {
+            parts.push(format!("{} sells to other orders", label(item)));
+        }
+    }
+    match parts.is_empty() {
+        true => "by less than is shown".to_string(),
+        false => parts.join(", "),
+    }
 }
 
 fn change_text(change: &Change) -> String {

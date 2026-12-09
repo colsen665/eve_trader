@@ -20,8 +20,11 @@ fn text(preset: &Preset, field: Field) -> Option<&str> {
 }
 
 #[test]
-fn a_preset_has_the_forms_fifteen_fields_and_no_others() {
-    assert_eq!(FIELDS.len(), 15);
+fn a_preset_has_the_forms_seventeen_fields_and_no_others() {
+    assert_eq!(FIELDS.len(), 17);
+    // The count of contracts is the last, after the contracts flag (ADR 0030).
+    assert_eq!(FIELDS[16], Field::ContractScanCount);
+    assert_eq!(FIELDS[15], Field::Contracts);
     // The extra costs follow the collateral (ADR 0034).
     let at = |field| FIELDS.iter().position(|it| *it == field);
     let collateral = at(Field::Collateral).unwrap();
@@ -70,6 +73,46 @@ fn presets_read_back_by_name_in_the_order_saved() {
     assert_eq!(text(empty, Field::Budget), Some(""));
     assert_eq!(empty.value(Field::Cargo), None);
     assert_eq!(empty.value(Field::Structures), Some(&Value::Flag(false)));
+}
+
+#[test]
+fn the_contract_scan_count_round_trips_in_a_preset_and_an_older_preset_without_it_keeps_the_forms()
+{
+    let store = MemoryTextStore::default();
+    let mut presets = Presets::default();
+    let mut values: Vec<(Field, Value)> = vec![(Field::Cargo, Value::Text("60k".into()))];
+    values.push((Field::ContractScanCount, Value::Text("1234".into())));
+    presets.put(Preset::new("new", values));
+    presets.put(Preset::new(
+        "blank",
+        [(Field::ContractScanCount, Value::Text(String::new()))],
+    ));
+    save_to(&store, &presets).unwrap();
+    let file = store.get("presets.json").unwrap().unwrap();
+    assert!(file.contains("\"contract-scan-count\": \"1234\""), "{file}");
+    let read = load_from(&store);
+    assert_eq!((&read.presets, &read.note), (&presets, &None));
+    let new = read.presets.named("new").unwrap();
+    assert_eq!(text(new, Field::ContractScanCount), Some("1234"));
+    // An older file has no such key: the preset lacks the field, with no note.
+    store
+        .set(
+            "presets.json",
+            r#"{"presets": [{"name": "old", "fields": {"cargo": "60k", "contracts": true}}]}"#,
+        )
+        .unwrap();
+    let read = load_from(&store);
+    assert_eq!(read.note, None);
+    let old = read.presets.named("old").unwrap();
+    assert_eq!(old.value(Field::ContractScanCount), None);
+    // Over saved settings that have a count, the older preset leaves it; one that has it, even
+    // empty, replaces it (an empty field is the default).
+    let mut saved = Settings::default();
+    saved.set(Field::ContractScanCount, Some("77"));
+    assert_eq!(old.over(&saved).get(Field::ContractScanCount), Some("77"));
+    assert_eq!(new.over(&saved).get(Field::ContractScanCount), Some("1234"));
+    let blank = presets.named("blank").unwrap();
+    assert_eq!(blank.over(&saved).get(Field::ContractScanCount), None);
 }
 
 #[test]

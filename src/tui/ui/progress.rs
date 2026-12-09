@@ -113,6 +113,14 @@ fn entries(app: &App, info: &Info) -> Vec<(&'static str, String, Style)> {
             plain,
         ),
     });
+    if let Some((done, total)) = scan.contracts {
+        let text = format!(
+            "{} of {} item lists asked for",
+            number(done as u64),
+            number(total as u64)
+        );
+        entries.push(("Contracts", text, plain));
+    }
     for again in &scan.again {
         if let Progress::Again {
             region,
@@ -130,6 +138,7 @@ fn entries(app: &App, info: &Info) -> Vec<(&'static str, String, Style)> {
         }
     }
     let step = match scan.step {
+        Some(Step::Contracts { .. }) => "Asking for the items of contracts",
         Some(Step::Averages) => "Reading the average prices",
         Some(Step::Grouping) => "Sorting the orders and searching",
         _ => "",

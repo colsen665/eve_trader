@@ -368,6 +368,28 @@ mod tests {
     }
 
     #[test]
+    fn the_page_does_not_take_a_which_adds_the_contracts_the_fetch_found() {
+        let mut terminal = app(3);
+        let mut page = app(3);
+        // As the page sets it up (`web::View::new`).
+        page.offers_found = false;
+        // A key press clears the footer, which is not what is tested.
+        page.status = None;
+        assert_eq!(terminal.on_key(letter('a')), Action::AddFound);
+        let before = format!("{page:?}");
+        assert_eq!(page_action(&mut page, letter('a')), Action::None);
+        assert_eq!(format!("{page:?}"), before, "nothing changed");
+        // The favorites list too.
+        page.on_key(letter('M'));
+        assert_eq!(page_action(&mut page, letter('a')), Action::None);
+        // While a re-check runs the terminal says so and starts nothing (a scan swallows keys).
+        let mut running = app(3);
+        running.job = Some(Job::Recheck);
+        assert_eq!(running.on_key(letter('a')), Action::None);
+        assert!(running.status.as_ref().unwrap().1);
+    }
+
+    #[test]
     fn keys_the_view_does_not_use_stay_with_the_browser() {
         for key in [
             "F5",

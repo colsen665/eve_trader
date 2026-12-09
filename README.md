@@ -29,12 +29,14 @@ was tried.
 On its first run the program downloads CCP's static data export, which it gives as about 100 MB, and
 keeps what it needs of it: regions, systems, stargates, NPC stations with the corporation that owns
 each, the types each NPC corporation supplies and demands (only which of the two, not the export's
-number), and the items with their packaged volumes. The search reads the corporations' trades to
+number), and the items with their packaged volumes and, for ships, T3 cruisers, and rigs, their kind
+([ADR 0030](docs/decisions/0030-contracts-as-a-source.md)). The search reads the corporations' trades to
 tell NPC orders from players' ([ADR 0029](docs/decisions/0029-npc-buy-orders-left-out.md)).
 `--update-static` downloads it again.
 Nothing updates it otherwise, so an item newer than the kept copy is counted as unlisted and left
 out until then. A kept file from a build with another layout is not read, so the first start of a
-build that keeps the corporations' trades downloads the export again.
+build that keeps the corporations' trades or the kinds downloads the export again, by itself, at its
+next start.
 
 The static data can also be extracted without running the program:
 
@@ -207,7 +209,8 @@ the program opens the view. It needs a terminal of at least 80 columns and 24 ro
 
 The view starts with the filter form: the places, the three securities, the hold, the budget, the
 collateral, the extra cost of a haul and of each of its jumps, the most jumps, the minimum profit and
-return, the Accounting level, and whether player structures take part. Enter scans, and the list of
+return, the Accounting level, whether player structures take part, whether public contracts do,
+and how many contracts a scan asks the items of. Enter scans, and the list of
 hauls follows. The settings are kept for the next run, and options given on the command line go over
 them. From and To each take one place or several separated by commas, as `--from` and `--to` do; a
 list in another order counts as the same places.
@@ -221,6 +224,38 @@ and the other stations the same cargo can be delivered to, each with its profit 
 cost of its own jumps. With an extra cost set, the details give the goods, the fixed extra, and the
 per-jump extra on lines of their own.
 
+A haul that buys a contract (`--contracts`, ADR 0030) lists it in the details after the market
+goods, with its number, its price, its title, its issuer, and when it expires, then two volumes:
+what pays, the smallest volume of its items, taken in order of sale value per m³, whose sale after
+tax pays the price and the minimum profit, and the total of all its items. Then follow its items in
+that order, with the units in the contract and the units carried, what the carried ones sell for,
+and their volume. An item needed for the volume that pays is green, one carried beyond it is cyan,
+and one left at the source, for lack of room or because no buy order takes it, is dimmed, such as an
+abyssal module or a blueprint copy, which count at 0. The last column says it in words too: `needed`,
+`carried`, or, for an item none of which is carried, why: `no buy order` where no usable buy order
+takes it (the bid filters of `v` included), `no room` where buy orders take it but the hold was full,
+`blueprint copy`, and `rig, taken as fitted: lost when repackaged` (below). An item of which only some units are
+carried stays `needed` or `carried`, and its units and carried columns show the rest. An amount that
+is nothing reads 0, never -0. ESI does not say whether a contract's ship is assembled or its rig
+fitted (its items had no `is_singleton` in the contract observed on 2026-12-09), so every ship has
+`(may be assembled: repackage at the source)` after its name. It is counted at its packaged
+volume, which is smaller than the room it takes assembled, and an undamaged, unfitted ship can be
+repackaged in a station.
+The mark is for ships only, since only their packaged volume differs. A rig record of quantity 1
+in a contract that also holds a ship that is not a T3 cruiser is taken as fitted to it, which is a
+guess, and as destroyed when the ship is repackaged, so it counts at 0 and is left behind as `rig,
+taken as fitted: lost when repackaged`, and the contract has to pay without it. A T3 cruiser (group
+Strategic Cruiser) does not lose its rigs, so a rig beside only T3 cruisers, or with no ship, or in
+a record of more than 1, keeps its value. These game rules, and that a fitted rig shows as a record
+of quantity 1, are **unverified** (below). The
+issuer is shown by its ID: the program has no lookup of character names, which would be a request
+for each one. A title is text from ESI, shown with its control characters replaced, and so are the
+characters that reorder the text around them (the left-to-right and right-to-left marks,
+embeddings, overrides, and isolates, and the Arabic letter mark); it is wrapped by the columns its
+characters take, so a title in Chinese or Japanese does not push the issuer and expiry out of the
+pane. A deal of only contracts has nothing to copy: `e` says so and opens no window. After a
+re-check, the details list the contracts that changed, as they do the items.
+
 Keys of the list, which `?` also shows:
 
 | Key | What it does |
@@ -228,12 +263,13 @@ Keys of the list, which `?` also shows:
 | `f` | The filter form: what is fetched and carried. With the same places, securities, jumps, and structures it searches what is in memory, and otherwise it scans |
 | `v` | The display form: the bid filters, whether NPC buy orders take part, and how many hauls are listed. It searches what is in memory, and fetches only the destination's sell orders when a filter compares with them |
 | `u` | Scan again with the settings on screen, asking ESI about every page |
+| `a` | With `--contracts`, add the contracts the fetch between scans has found since the scan on screen, the count in the line above the list, to that scan's data, and search again in memory with the settings on screen, asking ESI for nothing. With none found it says so and changes nothing. A re-check, `i`, and `r` on a favorite refuse it, and a scan takes no keys. Not in the page, which has no fetch between scans |
 | `r` | Re-check the selected haul: fetch only its items, and show what changed |
 | `b` | Both ways: sets From to the selected haul's destination system and then its source system, and To to the source and then the destination, by name, and scans from the cache, or searches what is in memory where the places are those in memory, as `f` does. `b` again, while From and To are still what it set, puts the earlier ones back, with no haul selected too |
 | `m` | Mark the selected haul's two stations as a favorite, or take the mark off. It works while a re-check, `i`, or a search in memory runs, since it only changes the favorites |
 | `M` | The favorites in place of the list, and back to the list |
 | `i` | Fetch only the items of interest of the hold, by item or by whole region where that costs fewer tokens, and search again in memory |
-| `e` | The selected haul's items as lines to import into the game's multibuy window. There, `c` sends them to the clipboard |
+| `e` | The selected haul's items as lines to import into the game's multibuy window, those of its market goods and not of a contract. There, `c` sends them to the clipboard |
 | `c`, `C` | Send the selected haul's source station name to the clipboard, and with `C` its destination station name |
 | `Esc` | Stop a scan, a re-check, `i`, or `r` on a favorite |
 | `/` | Look for a station, system, or item. `n` goes to the next match and `N` to the one before |
@@ -253,7 +289,7 @@ and `Esc` closes the form, or quits from the first one. In the help, the warning
 window, `Up`, `Down`, `j`, `k`, `PgUp`, and `PgDn` scroll, `c` sends the lines of the order window,
 and any other key closes it.
 
-In the filter form, `Ctrl-S` and `Ctrl-O` keep and load presets: the form's 15 fields, as they are
+In the filter form, `Ctrl-S` and `Ctrl-O` keep and load presets: the form's 17 fields, as they are
 typed with the empty ones too, under a name. The display form's fields are not part of a preset, and
 loading one leaves them as they are. `Ctrl-S` asks for a name, up to 40 characters, and saves; if a
 preset of that name is saved, it asks whether to overwrite it, `y` does and `n` or `Esc` keeps the
@@ -320,16 +356,38 @@ details then say how many of the haul's items were re-checked, and `i` how many 
 full.
 
 After a scan, `r`, or `i`, the log (`w`) has the tokens that its order requests spent, by ESI's count.
+A scan with `--contracts` also logs what it did with them: the pages listed, the item exchanges
+listed and kept by the rules, those whose items were known, those asked for with how many were gone
+or failed, and how many were left for later scans, and the scan screen shows the item requests as
+they are answered. Failed contract pages, and item requests that stopped because ESI did not
+answer, are among the warnings. Between scans the view fetches the items that are left (below), and
+says how that stands in a line above the list, `Contract items: ...`, and in the log: what it found
+when it read the listing, when it holds for ESI's error limit, when it has nothing left, and when it
+stops. The progress is the line, not the log, so that the log is not filled with each answer. The
+line also says how many contracts the fetch has found since the scan on screen, with items, not
+gone, and not in that scan's data, and offers `a` to add them, first, so that a narrow terminal
+cuts the counts after it: `Contract items: 12 found since the scan, a to add; 1,200 left, 40 asked
+for, 1 gone, 0 failed`. With none found the line leaves the count out. The list changes only when `a` is pressed, and a new scan starts the count again, since it
+includes what was known.
 
 Flags in the list: `P` a bid above 3 times CCP's average price, `1` a single buy order in the region,
 `N` a buy order under an hour old, and `S` a player structure. Flags mark orders that may be bait;
-they do not hide them unless `F` or `--hide-flagged` is used.
+they do not hide them unless `F` or `--hide-flagged` is used. A haul that buys a public contract
+also has `C` after them, and its whole row is purple (magenta in the terminal's palette), in the
+terminal and in the page. `C` marks and does not warn: it is not a flag of that kind, so `F` and
+`--hide-flagged` leave the haul in. A row already coloured for another reason (gone, no longer
+meeting a minimum or the filters, or a favorite no longer found) keeps that colour, and the
+selected row is shown reversed, so a selected contract haul is a purple bar.
 
 The order window of `e` has a line per item: its name, a tab, and the units. Beside each line on
 screen is the price to buy up to, which is not sent: the game ignores pasted prices, so the prices
 are compared by hand in the multibuy window before buying. `c` sends the lines with the terminal's
 clipboard sequence (OSC 52). Whether the terminal passes it on cannot be seen by the program. In
 tmux it needs `set -s set-clipboard on`.
+
+A haul with a contract has its items in the details and not in the order window: the game's
+multibuy window cannot buy a contract. The window says that a contract is left out, and `c` sends
+the market goods' lines only and says so again.
 
 In the list, `c` and `C` send a station's whole name alone, with no line break, in the same way, to
 paste into the game's search. A name that is not known yet, or that of a structure, is not sent, and
@@ -347,6 +405,10 @@ eve_trader --report --cargo 60k --interest
 progress of the scan on standard error. `--cargo` is needed, from the options or from `--preset`. Like a scan in the view, it scores the
 items of interest afterwards. Standard error also has the tokens the order requests spent, by ESI's
 count, as with `--interest`.
+
+With `--contracts`, a haul that buys a contract lists it under its items, with the same figures and
+items as the view's details. The scan's counts of contracts are on standard error, and `--interest`
+and `--scan-stats` fetch none.
 
 `--interest` with `--report` fetches only the items of interest for the hold's size instead of whole
 regions, by item or by whole region where that costs fewer tokens, and prints the report. A book
@@ -382,6 +444,8 @@ unverified.
 | `--route-security LEVEL` | The lowest security passed through between the two ends, or `any`. `0.5` by default |
 | `--max-jumps N` | The most jumps between the two ends. No limit by default |
 | `--structures` | Include player structures, flagged |
+| `--contracts` | Buy public item-exchange contracts at the sources too, asking ESI for the items of at most `--contract-scan-count` a scan. Off by default, since a first scan of a hub region needs many requests. Used by the view and `--report`, not by `--interest` or `--scan-stats`. The view also asks for the items that are left between scans, which `--report` does not |
+| `--contract-scan-count N` | With `--contracts`, how many contracts a scan asks the items of, newest first: a whole number from 1 to 50000, and 500 by default. 0, a larger number, and anything that is not a whole number are refused, by the flag and by the form's *Contract count* field alike. It caps a scan, not the fetch between scans. Without `--contracts` it changes nothing |
 | `--cargo M3` | The hold's size, such as `60k` |
 | `--budget ISK` | The most the goods may cost, such as `2B`. No limit by default |
 | `--collateral ISK` | The most the goods may sell for, before tax. No limit by default |
@@ -407,7 +471,7 @@ unverified.
 | `--clear-cache` | Delete the cached ESI responses, and nothing else |
 | `--cache-dir DIR` | Keep the cached ESI responses in `DIR` |
 | `--cache-minutes N` | Use cached responses up to N minutes past their expiry. 0 by default |
-| `--expire` | Ask ESI even when a cached response is current |
+| `--expire` | Ask ESI even when a cached response is current, except for a contract's items |
 | `--max-inflight N` | Requests sent at once. 4 by default, at most 64 |
 | `--verbose` | Log to standard error, and print where files are kept |
 | `--version` | Print the version |
@@ -450,22 +514,27 @@ The Linux paths were printed by the program. Those of macOS and Windows are read
 used.
 
 - The cache holds ESI's responses, one gzipped file per URL. A file that has not been rewritten for
-  7 days is deleted at startup. `--cache-dir` moves the cache alone.
+  7 days is deleted at startup, unless it is kept longer: a contract's items are kept until the
+  contract expires, and their file's modification time is set up to 7 days before that, which can
+  be in the future. `--cache-dir` moves the cache alone.
 - The data directory holds `static_data.json`, what is kept of the static data; `station_names.json`,
   the names of stations as ESI gives them, kept for good; and `interest.json`, the items of
   interest. A damaged or older `interest.json` is replaced by the next scan, and one of a newer
   version is left as it is.
-- The configuration directory holds `settings.json`, the view's settings, and `favorites.json`, the
+- The configuration directory holds `settings.json`, the view's settings, with the text as typed
+  under each option's name without the dashes and `true` under each of the four flags that is on
+  (`structures`, `contracts`, `hide-flagged`, and `include-npc-orders`), and `favorites.json`, the
   favorites, with the names of their stations as last known. A damaged `favorites.json` is not used
   and is overwritten by the next change of the favorites, and the view says so as it does for the
   settings; an entry in it that cannot be read is left out, and so is lost at the next write.
   `presets.json` holds the presets of the filter form, `{"presets": [{"name": ..., "fields":
   {"from": ..., "cargo": ..., "structures": false, ...}}]}`, in the order saved, each field named as
-  its option is without the dashes, with the text as typed (`""` for an empty field) or, for
-  `structures`, `true` or `false`. It is not read in the page. A damaged one is not used and is said,
-  as for the favorites, and is overwritten by the next save or delete; an entry without a name, or
-  that repeats one, is left out; a value of the wrong type is left out of its preset, which then
-  keeps the form's value for that field, as a field it lacks does.
+  its option is without the dashes, with the text as typed (`""` for an empty field) or, for the
+  flags of the form, `structures` and `contracts`, `true` or `false`. The count of contracts is text, under `contract-scan-count`. It is not read in the page. A
+  damaged one is not used and is said, as for the favorites, and is overwritten by the next save or
+  delete; an entry without a name, or that repeats one, is left out; a value of the wrong type is
+  left out of its preset, which then keeps the form's value for that field, as a field it lacks
+  does.
 
 ## How hauls are found
 
@@ -485,6 +554,42 @@ used.
   route's security. A haul within one system counts as 1 jump. Zarzakh is never passed through.
 - Hauls from the same source station that earn at least 80% of their profit from items sold at the
   same prices are one row, with the others listed as other delivery places.
+- Public item-exchange contracts can be a source too (ADR 0030) with `--contracts`, or *Contracts*
+  in the filter form, which stay off by default. A contract is bought
+  whole at its price, at its start location, and its items are sold to buy orders as market goods
+  are, sharing the bids and the hold with them in one fill. Only the items that pay are carried, in
+  order of sale value per m³ until the hold is full; an item no buy order takes, or a blueprint
+  copy, counts at 0 and is left behind, and so does a rig taken as fitted to a ship of
+  the contract (see the details above). A contract is kept only when what it sells pays its price
+  and the minimum profit, when it raises the haul's profit, and while the haul still meets the
+  minimum profit and return; otherwise the haul falls back to fewer contracts, down to the market
+  goods alone. Auctions, couriers, contracts for a corporation or over the budget, and contracts
+  that ask for items in return are left out. A re-check lists the source region's contracts again,
+  and one no longer listed leaves the haul.
+- A scan asks ESI for the items of at most a set number of contracts (`--contract-scan-count`, or *Contract
+  count* in the filter form: 1 to 50000, 500 by default), newest issued first, 4 at a time, among
+  those within the budget at a place the From filter passes; the rest wait for later scans, which
+  find the earlier items in the cache. A contract whose items are not known is not searched. The
+  default 500 is not measured against the time of a scan.
+- With `--contracts`, the view asks for the rest between scans (ADR 0030). Once a scan has finished,
+  and while no job runs, it asks for the items of the contracts that the last scan's rules keep
+  (its budget, its From filter, and `--structures`; not fields of the form that were not applied)
+  and whose items are not known, newest issued first, 4 at a time, without the cap of
+  `--contract-scan-count`. A scan, a re-check, `i`, and a fetch of the books a filter needs
+  stop it, and it goes on when they are done; a search of what is in memory does not. What it
+  fetches is kept as a scan's items are, so the next scan finds those contracts known and asks for
+  none of them. It reads the listing again once its pages have expired, which ESI sets at 30
+  minutes (P11-2), and so finds the contracts issued since; the first reading is from the cache. It
+  waits for ESI's error window to reset while ESI says fewer than 20 errors are left, and stops,
+  until the next scan, after 2 server errors or unanswered requests in a row, or when ESI answers none of the
+  listing's first pages. A contract seen gone is not asked for again. A request in flight when a job
+  starts is dropped and its contract asked for again later, so up to 4 contracts are asked for
+  twice at each stop (observed in a test). Nothing is fetched before the first scan, without
+  `--contracts`, or in `--report`. The page does not do this: it has one thread, on which the
+  listing's tens of thousands of contracts would be read and each looked up in the browser's
+  cache again at every start of the fetch (an inference, not measured), so it asks for the items of
+  a scan's count only. The number 20, the line, the page being left out, and the requests asked
+  twice at a stop were chosen by the user on 2026-12-09. Not yet seen in a running terminal.
 - The search bounds what each source station can earn in each delivery system, and fills pairs
   from the highest bound down until none can beat the last listed haul. A test compares it with filling every pair.
 - The sales tax is `0.075 x (1 - 0.11 x Accounting level)`. At Amarr VIII (Oris) - Emperor Family
@@ -525,6 +630,9 @@ used.
 These are assumptions the results depend on that have not been checked in the game or against ESI.
 `TODO.md` lists them with what is known so far.
 
+- That the page shows a contract's items in green, cyan, and dark gray as the terminal does: the
+  colours are tested in the page's buffer and the page builds with `trunk`, but it was not opened
+  in a browser, so how its renderer draws them is **unverified**.
 - The sales tax at Accounting levels other than 5. Level 5 was checked in game. The others are from
   sources dated 2025, and are **unverified**.
 - That an immediate sale in Exordium pays no "Safety tax". It is not modelled, and is **unverified**.
@@ -607,6 +715,29 @@ The program reads the public, unauthenticated market routes of ESI, CCP's API fo
   where its pages are known and fewer than the listings it would take, counting a listing as one
   page. A listing that failed, comes from mixed snapshots, is older than what is in memory, or has no
   age replaces nothing.
+- **Contracts, with `--contracts`.** A scan with it reads the public contracts of each source
+  region, `GET /contracts/public/{region_id}/`, in pages, and the items of at most 500 contracts by default (`--contract-scan-count`),
+  `GET /contracts/public/items/{contract_id}/`, as a source (ADR 0030). Between scans the view asks
+  for the items of the others, one request per contract, and reads the listing again every 30
+  minutes by the pages' expiry, as the scan-count bullet of *How hauls are found* says; its
+  requests are those of a scan, which cost no tokens by the program's count (P11-2), and ESI's
+  error limit is what it watches. A contract's
+  items are kept in the cache until the contract expires, at most 90 days, and not asked for
+  again before, even with `--expire`; items that do not read are not kept so. A 204, 403, or 404
+  for them is taken as the contract gone, and a 204 is kept the same way. So is a contract whose
+  pages stop partway, a later page a 204, 403, 404, or empty where more were announced; none of
+  its pages is kept then. Measured by the user on
+  2026-12-08 with `examples/count_contracts.rs` (P11-2 in `TODO.md`): neither route sent
+  `X-Ratelimit-*` headers, on 154 contract pages of 114 regions and 20 item requests, so the
+  program counts 0 tokens for them; whether ESI counts them elsewhere is not known. The contract
+  pages were cached for 30 minutes and the items for 1 hour by their `Expires`. There were 48,505
+  public contracts, 33,570 of them in The Forge; the page size of 1,000 is inferred from those
+  counts, not given by ESI. How long a scan with contracts takes has not been measured. These are
+  **unverified** (ADR 0030): that an assembled item in a contract can be sold to a buy order
+  without repackaging; that an assembled ship can be repackaged at an NPC station; that repackaging
+  destroys the rigs fitted to a ship and not those of a T3 cruiser; that a rig fitted to
+  a ship in a contract is listed as a record of quantity 1 (a guess); and the names the static data's kinds are read
+  by (the groups file, a ship's category, the group Strategic Cruiser, a rig group's name).
 - **Other requests.** CCP's average prices, `GET /markets/prices/`, one request for all items, for the
   flags; and station names, `POST /universe/names/`, which are kept on disk for good.
 - **Token budget.** ESI limits requests by tokens per rate-limit group and window, counted per address
@@ -623,16 +754,20 @@ The program reads the public, unauthenticated market routes of ESI, CCP's API fo
   standard error for `--report` and `--interest`.
 - **Errors.** A 429 holds every request for the time ESI gives. ESI's older error limit was seen only
   on the average prices, not on the order requests, whose rate-limit headers exclude it by ESI's
-  documentation. When it says no errors are left, every request is held until it resets. So, by
+  documentation. When it says no errors are left, every request is held until it resets; the
+  response that said so is still its request's answer when it succeeded or was a refusal such as a
+  404, and is the limit when it was a 420, a 429, or a server error. So, by
   inference from those, only the request for the average prices, which a scan makes after its books,
   can start that hold. The progress view shows the error limit of the order requests alone, and
   says when they send none. Dropped connections and server errors are retried up to 5 times, with a
   growing wait, and the request keeps its place among those in flight while it waits. When 2 of a
   job's first pages have failed so, before any was answered, the job stops: ESI looks unavailable,
   as in its daily downtime. A 404 ends a region's pages from page 2 on, and on page 1 is an error.
+  A page that says its listing has more than 10,000 pages is an error for that listing, and no
+  more of its pages are asked for; The Forge's orders were 419 pages in all on 2026-11-30.
 - **Caching.** Every GET response is kept on disk with its `ETag`, `Last-Modified`, page count, and
-  expiry. A response that is still current answers without asking ESI, unless `--expire` is given,
-  and `--cache-minutes` extends that past the expiry. An expired one is revalidated with
+  expiry. A response that is still current answers without asking ESI, unless `--expire` is given
+  (a contract's items are kept until the contract expires, even then), and `--cache-minutes` extends that past the expiry. An expired one is revalidated with
   `If-None-Match`, so an unchanged page comes back as a 304. The filter form and `--report` take
   current responses from the cache; `u`, `r`, and `i` ask ESI about every page and listing.
 - **User-Agent.** Requests to ESI and the static data download send

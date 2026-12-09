@@ -1,7 +1,7 @@
 //! The window with the lines of an order.
 
 use super::*;
-use crate::tui::order;
+use crate::tui::{clipboard, order};
 
 const GAP: usize = 2;
 
@@ -46,12 +46,25 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App, now: i64) -> (usize
         let text = format!("{names} cut here with …, and c sends every name in full");
         notes.push((text, Style::new().yellow()));
     }
-    // It has its row before anything is said, so that the lines stay where they are.
-    notes.push(match said {
-        Some((text, true)) => (text.clone(), Style::new().red()),
-        Some((text, false)) => (text.clone(), Style::new().cyan()),
-        None => (String::new(), Style::new()),
-    });
+    // It has its row before anything is said, so that the lines stay where they are. With
+    // contracts, which the order leaves out, it has the rows of what `c` will say.
+    let left = order::left_out(row);
+    let said = match (said, &left) {
+        (Some((text, true)), _) => (text.clone(), Style::new().red()),
+        (Some((text, false)), _) => (text.clone(), Style::new().cyan()),
+        (None, Some(left)) => (left.clone(), Style::new().yellow()),
+        (None, None) => (String::new(), Style::new()),
+    };
+    if left.is_some() {
+        let sent = clipboard::sent_lines("1000 lines", false);
+        let width = usize::from(area.width);
+        let room = wrap(&order::with_left_out(sent, row), width, 0).len();
+        let mut rows = wrap(&said.0, width, 0);
+        rows.resize(room.max(rows.len()), String::new());
+        notes.extend(rows.into_iter().map(|row| (row, said.1)));
+    } else {
+        notes.push(said);
+    }
 
     let [top, body, bottom] = Split::vertical([
         Constraint::Length(2),
@@ -68,7 +81,8 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App, now: i64) -> (usize
         true => format!(", rows {} to {} of {rows}", scroll + 1, scroll + visible),
         false => String::new(),
     };
-    let cost = format_number(deal.cost, 2);
+    // The goods' cost: the deal's also holds the price of each contract, which this does not buy.
+    let cost = format_number(deal.lines.iter().map(|line| line.cost).sum(), 2);
     let block = pane(format!("Order, cost {cost} ISK, orders {age}{part}"), true);
     let header = block.inner(top);
     frame.render_widget(Clear, area);

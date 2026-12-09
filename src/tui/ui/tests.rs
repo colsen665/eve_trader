@@ -14,7 +14,8 @@ use crate::tui::form::Form;
 use crate::tui::keys::{KeyCode, KeyEvent};
 use crate::tui::row::{Answer, Checked, Without};
 use crate::tui::test_support::{
-    NOW, app, checked, control, favorite, key, letter, line, row, settings, with_favorites,
+    NOW, app, checked, control, favorite, key, letter, line, row, settings, with_contract,
+    with_favorites,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -97,9 +98,10 @@ fn first_row(app: &mut App) -> &mut Row {
 
 /// Every row of the details, joined.
 fn all_details(row: &Row, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
     let lines = details::lines(row, width, NOW);
     for (text, _) in &lines {
-        assert!(text.chars().count() <= width, "wider than {width}: {text}");
+        assert!(text.width() <= width, "wider than {width}: {text}");
     }
     let rows: Vec<String> = lines.into_iter().map(|(text, _)| text).collect();
     rows.join("\n")
@@ -1107,6 +1109,7 @@ fn the_help_has_every_key_and_the_flags() {
         "q, Ctrl-C quit",
         "not guaranteed to be the best mix",
         "S: a player structure.",
+        "C: buys a public contract",
         "x it is gone",
         "= nothing changed, ~ nothing changed in the items that could be re-checked and some \
          could not, * it changed",
@@ -1216,7 +1219,9 @@ fn a_problem_during_a_recheck_is_not_said_with_how_far_it_is() {
 fn an_order_has_its_lines_at_the_left_edge_and_the_prices_beside_them() {
     let mut view = app(3);
     let row = first_row(&mut view);
-    row.deal.cost = 4_718_526.128;
+    // The window names the cost of its lines.
+    row.deal.lines[0].cost = 4_000_000.0;
+    row.deal.lines[1].cost = 718_526.128;
     row.deal.lines[0].units = 23_081;
     row.deal.lines[0].highest_ask = 1_090.4;
     view.on_key(letter('e'));
@@ -1461,11 +1466,19 @@ fn an_order_says_what_the_last_recheck_found() {
     has_not(&text(&view, 80, 24), "Re-checked");
 }
 
+/// Gives the lines of `row` that cost in all.
+fn costing(row: &mut Row, cost: f64) {
+    for line in &mut row.deal.lines {
+        line.cost = 0.0;
+    }
+    row.deal.lines[0].cost = cost;
+}
+
 #[test]
 fn the_figures_to_compare_with_fit_in_the_title() {
     let mut view = app(1);
     many_items(first_row(&mut view), 60);
-    first_row(&mut view).deal.cost = 99_999_999_999.99;
+    costing(first_row(&mut view), 99_999_999_999.99);
     first_row(&mut view).deal.as_of = Some(NOW - 59 * 60);
     view.on_key(letter('e'));
     view.popup_scroll = 41;
@@ -1474,7 +1487,7 @@ fn the_figures_to_compare_with_fit_in_the_title() {
         "Order, cost 99,999,999,999.99 ISK, orders 59m old, rows 42 to 60 of 60 ─",
     );
     // The last row of the title is the first to go.
-    first_row(&mut view).deal.cost = 999_999_999_999_999.99;
+    costing(first_row(&mut view), 999_999_999_999_999.99);
     first_row(&mut view).deal.as_of = None;
     has(
         &text(&view, 80, 24),
@@ -1955,9 +1968,12 @@ fn every_footer_line_of_the_page_leaves_quitting_out_and_the_terminal_keeps_it()
 }
 
 #[test]
-fn the_page_help_leaves_the_quit_row_out_and_the_terminal_help_keeps_it() {
+fn the_page_help_leaves_the_quit_row_and_the_row_of_a_out_and_the_terminal_help_keeps_them() {
     assert_eq!(popups::listed(false).count(), popups::KEYS.len());
-    assert_eq!(popups::listed(true).count(), popups::KEYS.len() - 1);
+    // The quit row, and `a`, which adds what the fetch between scans found: the page has neither.
+    assert_eq!(popups::listed(true).count(), popups::KEYS.len() - 2);
+    assert!(popups::listed(false).any(|(keys, _)| *keys == "a"));
+    assert!(popups::listed(true).all(|(keys, _)| *keys != "a"));
     assert!(popups::listed(false).any(|row| *row == ("q, Ctrl-C", "quit")));
     assert!(popups::listed(true).all(|(keys, _)| !keys.contains("Ctrl-C")));
     // Drawn, tall enough for every row.
@@ -1969,6 +1985,8 @@ fn the_page_help_leaves_the_quit_row_out_and_the_terminal_help_keeps_it() {
     has(&in_page, "? this help");
     has(&in_page, "both ways");
     has(&in_terminal, "both ways");
+    has(&in_terminal, "a add the contracts the fetch between scans");
+    has_not(&in_page, "add the contracts");
     has_not(&in_page, "Ctrl-C");
     has_not(&in_page, "quit");
 }
@@ -2440,7 +2458,7 @@ fn the_name_prompt_shows_what_is_typed_over_the_form() {
         has(&shown, "Name: _");
         has(
             &shown,
-            "Saves the 15 fields of the filters as they are typed",
+            "Saves the 17 fields of the filters as they are typed",
         );
         has(&shown, "Filters: what is fetched and carried");
         for it in "Jita run".chars() {
@@ -2668,7 +2686,7 @@ fn the_extra_costs_on_screen_are_those_of_the_deals() {
 }
 
 #[test]
-fn the_fifteen_filters_fit_at_80_by_24_with_a_note_and_a_mistake() {
+fn the_seventeen_filters_fit_at_80_by_24_with_a_note_and_a_mistake() {
     let statics = world(&[(1, 0.9, 1)], &[]);
     let mut app = App::new(settings("60k"));
     let form = app.form.as_mut().unwrap();
@@ -2679,14 +2697,677 @@ fn the_fifteen_filters_fit_at_80_by_24_with_a_note_and_a_mistake() {
     let at = |part: &str| rows.iter().position(|row| row.contains(part));
     // A border, the fields, an empty row, the note and the mistake in full, the border, the footer.
     let first = at("From ").unwrap();
-    let last = at("Structures").unwrap();
-    assert_eq!((first, last), (1, 15), "{rows:#?}");
+    let last = at("Contract count").unwrap();
+    assert_eq!((first, last), (1, 17), "{rows:#?}");
+    assert_eq!(at("Structures"), Some(15));
+    assert_eq!(at("Contracts"), Some(16));
     assert_eq!(at("Extra cost"), Some(at("Collateral").unwrap() + 1));
     assert_eq!(at("Extra per jump"), Some(at("Collateral").unwrap() + 2));
-    assert_eq!(at("The saved settings are not used"), Some(17));
-    assert_eq!(at("To: there is no region"), Some(18));
+    assert_eq!(at("The saved settings are not used"), Some(19));
+    assert_eq!(at("To: there is no region"), Some(20));
+    // Observed: the note and the mistake use the last two rows inside the border, so none is left
+    // under them; a third row of notes would be cut.
+    assert!(rows[21].starts_with('└'), "{rows:#?}");
     assert!(
-        rows[19..22].iter().all(|row| !row.contains("Tab")),
+        rows[20..22].iter().all(|row| !row.contains("Tab")),
         "{rows:#?}"
     );
+}
+
+#[test]
+fn a_refused_contract_count_is_shown_in_full_at_80_by_24_with_a_note() {
+    let statics = world(&[(1, 0.9, 1)], &[]);
+    for typed in ["0", "50001", "x", "1.5", "-3"] {
+        let mut app = App::new(settings("60k"));
+        let form = app.form.as_mut().unwrap();
+        let typed = form_with(form, Field::ContractScanCount, typed);
+        form.set_mistakes(Options::parse(&typed, &statics, true).unwrap_err());
+        form.note = Some("The saved settings are not used".to_string());
+        let (rows, _) = screen(&app, 80, 24);
+        let at = |part: &str| rows.iter().position(|row| row.contains(part));
+        assert_eq!(at("Contract count"), Some(17), "{rows:#?}");
+        assert_eq!(at("The saved settings are not used"), Some(19));
+        let said = "Contract count: takes a whole number from 1 to 50,000, not '";
+        assert_eq!(at(said), Some(20), "{rows:#?}");
+        assert!(rows[21].starts_with('└'), "{rows:#?}");
+    }
+}
+
+/// The place and the style of the rows of `lines` that start with each of `names`.
+fn colours_of(lines: &[(String, Style)], names: &[&str]) -> Vec<(usize, Style)> {
+    names
+        .iter()
+        .map(|name| {
+            let at = lines.iter().position(|(text, _)| text.starts_with(name));
+            let at = at.unwrap_or_else(|| panic!("no row of {name}"));
+            (at, lines[at].1)
+        })
+        .collect()
+}
+
+#[test]
+fn a_contract_is_named_in_the_details_with_its_figures_and_its_two_volumes() {
+    let row = with_contract();
+    for width in [80, 120] {
+        let text = all_details(&row, width);
+        has(
+            &text,
+            "Contract 7654321 for 150M, \"Cheap ships\", issuer 2112000001, expires in 2d",
+        );
+        has(
+            &text,
+            "120.0 m3 pays its price and the minimum profit, 2,500.0 m3 in all",
+        );
+        has(
+            &text,
+            "Carries 90.0 m3, which sells for 6.00M, profit 25.0M after its price",
+        );
+        has(&text, "units carried sells for m3 flags use");
+        // The market goods come first, then the contract, then the route.
+        let at = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part}"));
+        assert!(at("First Item 0") < at("Contract 7654321"));
+        assert!(at("Contract 7654321") < at("Route"));
+    }
+    // What a contract may lack is left out, and one past its time says so.
+    let mut bare = with_contract();
+    bare.deal.lots[0].title = Some("  ".to_string());
+    bare.deal.lots[0].issuer_id = None;
+    bare.deal.lots[0].expires = NOW - 1;
+    let text = all_details(&bare, 120);
+    has(&text, "Contract 7654321 for 150M, expired");
+    bare.deal.lots[0].expires = NOW;
+    has(
+        &all_details(&bare, 120),
+        "Contract 7654321 for 150M, expired",
+    );
+    bare.deal.lots[0].expires = NOW + 1;
+    has(
+        &all_details(&bare, 120),
+        "Contract 7654321 for 150M, expires in 1s",
+    );
+    has_not(&text, "issuer");
+    has_not(&text, "\"");
+}
+
+#[test]
+fn a_contracts_items_are_listed_in_order_in_two_colours_and_dimmed() {
+    use ratatui::style::Color;
+    let row = with_contract();
+    let names = [
+        "Alpha Module",
+        "Beta Charge",
+        "Gamma Ore",
+        "Abyssal Module",
+        "Alpha Blueprint (blueprint copy)",
+    ];
+    for width in [120, 40] {
+        let lines = details::lines(&row, width, NOW);
+        let found = colours_of(&lines, &names);
+        // In the order of the contract, whether with their figures or those on the row below.
+        let places: Vec<usize> = found.iter().map(|(at, _)| *at).collect();
+        assert!(
+            places.windows(2).all(|pair| pair[0] < pair[1]),
+            "{places:?}"
+        );
+        let colours: Vec<Style> = found.iter().map(|(_, style)| *style).collect();
+        let [needed, carried, left] = [Color::Green, Color::Cyan, Color::DarkGray];
+        let expected = [needed, carried, left, left, left].map(|color| Style::new().fg(color));
+        assert_eq!(colours, expected, "width {width}");
+    }
+    let text = all_details(&row, 120);
+    has(&text, "Alpha Module 10 10 5.00M 15.0 needed");
+    has(&text, "Beta Charge 100 50 1.00M 75.0 carried");
+    has(&text, "Gamma Ore 20 0 0.00 0.0 no room");
+    has(&text, "Abyssal Module 1 0 0.00 0.0 no buy order");
+    has(
+        &text,
+        "Alpha Blueprint (blueprint copy) 1 0 0.00 0.0 blueprint copy",
+    );
+}
+
+#[test]
+fn an_item_left_behind_shows_no_sign_and_says_why_in_the_terminal_the_page_and_at_80_columns() {
+    let view = contract_list(0);
+    for page in [false, true] {
+        let text = text_in(&view, page, 120, 40);
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for part in [
+            "Gamma Ore 20 0 0.00 0.0 no room",
+            "Abyssal Module 1 0 0.00 0.0 no buy order",
+            "Alpha Blueprint (blueprint copy) 1 0 0.00 0.0 blueprint copy",
+            // Some units carried and some left: the use is the carried one.
+            "Beta Charge 100 50 1.00M 75.0 carried",
+        ] {
+            assert!(flat.contains(part), "{part}\n{text}");
+        }
+        assert!(
+            !text.contains("left behind") && !text.contains("-0"),
+            "{text}"
+        );
+    }
+    let row = with_contract();
+    for width in [80, 120] {
+        let text = all_details(&row, width);
+        has_not(&text, "-0");
+        has(&text, "no buy order");
+    }
+}
+
+/// The contract of `with_contract` where its first item is a ship, its second is another ship, and
+/// its third is a rig taken as fitted.
+fn contract_with_assembled(selected: usize) -> App {
+    use crate::deals::Left;
+    let mut view = contract_list(selected);
+    let row = first_row(&mut view);
+    let lot = &mut row.deal.lots[0];
+    lot.items[0].assembled = 10;
+    lot.items[1].assembled = 100;
+    lot.items[2].left = Some(Left::RigLost);
+    row.lot_items[0][0] = "Rattlesnake".to_string();
+    row.lot_items[0][2] = "Small Hull Rig".to_string();
+    view
+}
+
+#[test]
+fn a_ship_and_a_rig_taken_as_fitted_say_so_in_the_terminal_the_page_and_at_80_columns() {
+    let view = contract_with_assembled(0);
+    for page in [false, true] {
+        let text = text_in(&view, page, 120, 40);
+        for part in [
+            "Rattlesnake (may be assembled: repackage at the source) 10 10 5.00M 15.0 needed",
+            "Beta Charge (may be assembled: repackage at the source) 100 50 1.00M 75.0 carried",
+            "Small Hull Rig 20 0 0.00 0.0 rig, taken as fitted: lost when repackaged",
+        ] {
+            has(&text, part);
+        }
+        // The other items say nothing of it.
+        assert_eq!(flat(&text).matches("assembled").count(), 2, "{text}");
+    }
+    let row = first_row(&mut contract_with_assembled(0)).clone();
+    for width in [80, 120] {
+        let text = all_details(&row, width);
+        has(
+            &text,
+            "Rattlesnake (may be assembled: repackage at the source)",
+        );
+        has(
+            &text,
+            "Beta Charge (may be assembled: repackage at the source)",
+        );
+        has(&text, "rig, taken as fitted: lost when repackaged");
+    }
+}
+
+#[test]
+fn a_contracts_items_are_on_one_row_when_they_fit_exactly_and_under_their_names_when_not() {
+    let row = with_contract();
+    let lines = details::lines(&row, 200, NOW);
+    let head = lines
+        .iter()
+        .find(|(text, _)| text.starts_with("item ") && text.contains("carried"));
+    let head = head.expect("the title of the items").0.clone();
+    let fits = head.chars().count();
+    // Exactly as wide as the table: every item is one row, and one column less puts each name on
+    // rows of its own, with its figures below, indented under the title.
+    let together = details::lines(&row, fits, NOW);
+    let alpha = together
+        .iter()
+        .find(|(text, _)| text.starts_with("Alpha Module"));
+    assert!(alpha.is_some_and(|(text, _)| text.contains("needed")));
+    let apart = details::lines(&row, fits - 1, NOW);
+    assert!(apart.iter().any(|(text, _)| text == "Alpha Module"));
+    let title = apart
+        .iter()
+        .find(|(text, _)| text.trim_start().starts_with("units"));
+    assert!(
+        title.is_some_and(|(text, _)| text.starts_with("  units")),
+        "{apart:?}"
+    );
+    // A name longer than the width goes on over rows indented by 4.
+    let narrow = details::lines(&row, 24, NOW);
+    let at = narrow
+        .iter()
+        .position(|(text, _)| text.starts_with("Alpha Blueprint"));
+    let next = &narrow[at.expect("the name") + 1].0;
+    assert!(
+        next.starts_with("    ") && !next.starts_with("     "),
+        "{next:?}"
+    );
+    assert!(next.contains("copy)"), "{next:?}");
+}
+
+#[test]
+fn a_contracts_items_have_the_same_colours_in_the_terminals_buffer_and_the_pages() {
+    use ratatui::style::{Color, Modifier};
+    let mut view = app(1);
+    *first_row(&mut view) = with_contract();
+    let expected = [
+        ("Alpha Module", Color::Green),
+        ("Beta Charge", Color::Cyan),
+        ("Gamma Ore", Color::DarkGray),
+        ("Abyssal Module", Color::DarkGray),
+        ("Alpha Blueprint", Color::DarkGray),
+    ];
+    for page in [false, true] {
+        let buffer = buffer_in(&view, page, 120, 70);
+        for (name, color) in expected {
+            let cells = cells_of(&buffer, name);
+            assert!(cells.len() > name.len(), "{name} has its figures too");
+            for cell in cells {
+                assert_eq!(cell.fg, color, "{name}, page {page}: {cell:?}");
+            }
+        }
+        // The contract's line is bold, as the market goods' title is.
+        let head = cells_of(&buffer, "Contract 7654321");
+        assert!(
+            head.iter()
+                .all(|cell| cell.modifier.contains(Modifier::BOLD))
+        );
+    }
+}
+
+#[test]
+fn a_deal_of_contracts_alone_is_a_deal_with_its_items_found_by_their_names() {
+    let mut row = with_contract();
+    row.deal.lines.clear();
+    row.items.clear();
+    assert!(row.has_deal());
+    assert!(row.matches("abyssal"));
+    assert!(!row.matches("kestrel"));
+    let text = all_details(&row, 120);
+    has(&text, "Contract 7654321 for 150M");
+    has(&text, "Alpha Module 10 10 5.00M 15.0 needed");
+    has_not(&text, "buy up to");
+    has_not(&text, "Last seen");
+    // With nothing at all it is a favorite's figures.
+    row.deal.lots.clear();
+    row.lot_items.clear();
+    assert!(!row.has_deal());
+}
+
+#[test]
+fn a_contracts_text_from_esi_is_made_printable_in_the_details() {
+    let mut row = with_contract();
+    row.deal.lots[0].title = Some("A\u{1b}[2Jb\nc".to_string());
+    let lines = details::lines(&row, 120, NOW);
+    for (text, _) in &lines {
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+    }
+    has(&all_details(&row, 120), "\"A\u{fffd}[2Jb\u{fffd}c\"");
+}
+
+fn lot_figures(profit: f64, items: &[(i32, bool, u64)]) -> crate::deals::change::LotFigures {
+    use crate::deals::change::{LotFigures, LotItemFigures};
+    LotFigures {
+        profit,
+        items: items
+            .iter()
+            .map(|&(type_id, blueprint_copy, carried)| LotItemFigures {
+                type_id,
+                blueprint_copy,
+                carried,
+                bids: Vec::new(),
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn a_rechecks_contract_changes_are_in_the_details_as_the_line_changes_are() {
+    use crate::deals::change::LotChange;
+    use std::collections::BTreeMap;
+    let before = lot_figures(25e6, &[(11, false, 10), (12, false, 50)]);
+    let after = lot_figures(20e6, &[(11, false, 8), (12, false, 50), (15, true, 1)]);
+    // An item carried once is named, one not carried is not.
+    let new = lot_figures(25e6, &[(11, false, 10), (13, false, 0), (15, true, 1)]);
+    let mut view = row(0);
+    view.checked = Some(Checked {
+        lots: vec![
+            LotChange {
+                contract_id: 7,
+                before: Some(before.clone()),
+                after: Some(after),
+            },
+            LotChange {
+                contract_id: 8,
+                before: Some(before.clone()),
+                after: None,
+            },
+            LotChange {
+                contract_id: 9,
+                before: None,
+                after: Some(new),
+            },
+            LotChange {
+                contract_id: 10,
+                before: Some(before.clone()),
+                after: Some(lot_figures(25e6, &[(11, false, 10), (12, false, 50)])),
+            },
+        ],
+        lot_names: BTreeMap::from([
+            (11, "Alpha Module".to_string()),
+            (12, "Beta Charge".to_string()),
+            (13, "Gamma Ore".to_string()),
+            (15, "Alpha Blueprint".to_string()),
+        ]),
+        ..checked(State::Changed)
+    });
+    for width in [80, 120] {
+        let text = all_details(&view, width);
+        has(&text, "Re-checked 12s ago: it changed");
+        has(
+            &text,
+            "Contract 7: profit 25.0M to 20.0M, Alpha Module units 10 to 8, Alpha Blueprint \
+             (blueprint copy) units 0 to 1",
+        );
+        has(
+            &text,
+            "Contract 8: no longer in the deal, was profit 25.0M, carrying Alpha Module 10, \
+             Beta Charge 50",
+        );
+        has(
+            &text,
+            "Contract 9: new, profit 25.0M, carrying Alpha Module 10, Alpha Blueprint \
+             (blueprint copy) 1",
+        );
+        has_not(&text, "Gamma Ore");
+        has(&text, "Contract 10: by less than is shown");
+    }
+    // A contract whose units are the same and whose bids moved says so.
+    let mut moved = lot_figures(25e6, &[(11, false, 10), (12, false, 50)]);
+    moved.items[1].bids = vec![crate::deals::fill::Sold {
+        order_id: 4,
+        units: 50,
+        price: 3.0,
+    }];
+    view.checked.as_mut().unwrap().lots = vec![LotChange {
+        contract_id: 7,
+        before: Some(before),
+        after: Some(moved),
+    }];
+    has(
+        &all_details(&view, 120),
+        "Contract 7: Beta Charge sells to other orders",
+    );
+    // Filtered out, what changed is said to be that without the filters, contracts too.
+    let mut filtered = checked(State::Filtered);
+    filtered.lots = view.checked.as_ref().unwrap().lots.clone();
+    filtered.lot_names = view.checked.as_ref().unwrap().lot_names.clone();
+    filtered.without = Some(Without {
+        by: Filter::FLAGS,
+        totals: [1e6, 2e6, 3.0],
+        meets_minimums: true,
+        flags: String::new(),
+    });
+    view.checked = Some(filtered);
+    has(
+        &all_details(&view, 120),
+        "What changed in its items, only without your filters:",
+    );
+}
+
+#[test]
+fn the_progress_of_the_contract_item_requests_is_on_the_scan_screen() {
+    let mut app = App::new(settings("60k"));
+    app.started(Job::Scan, "Scanning 80 region books".to_string(), 4);
+    for (width, height) in SIZES {
+        has_not(&text(&app, width, height), "Contracts");
+    }
+    app.on_step(Step::Contracts {
+        done: 12,
+        total: 500,
+    });
+    for (width, height) in SIZES {
+        let shown = text(&app, width, height);
+        has(&shown, "Contracts 12 of 500 item lists asked for");
+        has(&shown, "Now Asking for the items of contracts");
+    }
+    app.on_step(Step::Contracts {
+        done: 1_200,
+        total: 1_500,
+    });
+    has(
+        &text(&app, 80, 24),
+        "Contracts 1,200 of 1,500 item lists asked for",
+    );
+    // A scan after it starts with none.
+    app.started(Job::Scan, "Scanning 2 region books".to_string(), 2);
+    has_not(&text(&app, 80, 24), "Contracts");
+}
+
+#[test]
+fn the_settings_line_says_with_contracts() {
+    let mut app = app(1);
+    has_not(&text(&app, 120, 40), "with contracts");
+    let results = app.results.as_mut().unwrap();
+    results.settings.set_flag(Field::Contracts, true);
+    has(&text(&app, 120, 40), "route 0.5, with contracts");
+}
+
+/// The title of a contract in Chinese and in Japanese, longer than a row, with an accent that
+/// takes no column of its own: nearly every character takes two columns.
+const WIDE_TITLE: &str =
+    "便宜的飞船出售 全部包含货舱和装备 ミサイルとドローンの大量セール 絶対にお買い得 ア\u{301}";
+
+#[test]
+fn a_contract_with_a_wide_title_fits_its_rows_and_keeps_its_issuer_and_expiry() {
+    use unicode_width::UnicodeWidthStr;
+    let mut row = with_contract();
+    row.deal.lots[0].title = Some(WIDE_TITLE.to_string());
+    assert!(WIDE_TITLE.width() > 80);
+    for width in [80, 120] {
+        // `all_details` checks every row by its display width.
+        let text = all_details(&row, width);
+        has(&text, "issuer 2112000001, expires in 2d");
+        let head = text.lines().find(|row| row.contains("Contract")).unwrap();
+        assert!(head.width() <= width, "{head}");
+        // No character of the title is left out.
+        let solid = |text: &str| text.split_whitespace().collect::<String>();
+        assert!(solid(&text).contains(&solid(WIDE_TITLE)), "{text}");
+    }
+    // On the screen the details are drawn by display width as well.
+    let mut app = app(1);
+    app.results.as_mut().unwrap().rows[0] = row;
+    for (width, height) in SIZES {
+        let text = text(&app, width, height);
+        has(&text, "issuer 2112000001");
+        has(&text, "expires in 2d");
+    }
+}
+
+#[test]
+fn a_contract_only_deal_has_one_empty_row_before_its_first_contract() {
+    let mut row = with_contract();
+    row.deal.lines.clear();
+    row.items.clear();
+    let lines = details::lines(&row, 120, NOW);
+    let at = lines
+        .iter()
+        .position(|(text, _)| text.starts_with("Contract 7654321"))
+        .unwrap();
+    assert!(lines[at - 1].0.is_empty(), "{lines:?}");
+    assert!(!lines[at - 2].0.is_empty(), "{lines:?}");
+}
+
+#[test]
+fn the_figures_of_the_items_stay_in_their_columns_under_a_name_of_wide_characters() {
+    use unicode_width::UnicodeWidthStr;
+    let mut row = with_contract();
+    row.lot_items[0][0] = "便宜的模块便宜的模块便宜的模块便宜的模块".to_string();
+    let text = all_details(&row, 120);
+    let table: Vec<&str> = text
+        .lines()
+        .skip_while(|row| !(row.starts_with("item") && row.contains("carried")))
+        .take(6)
+        .collect();
+    assert!(
+        table
+            .iter()
+            .any(|row| row.contains("便宜的模块便宜的模块便宜的模块便宜的模块")),
+        "{text}"
+    );
+    let widths: Vec<usize> = table.iter().map(|row| row.width()).collect();
+    // The name's 40 columns and the 50 of the figures and the last column, with no more room than that.
+    assert_eq!(widths[0], 90);
+    assert!(
+        widths.windows(2).all(|pair| pair[0] == pair[1]),
+        "{widths:?}\n{text}"
+    );
+}
+
+/// The list with its first row a deal that buys a contract and the others not.
+fn contract_list(selected: usize) -> App {
+    let mut view = app(3);
+    *first_row(&mut view) = with_contract();
+    view.selected = selected;
+    view
+}
+
+#[test]
+fn the_list_marks_a_deal_that_buys_a_contract_with_c_at_80_and_120_columns() {
+    let mut view = contract_list(1);
+    // All four flags and the C fit the column, which has the width of its title.
+    first_row(&mut view).deal.flags = Flags {
+        price: true,
+        single: true,
+        new: true,
+        structure: true,
+    };
+    for (width, height) in SIZES {
+        let (rows, _) = screen(&view, width, height);
+        let listed: Vec<&String> = rows.iter().filter(|row| row.contains("1.23k")).collect();
+        assert_eq!(listed.len(), 3, "{rows:#?}");
+        assert!(listed[0].trim_end().ends_with("P1NSC  1m"), "{}", listed[0]);
+        // The flags are after the return, and the station names have C of their own.
+        assert!(
+            listed[1..]
+                .iter()
+                .all(|row| !row.rsplit('%').next().unwrap().contains('C'))
+        );
+        has(
+            &rows.join("\n"),
+            "jumps sec m3 cost profit /jump ROI flags age",
+        );
+    }
+}
+
+#[test]
+fn the_row_of_a_deal_with_a_contract_is_magenta_in_the_terminal_and_in_the_page() {
+    use ratatui::style::Color;
+    let view = contract_list(1);
+    for page in [false, true] {
+        let buffer = buffer_in(&view, page, 120, 40);
+        let marked = cells_of(&buffer, "   From0 ");
+        assert!(marked.len() > 30, "{}", marked.len());
+        assert!(marked.iter().all(|cell| cell.fg == Color::Magenta));
+        for other in ["   From1 ", "   From2 "] {
+            let cells = cells_of(&buffer, other);
+            assert!(
+                cells.iter().all(|cell| cell.fg != Color::Magenta),
+                "{other}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_selected_deal_with_a_contract_is_reversed_and_purple_and_the_others_are_not() {
+    use ratatui::style::{Color, Modifier};
+    let view = contract_list(0);
+    for page in [false, true] {
+        let buffer = buffer_in(&view, page, 120, 40);
+        let marked = cells_of(&buffer, "   From0 ");
+        assert!(marked.iter().all(|cell| {
+            cell.fg == Color::Magenta && cell.modifier.contains(Modifier::REVERSED)
+        }));
+        let second = cells_of(&buffer, "   From1 ");
+        assert!(
+            second
+                .iter()
+                .all(|cell| !cell.modifier.contains(Modifier::REVERSED))
+        );
+    }
+}
+
+#[test]
+fn a_row_with_a_contract_keeps_the_colour_and_the_strike_of_a_lost_one_and_a_gone_favorite() {
+    use ratatui::style::{Color, Modifier};
+    for (state, mark, colour) in [
+        (State::Gone, "x", Color::DarkGray),
+        (State::Filtered, "f", Color::Yellow),
+        (State::BelowMinimum, "-", Color::Red),
+    ] {
+        let mut view = contract_list(1);
+        first_row(&mut view).checked = Some(checked(state));
+        let cells = cells_of(
+            &buffer_in(&view, false, 120, 40),
+            &format!("{mark}  From0 "),
+        );
+        assert!(cells.iter().all(|cell| cell.fg == colour), "{state:?}");
+        let crossed = state != State::BelowMinimum;
+        assert!(
+            cells
+                .iter()
+                .all(|cell| cell.modifier.contains(Modifier::CROSSED_OUT) == crossed),
+            "{state:?}"
+        );
+    }
+    // A re-check that found it the same leaves it purple.
+    let mut view = contract_list(1);
+    first_row(&mut view).checked = Some(checked(State::Same));
+    let cells = cells_of(&buffer_in(&view, false, 120, 40), "=  From0 ");
+    assert!(cells.iter().all(|cell| cell.fg == Color::Magenta));
+    // A favorite that is gone is red and crossed out, as without a contract.
+    let mut view = favorites_of(&[0, 1]);
+    let lots = with_contract().deal.lots;
+    view.answers.get_mut(&row(1).pair()).unwrap().row.deal.lots = lots;
+    view.favorites.edit(1).gone = true;
+    for page in [false, true] {
+        let cells = cells_of(&buffer_in(&view, page, 120, 40), " + From1");
+        assert!(cells.iter().all(|cell| {
+            cell.fg == Color::Red && cell.modifier.contains(Modifier::CROSSED_OUT)
+        }));
+    }
+}
+
+#[test]
+fn the_line_of_the_fetch_says_how_many_contracts_it_found_and_offers_a() {
+    let mut app = app(1);
+    app.background = Some("Contract items: 1,200 left, 40 asked for, 1 gone, 2 failed".to_string());
+    for (width, height) in SIZES {
+        let shown = text(&app, width, height);
+        assert!(!shown.contains("found since the scan"), "{shown}");
+    }
+    app.found = 12;
+    // The count and the key come first, so that even the narrowest terminal shows them.
+    for (width, height) in SIZES {
+        has(
+            &text(&app, width, height),
+            "Contract items: 12 found since the scan, a to add; 1,200 left",
+        );
+    }
+    has(
+        &text(&app, 120, 40),
+        "Contract items: 12 found since the scan, a to add; 1,200 left, 40 asked for, 1 gone, 2 \
+         failed",
+    );
+    // Without a report there is no line, and no count.
+    app.background = None;
+    has_not(&text(&app, 120, 40), "found since the scan");
+}
+
+#[test]
+fn the_fetch_between_scans_shows_above_the_list_and_not_while_it_has_nothing_to_say() {
+    let mut app = app(1);
+    for (width, height) in SIZES {
+        let text = text(&app, width, height);
+        assert!(!text.contains("Contract items"), "{text}");
+    }
+    app.background = Some("Contract items: 1,200 left to fetch".to_string());
+    for (width, height) in SIZES {
+        has(
+            &text(&app, width, height),
+            "Contract items: 1,200 left to fetch",
+        );
+    }
 }

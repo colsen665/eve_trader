@@ -193,15 +193,55 @@ async fn the_error_limit_holds_and_keeps_a_good_body() {
 }
 
 #[tokio::test]
-async fn an_error_at_the_error_limit_is_reported_as_the_limit() {
-    let server = Server::start(|_| {
-        Reply::new(404, "{}")
-            .header("x-esi-error-limit-remain", 0)
-            .header("x-esi-error-limit-reset", 1)
-    })
-    .await;
-    let error = get(&client(&server.base)).await.unwrap_err();
-    assert!(matches!(error, EsiError::RateLimit { .. }), "{error}");
+async fn a_page_count_past_the_most_believable_is_an_error() {
+    for (pages, read) in [
+        (u64::from(MOST_PAGES), true),
+        (u64::from(MOST_PAGES) + 1, false),
+        (u64::from(u32::MAX) + 2, false),
+    ] {
+        let server = Server::start(move |_| Reply::new(200, "[1]").header("x-pages", pages)).await;
+        let client = client(&server.base);
+        let page = client
+            .page::<i32>("things/1/", &[], 1, Freshness::Cached)
+            .await;
+        match read {
+            true => assert_eq!(u64::from(page.unwrap().pages), pages),
+            false => assert!(
+                matches!(page, Err(EsiError::TooManyPages { .. })),
+                "{pages}: {page:?}"
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn at_the_error_limit_a_refusal_is_its_own_answer_and_the_rest_the_limit() {
+    for (status, limit) in [
+        (400, false),
+        (403, false),
+        (404, false),
+        (420, true),
+        (429, true),
+        (502, true),
+    ] {
+        let server = Server::start(move |_| {
+            Reply::new(status, "{}")
+                .header("x-esi-error-limit-remain", 0)
+                .header("x-esi-error-limit-reset", 1)
+        })
+        .await;
+        let client = client(&server.base);
+        let error = get(&client).await.unwrap_err();
+        match limit {
+            true => assert!(matches!(error, EsiError::RateLimit { .. }), "{error}"),
+            false => assert!(
+                matches!(error, EsiError::Esi { status: answered, .. } if answered == status),
+                "{error}"
+            ),
+        }
+        assert!(client.limits.held_until().is_some(), "{status}: held");
+        assert_eq!(server.requests().len(), 1, "{status}: not asked again");
+    }
 }
 
 #[tokio::test]
@@ -412,6 +452,21 @@ async fn a_404_ends_pagination_after_page_one_only() {
         .await
         .unwrap_err();
     assert!(error.is_not_found());
+}
+
+#[tokio::test]
+async fn an_empty_body_on_a_page_is_an_error() {
+    let server = Server::start(|_| Reply::new(200, "").header("x-pages", 2)).await;
+    let client = client(&server.base);
+    for number in [1, 2] {
+        let page = client
+            .page::<i32>("p/", &[], number, Freshness::Cached)
+            .await;
+        assert!(
+            matches!(page, Err(EsiError::Deserialize(_))),
+            "page {number}: {page:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -658,4 +713,66 @@ async fn a_dropped_connection_is_unanswered() {
         ..EsiConfig::default()
     }));
     assert!(get(&client).await.unwrap_err().is_unanswered());
+}
+
+#[tokio::test]
+async fn the_errors_left_are_known_until_their_window_ends() {
+    let server = Server::start(|request| match request.page() {
+        1 => Reply::new(200, "[1]")
+            .header("x-pages", 2)
+            .header("x-esi-error-limit-remain", 7)
+            .header("x-esi-error-limit-reset", 1),
+        _ => Reply::new(200, "[2]")
+            .header("x-pages", 2)
+            .header("x-esi-error-limit-remain", 6)
+            .header("x-esi-error-limit-reset", 1),
+    })
+    .await;
+    let client = client(&server.base);
+    assert_eq!(client.errors_left_on("things/1/"), None, "nothing said yet");
+    let _: Page<i32> = client
+        .page("things/1/", &[], 1, Freshness::Cached)
+        .await
+        .unwrap();
+    let (errors, ends) = client.errors_left_on("things/1/").expect("said");
+    assert_eq!(errors, 7);
+    assert!(ends > crate::rt::time::Instant::now());
+    // The route is that of every such path, and the latest response says.
+    let _: Page<i32> = client
+        .page("things/2/", &[], 2, Freshness::Cached)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.errors_left_on("things/3/").map(|left| left.0),
+        Some(6)
+    );
+    assert_eq!(client.errors_left_on("other/1/"), None);
+    // Once the window has ended, what it said is no longer so.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(client.errors_left_on("things/1/"), None);
+}
+
+#[tokio::test]
+async fn a_listing_stops_being_current_when_its_first_page_to_expire_does() {
+    let server = Server::start(|request| {
+        let expires = match request.page() {
+            1 => "Mon, 02 Jan 2040 00:10:00 GMT",
+            _ => "Mon, 02 Jan 2040 00:05:00 GMT",
+        };
+        Reply::new(200, "[1]")
+            .header("x-pages", 2)
+            .header("date", "Mon, 02 Jan 2040 00:00:00 GMT")
+            .header("expires", expires)
+    })
+    .await;
+    let store: cache::SharedStore = Arc::new(cache::MemoryStore::new());
+    let client = stored_client(&server.base, &store);
+    assert_eq!(client.cached_until("p/").await, None, "nothing cached");
+    let _: Page<i32> = client.page("p/", &[], 1, Freshness::Cached).await.unwrap();
+    assert_eq!(client.cached_until("p/").await, None, "page 2 is not");
+    let _: Page<i32> = client.page("p/", &[], 2, Freshness::Cached).await.unwrap();
+    // Expiry is the arrival time and the lifetime the server gave: 10 and 5 minutes.
+    let now = unix_now();
+    let until = client.cached_until("p/").await.unwrap();
+    assert!((until - (now + 300)).abs() <= 2, "{until} against {now}");
 }

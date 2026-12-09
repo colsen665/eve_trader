@@ -13,7 +13,12 @@ pub fn group_digits(digits: &str) -> String {
 /// Format a number with thousands separators and the given number of decimals.
 pub fn format_number(value: f64, decimals: usize) -> String {
     let text = format!("{:.*}", decimals, value.abs());
-    let sign = if value < 0.0 { "-" } else { "" };
+    // No sign for what rounds to nothing: -0.0 and -0.001 are not shown as -0.00.
+    let sign = if value < 0.0 && text.bytes().any(|digit| matches!(digit, b'1'..=b'9')) {
+        "-"
+    } else {
+        ""
+    };
     match text.split_once('.') {
         Some((int_part, frac_part)) => format!("{}{}.{}", sign, group_digits(int_part), frac_part),
         None => format!("{}{}", sign, group_digits(&text)),
@@ -55,7 +60,8 @@ pub fn short(value: f64) -> String {
             return format!("{scaled:.decimals$}{letter}");
         }
     }
-    format!("{value:.2}")
+    // Rounding to nothing reads 0.00, not -0.00.
+    format!("{value:.2}").replace("-0.00", "0.00")
 }
 
 /// Reads an amount such as `60000`, `60,000`, `60k`, `1.5M`, or `2B`. It has to be above zero.
@@ -102,9 +108,21 @@ pub fn age(seconds: i64) -> String {
 }
 
 /// Text from outside, such as ESI's, with every control character replaced, so that a terminal
-/// it is printed to obeys none of it and no line breaks in it.
+/// it is printed to obeys none of it and no line breaks in it. So is every character that reorders
+/// the text around it, the left-to-right and right-to-left marks, embeddings, overrides and
+/// isolates, and the Arabic letter mark: they would show a name or a contract's title in an order
+/// other than the one it is stored in, so that the end of a line is not the end of its text.
 pub fn printable(text: &str) -> String {
-    text.replace(char::is_control, "\u{fffd}")
+    let reorders = |letter: char| {
+        matches!(
+            letter,
+            '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{61c}'
+        )
+    };
+    text.replace(
+        |letter: char| letter.is_control() || reorders(letter),
+        "\u{fffd}",
+    )
 }
 
 #[cfg(test)]
@@ -118,6 +136,29 @@ mod tests {
             "a\u{fffd}[31mb\u{fffd}2Jc\u{fffd}d\u{fffd}e"
         );
         assert_eq!(printable("Jita IV - Moon 4 ü"), "Jita IV - Moon 4 ü");
+    }
+
+    #[test]
+    fn characters_that_reorder_text_are_replaced() {
+        // The marks, the embeddings and overrides, the isolates, and the Arabic letter mark.
+        let reorder = ('\u{200e}'..='\u{200f}')
+            .chain('\u{202a}'..='\u{202e}')
+            .chain('\u{2066}'..='\u{2069}')
+            .chain(['\u{61c}']);
+        for mark in reorder {
+            let text = format!("Cheap{mark}ships");
+            assert_eq!(printable(&text), "Cheap\u{fffd}ships", "{:x}", mark as u32);
+        }
+        let text = "\u{202e}gnp.exe";
+        assert_eq!(printable(text), "\u{fffd}gnp.exe");
+        // Those next to them stay: a joiner, spaces and marks of no direction, and the characters beside the ranges.
+        for kept in [
+            '\u{200b}', '\u{200d}', '\u{2060}', '\u{2065}', '\u{202f}', '\u{2070}',
+        ] {
+            let text = format!("a{kept}b");
+            assert_eq!(printable(&text), text, "{:x}", kept as u32);
+        }
+        assert_eq!(printable("שלום עולם مرحبا"), "שלום עולם مرحبا");
     }
 
     #[test]
@@ -177,6 +218,17 @@ mod tests {
         assert_eq!(format_number(1234567.891, 2), "1,234,567.89");
         assert_eq!(format_number(-1234.5, 1), "-1,234.5");
         assert_eq!(format_number(999.0, 0), "999");
+    }
+
+    #[test]
+    fn nothing_is_never_shown_with_a_sign() {
+        let nothing = [-0.0, -0.001, -0.004];
+        assert_eq!(nothing.map(|value| format_number(value, 2)), ["0.00"; 3]);
+        assert_eq!(format_number(-0.4, 0), "0");
+        assert_eq!(format_number(-0.006, 2), "-0.01");
+        assert_eq!(nothing.map(short), ["0.00"; 3]);
+        assert_eq!(short(-0.001), "0.00");
+        assert_eq!(short(-12.5), "-12.50");
     }
 
     #[test]

@@ -59,6 +59,16 @@ pub struct Share {
     pub highest_ask: f64,
     pub lowest_bid: f64,
     pub bids: Vec<Sold>,
+    /// What is sold of each ask into each bid, in the order of the walk, so that units of one ask,
+    /// such as a contract's, can be told from the others (ADR 0030).
+    pub parts: Vec<Part>,
+}
+
+/// Units of one ask, by its index among the candidate's, sold into one bid.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Part {
+    pub ask: usize,
+    pub sold: Sold,
 }
 
 /// What is carried of each candidate, in their order, and the profit after tax.
@@ -72,6 +82,7 @@ pub struct Fill {
 #[derive(Debug, Clone, Copy)]
 struct Segment {
     ask: f64,
+    ask_index: usize,
     bid: f64,
     bid_index: usize,
     units: u64,
@@ -121,11 +132,11 @@ impl Room {
 fn segments(candidate: &Candidate, usable: &[bool], keep: f64) -> Vec<Segment> {
     let mut found = Vec::new();
     let mut bids = (0..candidate.bids.len()).filter(|&index| usable[index]);
-    let mut asks = candidate.asks.iter();
+    let mut asks = candidate.asks.iter().enumerate();
     let (mut bid, mut ask) = (bids.next(), asks.next());
     let mut bid_left = bid.map_or(0, |index| candidate.bids[index].units);
-    let mut ask_left = ask.map_or(0, |ask| ask.units);
-    while let (Some(index), Some(offer)) = (bid, ask) {
+    let mut ask_left = ask.map_or(0, |(_, ask)| ask.units);
+    while let (Some(index), Some((ask_index, offer))) = (bid, ask) {
         let price = candidate.bids[index].price;
         if price * keep <= offer.price {
             break;
@@ -134,6 +145,7 @@ fn segments(candidate: &Candidate, usable: &[bool], keep: f64) -> Vec<Segment> {
         if units > 0 {
             found.push(Segment {
                 ask: offer.price,
+                ask_index,
                 bid: price,
                 bid_index: index,
                 units,
@@ -147,7 +159,7 @@ fn segments(candidate: &Candidate, usable: &[bool], keep: f64) -> Vec<Segment> {
         }
         if ask_left == 0 {
             ask = asks.next();
-            ask_left = ask.map_or(0, |ask| ask.units);
+            ask_left = ask.map_or(0, |(_, ask)| ask.units);
         }
     }
     found
@@ -382,6 +394,15 @@ fn share(candidate: &Candidate, segments: &[Segment], units: u64) -> Share {
         share.sale += count as f64 * segment.bid;
         share.highest_ask = segment.ask;
         share.lowest_bid = segment.bid;
+        let bid = &candidate.bids[segment.bid_index];
+        share.parts.push(Part {
+            ask: segment.ask_index,
+            sold: Sold {
+                order_id: bid.order_id,
+                units: count,
+                price: bid.price,
+            },
+        });
     }
     share.bids = per_bid(segments, units)
         .into_iter()
@@ -455,6 +476,21 @@ pub(crate) mod tests {
             (fill.shares[0].highest_ask, fill.shares[0].lowest_bid),
             (12.0, 18.0)
         );
+    }
+
+    #[test]
+    fn the_parts_say_which_ask_sold_into_which_bid() {
+        // An ask at no cost, as a contract's units are, before a sell order (ADR 0030).
+        let one = item(1.0, &[(0.0, 3), (10.0, 5)], &[(20.0, 4, 1), (12.0, 9, 1)]);
+        let fill = fill(&[one], &OPEN, 0.0).unwrap();
+        let parts: Vec<(usize, i64, u64)> = fill.shares[0]
+            .parts
+            .iter()
+            .map(|part| (part.ask, part.sold.order_id, part.sold.units))
+            .collect();
+        assert_eq!(parts, [(0, 0, 3), (1, 0, 1), (1, 1, 4)]);
+        assert_eq!(sold(&fill.shares[0]), [(0, 4), (1, 4)]);
+        assert_eq!(fill.profit, 60.0 + 10.0 + 8.0);
     }
 
     #[test]

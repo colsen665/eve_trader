@@ -61,6 +61,17 @@ const OPTIONS: &[Spec] = &[
         "--structures",
         "Include player structures, flagged. Whether you can dock there is not known",
     ),
+    flag(
+        "--contracts",
+        "Buy public item-exchange contracts too, asking ESI for the items of up to \
+         --contract-scan-count of them a scan, and the view the rest between scans. Off by default",
+    ),
+    with(
+        "--contract-scan-count",
+        "N",
+        "How many contracts a scan asks the items of with --contracts, newest first: 1 to 50000. \
+         500 by default",
+    ),
     with(
         "--cargo",
         "M3",
@@ -174,7 +185,10 @@ const OPTIONS: &[Spec] = &[
         "N",
         "Use cached responses up to N minutes past their expiry, 0 by default",
     ),
-    flag("--expire", "Ask ESI even when a cached response is current"),
+    flag(
+        "--expire",
+        "Ask ESI even when a cached response is current, except for a contract's items",
+    ),
     with(
         "--max-inflight",
         "N",
@@ -538,5 +552,86 @@ mod tests {
             .flat_map(options_in)
             .collect();
         assert_eq!(named, table);
+    }
+
+    #[test]
+    fn the_help_and_the_readme_explain_the_letter_c_that_is_no_warning() {
+        let help: String = help().split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("C: buys a public contract"), "{help}");
+        let readme: String = include_str!("../README.md")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for part in [
+            "also has `C` after them",
+            "`C` marks and does not warn",
+            "`F` and `--hide-flagged` leave the haul in",
+        ] {
+            assert!(readme.contains(part), "{part}");
+        }
+    }
+
+    #[test]
+    fn contracts_are_a_flag_in_the_help_and_the_readme_that_say_they_are_off_by_default() {
+        let spec = OPTIONS
+            .iter()
+            .find(|spec| spec.name == "--contracts")
+            .unwrap();
+        assert!(spec.value.is_none(), "a flag takes no value");
+        let args = Args::parse(["--contracts".to_string()]).unwrap();
+        assert!(args.has("--contracts"));
+        let help: String = help().split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            help.contains("--contracts Buy public item-exchange contracts too, asking ESI for the items of up to --contract-scan-count of them a scan, and the view the rest between scans. Off by default"),
+            "{help}"
+        );
+        let readme = include_str!("../README.md");
+        let row = readme
+            .lines()
+            .find(|line| line.starts_with("| `--contracts`"));
+        let row = row.expect("a row for --contracts");
+        for part in [
+            "at most `--contract-scan-count` a scan",
+            "Off by default",
+            "`--interest`",
+        ] {
+            assert!(row.contains(part), "{part} in {row}");
+        }
+        // Its row follows --structures, as the help's does.
+        let rows: Vec<&str> = readme
+            .lines()
+            .filter(|line| line.starts_with("| `--"))
+            .collect();
+        let at = |name: &str| {
+            rows.iter()
+                .position(|row| row.starts_with(&format!("| `{name}")))
+        };
+        assert_eq!(at("--contracts"), at("--structures").map(|at| at + 1));
+        let names: Vec<&str> = OPTIONS.iter().map(|spec| spec.name).collect();
+        let at = |name: &str| names.iter().position(|it| *it == name).unwrap();
+        assert_eq!(at("--contracts"), at("--structures") + 1);
+    }
+
+    #[test]
+    fn the_contract_scan_count_follows_contracts_in_the_help_and_the_readme_with_its_bounds() {
+        let spec = OPTIONS
+            .iter()
+            .find(|spec| spec.name == "--contract-scan-count")
+            .unwrap();
+        assert_eq!(spec.value, Some("N"));
+        let names: Vec<&str> = OPTIONS.iter().map(|spec| spec.name).collect();
+        let at = |name: &str| names.iter().position(|it| *it == name).unwrap();
+        assert_eq!(at("--contract-scan-count"), at("--contracts") + 1);
+        let args = Args::parse(["--contract-scan-count".to_string(), "7".to_string()]).unwrap();
+        assert_eq!(args.value("--contract-scan-count"), Some("7"));
+        let readme = include_str!("../README.md");
+        let row = readme
+            .lines()
+            .find(|line| line.starts_with("| `--contract-scan-count N`"))
+            .expect("a row for --contract-scan-count");
+        for part in ["1 to 50000", "500 by default", "`--contracts`"] {
+            assert!(row.contains(part), "{part} in {row}");
+        }
+        assert!(spec.help.contains("1 to 50000") && spec.help.contains("500 by default"));
     }
 }

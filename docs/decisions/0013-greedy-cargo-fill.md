@@ -16,6 +16,13 @@ Filling a hold under several limits with whole units is a knapsack problem.
   only the most profitable of them is offered, which gives the same result as keeping each; and when
   a bid is dropped for its `min_volume`, the whole fill runs again, every item under every weighting,
   so the room it frees can go to another item, rather than that item alone being walked again.
+- With contracts (ADR 0030; chosen by the user on 2026-12-08): a contract's items are asks
+  at no cost before the sell orders of their type, in the same fill. The hold is filled for each
+  place with market goods alone and with each contract alone; the contracts that raise the profit,
+  net of their prices, are added in order of that gain, each kept when the profit is higher with it.
+  Each kept contract has to pay its price and the minimum profit from its own sales, and the budget
+  of the fill is less the prices. A contract is kept only while the deal meets every minimum, down
+  to the market goods alone, as ADR 0030 says.
 
 ## Consequences
 - The fill is not guaranteed to be the best mix. The help and README say so.

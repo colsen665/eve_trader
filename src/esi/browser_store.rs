@@ -18,7 +18,9 @@ use std::time::Duration;
 /// (RFC 2606) and never resolves, which says the URL names an entry and is not a place to fetch.
 const ENTRY_PREFIX: &str = "https://cache.invalid/eve_trader/esi";
 
-/// The response header that holds when an entry was written, in unix milliseconds.
+/// The response header that holds when an entry counts as written for pruning, in unix
+/// milliseconds: the time the cache gives with the write, later than the write for an entry it
+/// keeps longer.
 #[cfg(target_arch = "wasm32")]
 const WRITTEN: &str = "x-written";
 
@@ -138,12 +140,17 @@ mod store {
         /// `put` adds the entry once it has read the whole body, replacing the one under the same
         /// URL in the same step, so a `match` running meanwhile finds the old entry or the new one,
         /// never a part of either. That is the Cache API's specification; it is not observed here.
-        fn write<'a>(&'a self, key: &'a str, bytes: Vec<u8>) -> StoreFuture<'a, io::Result<()>> {
+        fn write<'a>(
+            &'a self,
+            key: &'a str,
+            bytes: Vec<u8>,
+            written: SystemTime,
+        ) -> StoreFuture<'a, io::Result<()>> {
             Box::pin(async move {
                 const DOING: &str = "write a cached response";
                 let headers = Headers::new().map_err(|value| js_error(DOING, &value))?;
                 headers
-                    .set(WRITTEN, &written_value(SystemTime::now()))
+                    .set(WRITTEN, &written_value(written))
                     .map_err(|value| js_error(DOING, &value))?;
                 let init = ResponseInit::new();
                 init.set_headers_headers(&headers);

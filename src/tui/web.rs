@@ -71,6 +71,8 @@ impl View {
         let mut app = App::opened(settings, saved.note, kept, notes);
         // The page keeps no presets, and Ctrl-S and Ctrl-O are the browser's (ADR 0033).
         app.offers_presets = false;
+        // It has no fetch between scans, so nothing for `a` to add (ADR 0030).
+        app.offers_found = false;
         let (sender, receiver) = mpsc::unbounded_channel();
         let log = sender.clone();
         let client = EsiClient::new(EsiConfig {

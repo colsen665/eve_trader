@@ -217,11 +217,15 @@ async fn report(
     let client = Arc::new(EsiClient::new(config(args, paths)?));
     let engine = Engine::new(statics, client, &paths.data);
     let plan = engine.plan(&options.query, options.params.bids.needs_asks())?;
+    let plan = plan.within(options.params.limits.budget);
     let note = engine.interest.lock().unwrap().note.clone();
     if let Some(note) = note {
         eprintln!("warning: {note}");
     }
     let interest = args.has("--interest");
+    if interest && options.query.contracts {
+        eprintln!("warning: --contracts does not apply with --interest: no contracts are fetched");
+    }
     let before = engine.order_tokens();
     let loaded = match interest {
         true => load_interest(&engine, &options, plan).await,
@@ -246,6 +250,12 @@ async fn report(
     let loaded = loaded?;
     if let Some(error) = &loaded.averages_error {
         eprintln!("warning: {error}");
+    }
+    if let Some(contracts) = &loaded.contracts {
+        eprintln!("{}", contracts.text());
+        for warning in contracts.warnings() {
+            eprintln!("warning: {warning}");
+        }
     }
     let now = unix_now();
     let started = Instant::now();
@@ -343,6 +353,9 @@ async fn load_interest(
 async fn scan_stats(args: &Args, paths: &Paths, statics: &StaticData) -> Result<(), String> {
     let options = options(&Settings::from_args(args), statics, false)?;
     let query = options.query;
+    if query.contracts {
+        eprintln!("warning: --contracts does not apply to --scan-stats: no contracts are fetched");
+    }
     let client = Arc::new(EsiClient::new(config(args, paths)?));
     let graph = Graph::new(statics);
     let ends = Ends::find(&query, &graph, statics);

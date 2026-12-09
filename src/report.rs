@@ -2,7 +2,7 @@
 
 use crate::deals::flags::LEGEND;
 use crate::deals::search::Found;
-use crate::deals::{Deal, Line};
+use crate::deals::{Deal, Line, Lot, LotItem};
 use crate::format::{age, format_number, printable, short};
 use crate::graph::Graph;
 use crate::market::snapshot::RegionBook;
@@ -34,7 +34,12 @@ impl Report<'_> {
         if self.found.deals.is_empty() {
             text.push_str("No deal meets the limits and minimums.\n");
         }
-        if self.found.deals.iter().any(|deal| deal.flags.any()) {
+        if self
+            .found
+            .deals
+            .iter()
+            .any(|deal| !deal.letters().is_empty())
+        {
             let _ = writeln!(text, "{LEGEND}");
         }
         for warning in warnings(self.books, self.statics) {
@@ -87,7 +92,7 @@ impl Report<'_> {
             .map_or_else(String::new, |tenths| {
                 format!(", lowest security {:.1}", f64::from(tenths) / 10.0)
             });
-        let flags = match deal.flags.letters() {
+        let flags = match deal.letters() {
             letters if letters.is_empty() => String::new(),
             letters => format!(", flags {letters}"),
         };
@@ -124,7 +129,7 @@ impl Report<'_> {
         );
         let shown = deal.lines.iter().take(ITEMS);
         let width = shown
-            .map(|line| self.name(line).chars().count())
+            .map(|line| self.item_name(line.type_id).chars().count())
             .max()
             .unwrap_or(0)
             .max(4);
@@ -146,6 +151,9 @@ impl Report<'_> {
                 short(profit)
             );
         }
+        for lot in &deal.lots {
+            self.lot(text, lot);
+        }
         for other in deal.others.iter().take(3) {
             let _ = writeln!(
                 text,
@@ -161,15 +169,60 @@ impl Report<'_> {
         text.push('\n');
     }
 
+    /// A contract bought whole: what it is, its two volumes, and its items in order of sale value
+    /// per m3, the first [`ITEMS`] of them.
+    fn lot(&self, text: &mut String, lot: &Lot) {
+        let _ = writeln!(text, "   {}", lot_head(lot, self.now));
+        let _ = writeln!(
+            text,
+            "   {} m3 pay its price and the minimum profit, {} m3 in all; carries {} m3 that sell \
+             for {}, profit {}",
+            format_number(lot.viable, 1),
+            format_number(lot.total_volume, 1),
+            format_number(lot.volume, 1),
+            short(lot.sale),
+            short(lot.profit)
+        );
+        let shown: Vec<_> = lot.items.iter().take(ITEMS).collect();
+        let names: Vec<String> = shown
+            .iter()
+            .map(|item| lot_item_entry(&self.item_name(item.type_id), item))
+            .collect();
+        let width = names.iter().map(|name| name.chars().count()).max();
+        let width = width.unwrap_or(0).max(4);
+        let _ = writeln!(
+            text,
+            "   {:>11}  {:<width$} {:>11} {:>8} {:>9}  use",
+            "units", "item", "carried", "sells for", "m3"
+        );
+        for (item, name) in shown.into_iter().zip(&names) {
+            let _ = writeln!(
+                text,
+                "   {:>11}  {:<width$} {:>11} {:>8} {:>9}  {}",
+                format_number(item.units as f64, 0),
+                name,
+                format_number(item.carried as f64, 0),
+                short(item.sale),
+                item.carried_volume()
+                    .map_or("?".to_string(), |it| format_number(it, 1)),
+                item.usage_text()
+            );
+        }
+        let rest = lot.items.len().saturating_sub(ITEMS);
+        if rest > 0 {
+            let _ = writeln!(text, "   and {rest} more items, in the same order");
+        }
+    }
+
     /// Never cut: two thousand names are the same as another in their first 40 letters.
-    fn name(&self, line: &Line) -> String {
+    fn item_name(&self, type_id: i32) -> String {
         self.statics
-            .item(line.type_id)
+            .item(type_id)
             .map_or_else(|| "?".to_string(), |item| printable(&item.name))
     }
 
     fn line(&self, text: &mut String, line: &Line, width: usize) {
-        let name = self.name(line);
+        let name = self.item_name(line.type_id);
         let _ = writeln!(
             text,
             "   {:>11}  {name:<width$} {:>14} {:>14} {:>8} {:>9}  {}",
@@ -191,6 +244,48 @@ impl Report<'_> {
             .route(from, to, self.options.query.route_security)?;
         self.graph.lowest_security(&route)
     }
+}
+
+/// An item's name, with what makes it another entry of the same type.
+pub(crate) fn lot_item_label(name: &str, blueprint_copy: bool) -> String {
+    match blueprint_copy {
+        true => format!("{name} (blueprint copy)"),
+        false => name.to_string(),
+    }
+}
+
+/// An item of a contract as the details and the report list it: its name and what makes it another
+/// entry of the same type, and the mark of an assembled ship, which has to be repackaged at the
+/// source (ADR 0030).
+pub(crate) fn lot_item_entry(name: &str, item: &LotItem) -> String {
+    let label = lot_item_label(name, item.blueprint_copy);
+    match item.assembled_text() {
+        Some(mark) => format!("{label} ({mark})"),
+        None => label,
+    }
+}
+
+/// What a contract is: its number, price, title, issuer, and expiry. ESI gives no name for the
+/// issuer without another request, so the ID stands in for it.
+pub(crate) fn lot_head(lot: &Lot, now: i64) -> String {
+    let price = short(lot.price);
+    let mut parts = vec![format!("Contract {} for {price}", lot.contract_id)];
+    if let Some(title) = lot
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|it| !it.is_empty())
+    {
+        parts.push(format!("\"{}\"", printable(title)));
+    }
+    if let Some(issuer) = lot.issuer_id {
+        parts.push(format!("issuer {issuer}"));
+    }
+    parts.push(match lot.expires - now {
+        left if left > 0 => format!("expires in {}", age(left)),
+        _ => "expired".to_string(),
+    });
+    parts.join(", ")
 }
 
 /// What is wrong with the books.

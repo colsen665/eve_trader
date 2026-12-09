@@ -11,6 +11,7 @@ fn entry(body: &[u8]) -> Entry {
             modified: Some(1_790_000_000),
             expires: 1_790_000_300,
             pages: Some(7),
+            keep_until: None,
         },
         body: body.to_vec(),
     }
@@ -29,8 +30,8 @@ pub(crate) async fn a_response_reads_back_as_written(store: SharedStore) {
     assert_eq!(cache.read("k").await, Some(entry(b"[3]")), "kept apart");
 }
 
-/// The ETag, `Last-Modified`, the expiry, and the page count read back, each with or without a
-/// value, and so does a body that is empty or not text.
+/// The ETag, `Last-Modified`, the expiry, the page count, and the time the entry is kept until
+/// read back, each with or without a value, and so does a body that is empty or not text.
 pub(crate) async fn the_metadata_reads_back(store: SharedStore) {
     let cache = Cache::with_store(store);
     let full = Entry {
@@ -39,6 +40,7 @@ pub(crate) async fn the_metadata_reads_back(store: SharedStore) {
             modified: Some(1_790_000_000),
             expires: 1_790_000_300,
             pages: Some(412),
+            keep_until: Some(1_790_100_000),
         },
         body: b"\n\xff\x00[]\n".to_vec(),
     };
@@ -48,6 +50,7 @@ pub(crate) async fn the_metadata_reads_back(store: SharedStore) {
             modified: None,
             expires: -1,
             pages: None,
+            keep_until: None,
         },
         body: Vec::new(),
     };
@@ -73,7 +76,7 @@ pub(crate) async fn a_damaged_entry_is_a_miss(store: SharedStore) {
         ("not_meta", gzip(b"[1]\n[1]")),
     ];
     for (key, bytes) in damaged {
-        store.write(key, bytes).await.unwrap();
+        store.write(key, bytes, SystemTime::now()).await.unwrap();
     }
     let cache = Cache::with_store(store);
     for key in ["not_gzip", "cut", "no_line", "not_meta"] {
@@ -94,6 +97,33 @@ pub(crate) async fn a_response_is_pruned_after_seven_days(store: SharedStore) {
     assert_eq!(cache.read("k").await, Some(entry(b"[1]")), "under 7 days");
     assert_eq!(cache.prune_at(after + MAX_AGE + minute).await.unwrap(), 1);
     assert_eq!(cache.read("k").await, None, "over 7 days");
+}
+
+/// Pruning keeps a response not rewritten for 7 days while it is kept longer, as a contract's
+/// items are until the contract expires, and deletes it after that.
+pub(crate) async fn a_response_kept_longer_is_not_pruned_before(store: SharedStore) {
+    let cache = Cache::with_store(store);
+    let day = Duration::from_secs(24 * 3600);
+    let now = SystemTime::now();
+    let unix = |time: SystemTime| time.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let mut kept = entry(b"[1]");
+    kept.meta.keep_until = Some(unix(now + 30 * day));
+    let mut soon = entry(b"[3]");
+    soon.meta.keep_until = Some(unix(now + day));
+    cache.write("kept", kept.clone()).await.unwrap();
+    cache.write("soon", soon).await.unwrap();
+    cache.write("plain", entry(b"[2]")).await.unwrap();
+    assert_eq!(cache.prune_at(now + 8 * day).await.unwrap(), 2);
+    assert_eq!(cache.read("plain").await, None);
+    assert_eq!(
+        cache.read("soon").await,
+        None,
+        "kept a day, then 7 like any"
+    );
+    assert_eq!(cache.read("kept").await, Some(kept), "kept until day 30");
+    assert_eq!(cache.prune_at(now + 29 * day).await.unwrap(), 0);
+    assert_eq!(cache.prune_at(now + 31 * day).await.unwrap(), 1);
+    assert_eq!(cache.read("kept").await, None, "pruned after day 30");
 }
 
 /// Clearing deletes every response and counts them.
@@ -142,6 +172,7 @@ against_each_store!(
     the_metadata_reads_back,
     a_damaged_entry_is_a_miss,
     a_response_is_pruned_after_seven_days,
+    a_response_kept_longer_is_not_pruned_before,
     clearing_deletes_every_response,
 );
 
@@ -184,5 +215,6 @@ against_each_browser_store!(
     the_metadata_reads_back,
     a_damaged_entry_is_a_miss,
     a_response_is_pruned_after_seven_days,
+    a_response_kept_longer_is_not_pruned_before,
     clearing_deletes_every_response,
 );

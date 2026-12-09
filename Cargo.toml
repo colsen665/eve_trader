@@ -29,6 +29,8 @@ flate2 = "1"
 # so the parallel iterators run one after another on the page's thread there.
 rayon = "1"
 directories = "6"
+# Display widths for the text the view lays out: ratatui depends on it, at this version.
+unicode-width = "0.2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
@@ -56,6 +58,11 @@ web-time = "1"
 wasm-bindgen = "0.2"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = ["Cache", "CacheStorage", "Headers", "Navigator", "Request", "Response", "ResponseInit", "Storage", "Window"] }
+
+# Its tests run against a local server, never ESI (README.md, "ESI use").
+[[example]]
+name = "count_contracts"
+test = true
 
 # The store-agnostic cache tests, run against the Cache API in a browser (README.md, "Checks").
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]

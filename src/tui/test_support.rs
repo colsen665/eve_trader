@@ -4,7 +4,7 @@ use super::app::App;
 use super::keys::{KeyCode, KeyEvent, KeyModifiers};
 use super::row::{Answer, Checked, Results, Row, State};
 use crate::deals::flags::Flags;
-use crate::deals::{Deal, Extra, Line, Other, Spot};
+use crate::deals::{Deal, Extra, Left, Line, Lot, LotItem, Other, Spot};
 use crate::favorites::Favorite;
 use crate::graph::tests::world;
 use crate::options::{Field, Options, Settings};
@@ -64,6 +64,7 @@ pub(crate) fn row(number: usize) -> Row {
             format!("First Item {number}"),
             format!("Second Item {number}"),
         ],
+        lot_items: Vec::new(),
         others: vec![format!("Other{number} I - Moon 1 - Other Station")],
         of_interest: BTreeSet::new(),
         checked: None,
@@ -77,6 +78,7 @@ pub(crate) fn row(number: usize) -> Row {
             extra: Extra::default(),
             volume: 1234.0,
             lines,
+            lots: Vec::new(),
             as_of: Some(NOW - 60 * (number as i64 + 1)),
             flags: Flags::default(),
             own_tax: None,
@@ -90,6 +92,70 @@ pub(crate) fn row(number: usize) -> Row {
     }
 }
 
+/// A deal with one contract of five items, in order of sale value per m3: one needed for the volume
+/// that pays, one carried beyond it, one left at the source though a bid takes it, one valued at 0
+/// since no bid takes it, and a blueprint copy. The sale of those left is -0.0, as a sum of nothing
+/// gave it, which is shown as 0.
+pub(crate) fn with_contract() -> Row {
+    let item = |type_id: i32, units: u64, carried: u64, needed: u64, sale: f64| LotItem {
+        type_id,
+        units,
+        carried,
+        needed,
+        sale,
+        volume: Some(1.5),
+        blueprint_copy: false,
+        left: None,
+        assembled: 0,
+        bids: Vec::new(),
+        flags: Flags::default(),
+    };
+    let items = vec![
+        item(11, 10, 10, 4, 5e6),
+        LotItem {
+            left: Some(Left::NoRoom),
+            ..item(12, 100, 50, 0, 1e6)
+        },
+        LotItem {
+            left: Some(Left::NoRoom),
+            ..item(13, 20, 0, 0, -0.0)
+        },
+        LotItem {
+            left: Some(Left::NoBuyOrder),
+            ..item(14, 1, 0, 0, -0.0)
+        },
+        LotItem {
+            blueprint_copy: true,
+            left: Some(Left::BlueprintCopy),
+            ..item(15, 1, 0, 0, -0.0)
+        },
+    ];
+    let mut row = row(0);
+    row.deal.lots = vec![Lot {
+        contract_id: 7_654_321,
+        price: 150e6,
+        title: Some("Cheap ships".to_string()),
+        issuer_id: Some(2_112_000_001),
+        expires: NOW + 2 * 86_400 + 3_600,
+        items,
+        sale: 6e6,
+        profit: 25e6,
+        volume: 90.0,
+        viable: 120.0,
+        total_volume: 2_500.0,
+        flags: Flags::default(),
+    }];
+    let names = [
+        "Alpha Module",
+        "Beta Charge",
+        "Gamma Ore",
+        "Abyssal Module",
+        "Alpha Blueprint",
+    ];
+    row.lot_items = vec![names.map(str::to_string).to_vec()];
+    row
+}
+
 pub(crate) fn checked(state: State) -> Checked {
     Checked {
         state,
@@ -97,6 +163,8 @@ pub(crate) fn checked(state: State) -> Checked {
         before: [50e6, 200e6, 1234.0],
         after: (state != State::Gone && state != State::Filtered).then_some([40e6, 200e6, 1234.0]),
         changes: Vec::new(),
+        lots: Vec::new(),
+        lot_names: Default::default(),
         without: None,
         problems: Vec::new(),
         items: (2, 2),

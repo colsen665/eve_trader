@@ -1,6 +1,7 @@
 //! What is different between a deal and the same haul after a re-check (ADR 0016).
 
-use super::{Deal, Line};
+use super::{Deal, Left, Line, Lot};
+use crate::deals::fill::Sold;
 
 /// The figures of one item that a person trading it acts on.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,34 +34,102 @@ pub struct Change {
 
 /// The items that changed, those of `before` first. `after` is `None` for a haul that is gone.
 pub fn changes(before: &Deal, after: Option<&Deal>) -> Vec<Change> {
-    let lines = |deal: Option<&Deal>| deal.map_or(Vec::new(), |deal| deal.lines.clone());
-    let after = lines(after);
-    let figures = |lines: &[Line], type_id| {
-        let line = lines.iter().find(|line| line.type_id == type_id);
-        line.map(Figures::of)
+    let after = after.map_or(&[][..], |deal| &deal.lines[..]);
+    let found = differ(&before.lines, after, |line| line.type_id, Figures::of);
+    let change = |(type_id, before, after)| Change {
+        type_id,
+        before,
+        after,
     };
-    let new = after.iter().filter(|line| {
-        let known = |old: &Line| old.type_id == line.type_id;
-        !before.lines.iter().any(known)
-    });
+    found.into_iter().map(change).collect()
+}
+
+/// The entries of `before` and then those new in `after`, by `key`, with their figures on each
+/// side where those differ.
+fn differ<T, K: PartialEq + Copy, F: PartialEq>(
+    before: &[T],
+    after: &[T],
+    key: impl Fn(&T) -> K,
+    figures: impl Fn(&T) -> F,
+) -> Vec<(K, Option<F>, Option<F>)> {
+    let of = |entries: &[T], id: K| entries.iter().find(|it| key(it) == id).map(&figures);
+    let new = after
+        .iter()
+        .filter(|entry| !before.iter().any(|old| key(old) == key(entry)));
     before
-        .lines
         .iter()
         .chain(new)
-        .map(|line| Change {
-            type_id: line.type_id,
-            before: figures(&before.lines, line.type_id),
-            after: figures(&after, line.type_id),
-        })
-        .filter(|change| change.before != change.after)
+        .map(|entry| (key(entry), of(before, key(entry)), of(after, key(entry))))
+        .filter(|(_, before, after)| before != after)
         .collect()
+}
+
+/// The figures of a contract that a person buying it acts on: its profit, and for each item, the
+/// units carried and what they sell to (ADR 0030).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LotFigures {
+    pub profit: f64,
+    /// By type, and a blueprint copy after the type's other units.
+    pub items: Vec<LotItemFigures>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LotItemFigures {
+    pub type_id: i32,
+    pub blueprint_copy: bool,
+    pub carried: u64,
+    pub bids: Vec<Sold>,
+}
+
+impl LotFigures {
+    fn of(lot: &Lot) -> Self {
+        let mut items: Vec<LotItemFigures> = lot
+            .items
+            .iter()
+            // A rig left as lost carries nothing and shares its type with the rig that is carried.
+            .filter(|item| item.left != Some(Left::RigLost))
+            .map(|item| LotItemFigures {
+                type_id: item.type_id,
+                blueprint_copy: item.blueprint_copy,
+                carried: item.carried,
+                bids: item.bids.clone(),
+            })
+            .collect();
+        items.sort_by_key(|item| (item.type_id, item.blueprint_copy));
+        Self {
+            profit: lot.profit,
+            items,
+        }
+    }
+}
+
+/// A contract whose figures changed. Without figures before it is new in the deal, and without
+/// figures after it is no longer in it: gone from the listing, or no longer worth buying.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LotChange {
+    pub contract_id: i64,
+    pub before: Option<LotFigures>,
+    pub after: Option<LotFigures>,
+}
+
+/// The contracts that changed, those of `before` first. `after` is `None` for a haul that is gone.
+pub fn lot_changes(before: &Deal, after: Option<&Deal>) -> Vec<LotChange> {
+    let after = after.map_or(&[][..], |deal| &deal.lots[..]);
+    let key = |lot: &Lot| lot.contract_id;
+    let found = differ(&before.lots, after, key, LotFigures::of);
+    let change = |(contract_id, before, after)| LotChange {
+        contract_id,
+        before,
+        after,
+    };
+    found.into_iter().map(change).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::deals::flags::Flags;
-    use crate::deals::{Extra, Spot};
+    use crate::deals::{Extra, LotItem, Spot};
 
     fn line(type_id: i32, units: u64, profit: f64) -> Line {
         Line {
@@ -92,6 +161,7 @@ mod tests {
             extra: Extra::default(),
             volume: 1.0,
             lines,
+            lots: Vec::new(),
             as_of: None,
             flags: Flags::default(),
             own_tax: None,
@@ -148,6 +218,108 @@ mod tests {
         }
         let same = deal(vec![base.clone()]);
         assert!(changes(&same, Some(&same)).is_empty());
+    }
+
+    fn lot(contract_id: i64, carried: u64, profit: f64) -> Lot {
+        let item = |type_id: i32, carried: u64| LotItem {
+            type_id,
+            units: 10,
+            carried,
+            needed: 0,
+            sale: 0.0,
+            volume: Some(1.0),
+            blueprint_copy: false,
+            left: None,
+            assembled: 0,
+            bids: vec![Sold {
+                order_id: 1,
+                units: carried,
+                price: 20.0,
+            }],
+            flags: Flags::default(),
+        };
+        Lot {
+            contract_id,
+            price: 100.0,
+            title: None,
+            issuer_id: None,
+            expires: 0,
+            items: vec![item(1, carried), item(2, 0)],
+            sale: 0.0,
+            profit,
+            volume: 0.0,
+            viable: 0.0,
+            total_volume: 0.0,
+            flags: Flags::default(),
+        }
+    }
+
+    fn with_lots(lots: Vec<Lot>) -> Deal {
+        Deal {
+            lots,
+            ..deal(Vec::new())
+        }
+    }
+
+    #[test]
+    fn a_contract_that_changed_came_or_went_is_listed() {
+        let before = with_lots(vec![lot(7, 5, 50.0), lot(8, 5, 50.0), lot(9, 5, 50.0)]);
+        let after = with_lots(vec![lot(10, 1, 9.0), lot(7, 5, 50.0), lot(9, 4, 50.0)]);
+        let found = lot_changes(&before, Some(&after));
+        let shown: Vec<_> = found
+            .iter()
+            .map(|it| (it.contract_id, it.before.is_some(), it.after.is_some()))
+            .collect();
+        assert_eq!(
+            shown,
+            [(8, true, false), (9, true, true), (10, false, true)]
+        );
+        let gone = lot_changes(&before, None);
+        assert_eq!(gone.len(), 3);
+        assert!(gone.iter().all(|change| change.after.is_none()));
+        assert!(lot_changes(&before, Some(&before)).is_empty());
+    }
+
+    #[test]
+    fn a_contracts_profit_units_and_bids_each_count_as_a_change() {
+        let base = lot(7, 5, 50.0);
+        let mut moved = base.clone();
+        moved.items[0].bids[0].order_id = 2;
+        let mut lower = base.clone();
+        lower.items[0].bids[0].price = 19.0;
+        let mut copy = base.clone();
+        copy.items[1].blueprint_copy = true;
+        for changed in [lot(7, 4, 50.0), lot(7, 5, 49.0), moved, lower, copy] {
+            let after = with_lots(vec![changed.clone()]);
+            let found = lot_changes(&with_lots(vec![base.clone()]), Some(&after));
+            assert_eq!(found.len(), 1, "{changed:?}");
+        }
+        // The order the items are listed in is no change.
+        let mut turned = base.clone();
+        turned.items.reverse();
+        let after = with_lots(vec![turned]);
+        assert!(lot_changes(&with_lots(vec![base]), Some(&after)).is_empty());
+    }
+
+    #[test]
+    fn a_rig_left_as_lost_shares_no_entry_with_the_rig_of_its_type_that_is_carried() {
+        // Type 1 is carried, and 10 more units of it are taken as fitted and lost.
+        let mut base = lot(7, 5, 50.0);
+        let mut lost = base.items[0].clone();
+        (lost.carried, lost.left, lost.bids) = (0, Some(Left::RigLost), Vec::new());
+        base.items.push(lost);
+        let figures = LotFigures::of(&base);
+        let types: Vec<(i32, u64)> = figures
+            .items
+            .iter()
+            .map(|it| (it.type_id, it.carried))
+            .collect();
+        assert_eq!(types, [(1, 5), (2, 0)]);
+        // So it is the carried one that a change of units is read from.
+        let mut fewer = base.clone();
+        fewer.items[0].carried = 4;
+        let found = lot_changes(&with_lots(vec![base]), Some(&with_lots(vec![fewer])));
+        assert_eq!(found.len(), 1);
     }
 
     #[test]

@@ -1230,7 +1230,7 @@ async fn a_book_that_failed_is_not_scored_and_its_pairs_are_kept() {
     assert!(!problem, "{said}");
     assert_eq!(
         said,
-        "1 items paid alone in the hold. 3 are of interest for holds of 512 to 1,023 m3"
+        "1 item paid alone in the hold. 3 are of interest for holds of 512 to 1,023 m3"
     );
     let top = engine.interest.lock().unwrap().top(9, TAKEN);
     let order: Vec<(i32, f64)> = top
@@ -2102,4 +2102,36 @@ async fn a_search_answers_for_the_pairs_it_covers() {
     );
     assert_eq!(answers[1], None, "not covered");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+mod background;
+mod contracts;
+
+#[test]
+fn the_scan_log_says_item_and_is_for_a_count_of_one() {
+    let holds = "512 to 1,023 m3";
+    for (found, kept, said) in [
+        (
+            1,
+            1,
+            "1 item paid alone in the hold. 1 is of interest for holds of 512 to 1,023 m3",
+        ),
+        (
+            1,
+            2,
+            "1 item paid alone in the hold. 2 are of interest for holds of 512 to 1,023 m3",
+        ),
+        (
+            2,
+            1,
+            "2 items paid alone in the hold. 1 is of interest for holds of 512 to 1,023 m3",
+        ),
+        (
+            0,
+            0,
+            "0 items paid alone in the hold. 0 are of interest for holds of 512 to 1,023 m3",
+        ),
+    ] {
+        assert_eq!(scored_text(found, kept, holds), said);
+    }
 }

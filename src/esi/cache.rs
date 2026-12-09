@@ -2,9 +2,11 @@
 //! pruned. Where the entries are kept is a [`CacheStore`]: a directory of gzipped files natively
 //! ([`FileStore`]), memory in the tests and in a page without lasting storage ([`MemoryStore`]),
 //! and the browser's Cache API in the page (ADR 0027). An entry is kept past its expiry so its
-//! ETag can be sent back, and is replaced by the next response.
+//! ETag can be sent back, and is replaced by the next response. One not rewritten for [`MAX_AGE`]
+//! is pruned, except one that does not change before a later time, such as a contract's items
+//! until the contract expires (ADR 0030), which is kept until then ([`Meta::keep_until`]).
 
-use crate::rt::clock::SystemTime;
+use crate::rt::clock::{SystemTime, UNIX_EPOCH};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -21,7 +23,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Responses not rewritten for this long are deleted at startup.
+/// Responses not rewritten for this long are deleted at startup, unless they are kept longer
+/// ([`Meta::keep_until`]).
 pub const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// What is kept about a response beside its body.
@@ -33,6 +36,12 @@ pub struct Meta {
     /// When the response stops being current, in unix seconds of this machine's clock.
     pub expires: i64,
     pub pages: Option<u32>,
+    /// Until when the response does not change, in unix seconds of this machine's clock, when the
+    /// request said so, as for a contract's items. It answers from the cache until then, and is
+    /// not pruned before. Left out of the stored metadata when there is none, so entries written
+    /// before it existed read the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_until: Option<i64>,
 }
 
 /// A response's metadata and its body, not yet deserialized.
@@ -75,10 +84,17 @@ pub trait CacheStore: fmt::Debug {
     /// error, such as a file that does not read, as a miss.
     fn read<'a>(&'a self, key: &'a str) -> StoreFuture<'a, io::Result<Option<Vec<u8>>>>;
 
-    /// Keeps `bytes` under `key`, replacing what was there, and notes the time of writing for
-    /// [`prune`](Self::prune). A read sees all of the old bytes or all of the new ones, never a
-    /// part, since another request can read the key while it is written.
-    fn write<'a>(&'a self, key: &'a str, bytes: Vec<u8>) -> StoreFuture<'a, io::Result<()>>;
+    /// Keeps `bytes` under `key`, replacing what was there, and notes `written` as its time of
+    /// writing for [`prune`](Self::prune). The cache gives the time of the call, or a later one
+    /// for an entry it keeps longer ([`Meta::keep_until`]), so a store prunes by that one time and
+    /// never reads an entry to prune it. A read sees all of the old bytes or all of the new ones,
+    /// never a part, since another request can read the key while it is written.
+    fn write<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+        written: SystemTime,
+    ) -> StoreFuture<'a, io::Result<()>>;
 
     /// Deletes the entries last written before `limit`, and returns how many it deleted. An entry
     /// that cannot be deleted is passed over.
@@ -118,10 +134,11 @@ impl Cache {
 
     /// Stores a response, replacing what was there.
     pub async fn write(&self, key: &str, entry: Entry) -> io::Result<()> {
+        let written = written_for_prune(SystemTime::now(), entry.meta.keep_until);
         let bytes = crate::rt::spawn_blocking(move || encode(&entry))
             .await
             .map_err(io::Error::other)??;
-        self.store.write(key, bytes).await
+        self.store.write(key, bytes, written).await
     }
 
     /// Deletes responses that have not been rewritten for [`MAX_AGE`], and returns how many.
@@ -141,6 +158,16 @@ impl Cache {
     pub async fn clear(&self) -> io::Result<usize> {
         self.store.clear().await
     }
+}
+
+/// The time an entry written `now` counts as written for pruning: `now`, or for an entry kept until
+/// a later time, that time less [`MAX_AGE`] when it is later, so that pruning, which deletes what
+/// was written over [`MAX_AGE`] ago, keeps it until then.
+fn written_for_prune(now: SystemTime, keep_until: Option<i64>) -> SystemTime {
+    keep_until
+        .and_then(|until| UNIX_EPOCH.checked_add(Duration::from_secs(until.max(0) as u64)))
+        .and_then(|until| until.checked_sub(MAX_AGE))
+        .map_or(now, |kept| kept.max(now))
 }
 
 /// Entries as gzipped files in one directory, `{key}.json.gz`, which the first write creates.
@@ -189,7 +216,13 @@ impl CacheStore for FileStore {
     }
 
     /// The bytes are written to a temporary file and renamed, so a reader never sees half of them.
-    fn write<'a>(&'a self, key: &'a str, bytes: Vec<u8>) -> StoreFuture<'a, io::Result<()>> {
+    /// `written` becomes the file's modification time, which may be in the future.
+    fn write<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+        written: SystemTime,
+    ) -> StoreFuture<'a, io::Result<()>> {
         let path = self.path(key);
         let count = TEMP_COUNT.fetch_add(1, Ordering::Relaxed);
         let temp = self
@@ -198,7 +231,10 @@ impl CacheStore for FileStore {
         let dir = self.dir.clone();
         Box::pin(blocking(move || {
             std::fs::create_dir_all(dir)?;
-            std::fs::write(&temp, bytes)?;
+            let mut file = std::fs::File::create(&temp)?;
+            file.write_all(&bytes)?;
+            file.set_modified(written)?;
+            drop(file);
             std::fs::rename(&temp, path)
         }))
     }
@@ -275,8 +311,12 @@ impl CacheStore for MemoryStore {
         Box::pin(std::future::ready(Ok(bytes)))
     }
 
-    fn write<'a>(&'a self, key: &'a str, bytes: Vec<u8>) -> StoreFuture<'a, io::Result<()>> {
-        let written = SystemTime::now();
+    fn write<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+        written: SystemTime,
+    ) -> StoreFuture<'a, io::Result<()>> {
         let mut entries = self.entries.lock().unwrap();
         entries.insert(key.to_string(), (bytes, written));
         Box::pin(std::future::ready(Ok(())))
@@ -369,6 +409,7 @@ mod tests {
                 modified: Some(1_790_000_000),
                 expires: 1_790_000_300,
                 pages: Some(7),
+                keep_until: None,
             },
             body: body.as_bytes().to_vec(),
         }

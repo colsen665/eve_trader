@@ -20,7 +20,7 @@ implements, in `docs/decisions/`.
 | [0010](docs/decisions/0010-deliver-anywhere-in-range.md) | Deliver anywhere in a buy order's range | user; gate distance on the full graph: plan | Accepted. The merging of deals is superseded by 0019 |
 | [0011](docs/decisions/0011-limits-and-collateral.md) | Limits, and what collateral means | user | Accepted |
 | [0012](docs/decisions/0012-bound-and-prune-search.md) | Bound-and-prune deal search | plan | Accepted |
-| [0013](docs/decisions/0013-greedy-cargo-fill.md) | Greedy cargo fill | plan | Accepted |
+| [0013](docs/decisions/0013-greedy-cargo-fill.md) | Greedy cargo fill | plan; contracts in the fill: user on 2026-12-08 | Accepted |
 | [0014](docs/decisions/0014-rules-and-flags.md) | Rules always applied, suspicious deals flagged | user; thresholds: plan | Accepted |
 | [0015](docs/decisions/0015-items-of-interest.md) | Items of interest | user; half-life, cargo classes and list size: plan; the score, the rescoring, its coverage by the scan's settings, `--interest`, and what `i` says of items not fetched in full: user on 2026-12-02; the rest of the implementation: plan | Accepted |
 | [0016](docs/decisions/0016-manual-scan-and-re-check.md) | Manual scan and re-check | user; token estimate: plan; the tokens spent in the log: user on 2026-12-02, which jobs and how: plan | Accepted |
@@ -30,14 +30,14 @@ implements, in `docs/decisions/`.
 | [0020](docs/decisions/0020-bids-a-cargo-may-count-on.md) | Bids a cargo may count on | user; asks from the whole region, usable bids: plan | Accepted |
 | [0021](docs/decisions/0021-what-the-view-fetches-and-keeps.md) | What the view fetches and keeps | user; when a form searches in memory, revalidation, the re-check's rules, and what is kept: plan, kept by the user on review; a re-check with listings refused as older: user on 2026-12-02, the rest of it: plan | Accepted |
 | [0022](docs/decisions/0022-sales-tax-by-station.md) | Sales tax by station | user for the table and the rate; plan for the rest, confirmed by the user | Accepted |
-| [0023](docs/decisions/0023-order-export.md) | Order export | user for the key, the lines, `c`, and the price check; plan for the rest, confirmed by the user | Accepted |
+| [0023](docs/decisions/0023-order-export.md) | Order export | user for the key, the lines, `c`, and the price check; plan for the rest, confirmed by the user; on 2026-12-08, for no window for a deal of contracts alone and the removal of characters that reorder text | Accepted |
 | [0024](docs/decisions/0024-stations-without-orders-of-their-own.md) | Stations without orders of their own | plan, confirmed by the user | Accepted |
 | [0025](docs/decisions/0025-station-name-to-the-clipboard.md) | Station name to the clipboard | user for the keys, the text, the stations covered, and names with `(` left as they are; plan for the rest | Accepted |
 | [0026](docs/decisions/0026-stop-when-esi-does-not-answer.md) | Stop when ESI does not answer | user on 2026-12-02 for stopping the whole job, what is said, the jobs covered, the window in which the downtime is named, and a request keeping its turn; plan for the threshold and what counts as an answer | Accepted |
 | [0027](docs/decisions/0027-browser-demo.md) | A browser demo with Ratzilla | user on 2026-12-05 for the demo, taking eve_lpstore's decisions, the scan scope, and the deploy; plan for the rest | Accepted |
 | [0028](docs/decisions/0028-both-ways.md) | Lists of places, and `b` for both ways | user on 2026-12-06 for the key, the lists, what is listed, the toggle, the cached scan, the order of the places, restoring with no deal, and saving when a scan answers; plan for the rest | Accepted |
 | [0029](docs/decisions/0029-npc-buy-orders-left-out.md) | NPC buy orders left out unless asked for | user on 2026-12-08 for leaving them out entirely by default, checking how they are identified, and the rule: over 90 days and in the owner's trades; plan for the rest | Accepted |
-| [0030](docs/decisions/0030-contracts-as-a-source.md) | Public contracts as a source | user on 2026-12-08 for contracts, items no buy order takes valued at 0, carrying what pays, the viable volume, and the item list; plan for the rest, to be confirmed after P11-2 | Accepted |
+| [0030](docs/decisions/0030-contracts-as-a-source.md) | Public contracts as a source | user on 2026-12-08 for contracts, items no buy order takes valued at 0, carrying what pays, the viable volume, and the item list; after P11-2, for `--contracts` off until P11-5 and a cap on item requests per scan, newest first; after P11-3, for the cap of 500, how a contract competes in the fill, keeping every minimum, and a contract whose items stop partway taken as gone; after P11-4, for the issuer shown by ID and titles wrapped by display width; after P11-5, for `--contracts` staying off by default, the cap as an option of the filters form, 500 by default, and items fetched in the background for the current filters; plan for the rest | Accepted |
 | [0031](docs/decisions/0031-favorites.md) | Favorites | user on 2026-12-08 for station pairs, the window, the red strike-out until removal, the favorites as the list with the deal keys, and `r` fetching what an uncovered favorite lacks; plan for the rest | Accepted |
 | [0032](docs/decisions/0032-eve-login-and-waypoints.md) | EVE login and waypoints | user on 2026-12-08 for the login, a deal as one entry, the favorites as waypoints, and the client ID in a local file; plan for the rest | Accepted |
 | [0033](docs/decisions/0033-filter-presets.md) | Filter presets | user on 2026-12-08 for presets of the filters form, Ctrl-S and Ctrl-O, a question before overwriting, and `--preset`; plan for the rest | Accepted |
@@ -83,10 +83,13 @@ depends on.
       the Fetch standard adds `Cache-Control: no-cache` and `Pragma: no-cache` to them, as recalled
       and not checked here: whether a 304 still comes back for `If-None-Match`, and what it costs
 
-- [ ] The public contract routes (0030): `GET /contracts/public/{region_id}/` and `GET
+- [x] The public contract routes (0030): `GET /contracts/public/{region_id}/` and `GET
       /contracts/public/items/{contract_id}/`, their fields, page size, cache times, rate-limit
-      groups and token cost, and how many contracts each region has. Recalled from ESI's
-      documentation, not checked. Measured by P11-2
+      groups and token cost, and how many contracts each region has. Measured by the user on
+      2026-12-08 (P11-2), with the numbers there and in ADR 0030. Observed: no `X-Ratelimit-*`
+      headers on either route, 30 minutes of cache for the pages and 1 hour for the items, the
+      required fields present. Inferred, not checked: no token-limited group, and 1,000 contracts
+      a page. The optional fields were not checked one by one.
 - [ ] EVE's SSO and the waypoint route (0032): the authorization code flow with PKCE for a program
       without a secret, the callback fixed at registration, the token's lifetime and refresh, and
       `POST /ui/autopilot/waypoint/` with the scope `esi-ui.write_waypoint.v1`, including what it
@@ -175,6 +178,19 @@ These need a person at the client. Each is an assumption the results depend on.
       fraction of its price dropped, and with the tax of the formula at level 5 with its fraction
       dropped; at level 4 the tax would have been 1 ISK more. The journal shows whole ISK only. The
       two journal lines reported show no broker's fee or Safety tax
+- [ ] That an undamaged, unfitted assembled ship bought in a contract can be repackaged at an NPC
+      station, and then takes its packaged volume (0030). The program counts its packaged volume
+      and marks it "assembled: repackage at the source". Seen by the user on 2026-12-09: contract
+      238981469 holds an assembled Rattlesnake, which the program had counted at 50,000 m³.
+- [ ] That repackaging a ship destroys the rigs fitted to it, and not those of a T3 cruiser (0030).
+      Recalled, not checked; chosen by the user on 2026-12-09 to value such rigs at 0.
+- [ ] Whether a rig fitted to a ship in a contract is listed as a record of quantity 1, and a loose
+      stack as more (0030). Observed on 2026-12-09: ESI's public items of contract 238945311 carry
+      no `is_singleton`, so ESI cannot say an item is assembled. The program guesses that a rig
+      record of quantity 1 beside a ship other than a T3 cruiser is fitted, chosen by the user.
+      Check with a contract known to hold a fitted ship. Contract 238981469 lists 3 Large Core
+      Defense Field Purger II, a rig, worth 210M of its 1.11B sale.
+- [ ] Whether an assembled ship can be sold to a buy order without repackaging it (0030).
 
 ## Phases
 
@@ -1359,7 +1375,7 @@ sold to buy orders; items no buy order takes are valued at 0; only the items tha
 and the details show every item, with the volume that pays and the total (0030). Tasks follow
 `docs/orchestration.md`.
 
-- [ ] P11-1 Contract routes in the ESI client (0030, 0003, 0016)
+- [x] P11-1 Contract routes in the ESI client (0030, 0003, 0016)
       Depends on: none. Areas: a new `src/esi/contracts.rs`, `src/esi/mod.rs` (route keys),
       `src/esi/cache.rs`, `src/esi/test_server.rs` and `src/esi/test_market.rs`, a new
       `examples/count_contracts.rs`, `README.md` (*What it asks ESI for*). Model: Opus/high.
@@ -1373,7 +1389,31 @@ and the details show every item, with the volume that pays and the total (0030).
       corporation, and the tokens the item requests for those would cost, and with `--items N`
       fetches the items of N of them and prints the response headers of one of each route. It runs
       against the test server in its test; against ESI only in P11-2.
-- [ ] P11-2 What contracts cost (0030)
+      Done 2026-12-08. `src/esi/contracts.rs`: `Contract` and `ContractItem` with only the fields
+      ADR 0030 uses, read leniently since they are recalled; `contract_items` gives `Listed` or
+      `Gone` (a 204, 403 or 404), which is an answer and does not count towards the job stop of
+      ADR 0026. A contract's items are kept until it expires, at most 90 days: the cache entry
+      records `keep_until` beside ESI's own expiry, `--expire` and revalidation do not ask again
+      before it, and the entry's write time is set to up to 7 days before it, so the prune by age
+      keeps it without opening any file (natively the file's modification time, which can lie in
+      the future; in the page the `x-written` header, compiled and not run). An items body that
+      cannot be read is not kept. An empty body is an empty page on that path only; on every other
+      route it is still a failed page, as a re-review found it had stopped being, now tested.
+      Route keys gave each route its own rate-limit group entry without new code (tests pin it).
+      `EsiConfig.on_response` lets the example see headers at no cost when unset.
+      `format::printable` replaces control characters in what the example prints of ESI's text,
+      and `src/tui/order.rs` uses it. `examples/count_contracts.rs` counts pages, contracts by type,
+      open item exchanges and the tokens their items would cost, and with `--items N` fetches N
+      and prints the headers of the first response of each route. Quick CI row on the task's
+      branch: 652 tests plus 4 of the example, 18 of them added. Reviews: `/simplify`'s findings
+      acted on (one stored fact for keeping, shared paging, `Watch`, shared parsers, fewer
+      fields); read-only reviewers on Sonnet/medium in place of `/code-review`: terminal text
+      from ESI not cleaned (fixed), empty order pages taken as complete (fixed). Not run against
+      ESI. For P11-2, with `XDG_CACHE_HOME`, `XDG_DATA_HOME` and `XDG_CONFIG_HOME` set to a scratch
+      directory and `--data-dir` naming the data directory that holds the static data:
+      `cargo run --example count_contracts -- --data-dir <data dir> "The Forge" --items 20`, the
+      same for `Domain` without `--items`, and for `all`.
+- [x] P11-2 What contracts cost (0030)
       Depends on: P11-1. Areas: `TODO.md` (the orchestrator records it), ADR 0030 (the cost, the
       default of `--contracts`, the page size). Model: n/a.
       Acceptance: the counts and headers, recorded here and under *To verify against ESI*.
@@ -1381,7 +1421,33 @@ and the details show every item, with the volume that pays and the total (0030).
       `--items 20` for The Forge. Decision: may need one, 0030 updated.
       The results go to the user in a dialog: `--contracts` on or off by default, and which
       contracts are worth fetching items for.
-- [ ] P11-3 Contracts in the search and the fill (0030, 0012, 0013, 0020)
+      Done 2026-12-08, run by the user at about 18:58 UTC with the release build of 9c8adf1, in
+      the order given above. Observed:
+      - Every region: 114 regions, 154 pages, 48,505 contracts (47,652 item exchanges, 527
+        auctions, 326 couriers), 36,268 item exchanges not for a corporation. The Forge 34 pages,
+        33,570 contracts, 26,245 such item exchanges; Domain 4 pages, 3,010, 2,557; then Heimatar
+        1,551 (626), Sinq Laison 1,400 (1,211), Providence 1,270 (371), Metropolis 1,045 (754),
+        each on 2 pages; every other region on 1 page, 37 of them with no contract.
+      - No response of either route had an `X-Ratelimit-*` header: 34 + 4 + 154 pages and 20 item
+        lists, so the example counted 0 tokens. Domain's first page came from ESI's origin
+        (`x-esi-cache-status: MISS`), the other first responses shown from its cache (`HIT`).
+        `x-esi-error-limit-remain` was 100 throughout.
+      - Pages: `Expires` 30 minutes after `Last-Modified` (18:45:30 to 19:15:30 in The Forge).
+        Items: 1 hour (18:26:54 to 19:26:54). `x-pages` gives the page count.
+      - The items of the first 20 of The Forge's item exchanges: 19 with one line and one unit, one
+        with 3; 2 blueprint copies; none asking for items; prices from 3M to 550M ISK. The 20 were
+        answered within the same second as the last page, by the `date` headers.
+      Inferred: the routes are in no token-limited group; a page holds 1,000 contracts; the
+      example's "would cost N tokens at 2 a request" is the README's plan for a page, not what ESI
+      would count, which by these headers is 0. Not measured: how long thousands of item requests
+      take, and how many contracts are issued per hour.
+      Chosen by the user on 2026-12-08, written into ADR 0030: `--contracts` stays off by default
+      until P11-5 measures the time of a scan with contracts; a scan fetches items for the
+      contracts that pass ADR 0030's rules, at most a set number per scan, newest issued first, the
+      rest in later scans. Correction to the question put to the user: it listed "nothing asked in
+      return" among the rules that choose which contracts to fetch, but that is known only from the
+      items, so such a contract is fetched and then left out; ADR 0030 now says so.
+- [x] P11-3 Contracts in the search and the fill (0030, 0012, 0013, 0020)
       Depends on: P11-2. Areas: `src/market/` (contracts in the snapshot, by start location),
       `src/deals/search.rs`, `src/deals/fill.rs`, `src/deals/mod.rs` (`Line`, a contract lot),
       `src/deals/steady.rs`, `src/deals/flags.rs`, `src/engine.rs` (fetching items for contracts
@@ -1394,30 +1460,365 @@ and the details show every item, with the volume that pays and the total (0030).
       smallest in that order; that a contract over the budget is left out; that
       auctions, couriers, contracts for a corporation and contracts asking for items are left
       out; that a contract and market goods of the same type share the bids without selling a unit
-      twice; that the bound of ADR 0012 still holds with contracts; the Quick CI row; mutations of
-      the new code, each caught, recorded here.
+      twice; that the bound of ADR 0012 still holds with contracts; that a scan asks for the
+      items of at most the cap's number of contracts, newest issued first, that the next scan asks
+      for the next ones and not again for those cached, and that a contract whose items are not
+      known is not searched; the Quick CI row; mutations of the new code, each caught, recorded
+      here.
       Marks: full CI. Decision: may need one, 0030 updated.
+      The cap's number is the agent's to propose with the reason, from P11-2's counts; whether it
+      is an option is put to the user with it.
       How a lot that cannot be split competes in the greedy fill is the open design question;
       the agent proposes it in its report with the reason, and the orchestrator puts it to the user
       before integration if it changes ADR 0013.
-- [ ] P11-4 Contracts in the view and the options (0030, 0023)
+      Done 2026-12-08, on Opus at high effort. Contracts are reachable through `Query.contracts`,
+      off by default, with no option yet (P11-4). New: `src/market/contracts.rs` (listing, the
+      rules, newest first, items fetched 4 at a time, at most `ITEMS_PER_SCAN = 500`), contracts in
+      the snapshot, `Lot` and `LotItem` in `Deal.lots`, and `Step::Contracts` and `ContractScan`
+      in the engine. Chosen by the user on 2026-12-08, from the agent's proposals, and written into
+      ADR 0013 and 0030: a contract's items are asks at no cost in the same fill as market goods, so
+      they share the bids and the hold; each place is filled with market goods alone, then with
+      each of at most 20 contracts (`MOST_LOTS`), and those that raise the profit are added by gain
+      while it rises; each pays its own price plus `--min-profit` from its own sales after tax;
+      the cap of 500 stays a constant until P11-5 has measured a scan.
+      Reviews: `/code-review low` read about 800 of the diff's lines and stopped, so two read-only
+      reviewers on Sonnet at their usual effort read the rest, one for `src/deals/`, one for the
+      engine, market and client. Found, and fixed in the same commit with a test that failed
+      before each fix, each chosen by the user: contracts were chosen by profit alone and a
+      contract that broke `--min-roi` removed the whole deal, the market-only one included
+      (confirmed by a run); a contract is now kept only while the deal meets every minimum, else
+      the best set that does, down to market goods alone. At ESI's error limit, a 403 or 404 for
+      items counted as a failure and was asked again; a 4xx other than 420 or 429 is now its own
+      answer there, on every route, and the hold is still set. With contracts on, a budget above
+      the last scan's is no longer answered from memory. A re-check (`r`) lists the source
+      region's contracts again and reports a contract's change in profit, units or bids, or that
+      it came or went. A page count over 10,000 (`MOST_PAGES`) is an error for that listing, for
+      order books too, and page sums saturate. A contract whose item pages stop partway is gone
+      and none of its pages is kept. Correction to a reviewer's finding: a contract at no price,
+      whose return is endless, does not keep the early stop of ADR 0012 from firing; a test
+      observed it fill 2 of 4 pairs; no code change. `/simplify` was run by the task's agent and its
+      findings acted on, with the rest left for reasons given in its report.
+      Mutations, by hand: 69 that compiled in the first pass, 48 caught at once, 12 survivors made
+      caught by new tests, 9 equivalent or differing only on ties (a prefilter, three caps that
+      only loosen the bound, `>` and `>=` at ties, a redundant `max`); then 38 on the review fixes,
+      32 caught, 5 made caught, 1 equivalent; then 13 on the partway rule, 11 caught, 2
+      equivalent, one of them a redundant guard since removed. Correction within the run: an
+      engine test compared the order in which item requests arrived, which with 4 in flight is
+      not fixed, and made 6 mutants of the first pass look caught; it now compares them sorted.
+      Quick CI row on a8d1fdd, run by the orchestrator with `pipefail`: 846 library tests, 52 more
+      than at b759449, plus 4 of the example, 25 s warm. Not run against ESI. Unverified: the time
+      of a scan with contracts, and that contract IDs grow with time (the order of contracts with
+      the same issue time). Inferred from the code, not checked in the view: a refresh of the items
+      of interest (`i`) keeps no contracts, so a search with contracts after one scans again.
+- [x] P11-4 Contracts in the view and the options (0030, 0023)
       Depends on: P11-3. Areas: `src/options.rs`, `src/cli.rs`, `src/saved.rs`, the filters form,
       `src/tui/ui/details.rs`, `src/tui/order.rs` (the export leaves contracts out and says so),
       `src/tui/row.rs`, `README.md` (options, the details, the export). Model: Sonnet/high.
       Acceptance: view tests that a deal with a contract names it in the details with its price,
-      title, issuer's name where known, expiry, and two volumes, what pays and the total; that its
+      title, issuer (by ID, see below), expiry, and two volumes, what pays and the total; that its
       items are listed in order of sale value per m³, those needed for the viable volume in one
       colour, the other carried items in a second, and those left behind dimmed, items valued at 0
       among them; the same in the page's buffer; that `c` copies the market lines
       only and says a contract is left out; option tests from the command line, the form and saved
       text; the README and `--help` tests; the Quick CI row.
       Marks: full CI. Decision: none.
-- [ ] P11-5 Contracts in a live view (0030)
-      Depends on: P11-4. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
+      From P11-3, also to show: the `--contracts` flag sets `Query.contracts`; the progress of
+      `Step::Contracts`; the counts of `Loaded.contracts` (`ContractScan`: listed, kept, asked,
+      failed, stopped, not asked, pages), so that a stopped item fetch is seen; a re-check's
+      contract changes (`Checked.lots`) in the details. `Lot` gives the viable and total volume,
+      and each `LotItem` whether it is carried and needed, already in the order to show.
+      Done 2026-12-08, on Sonnet at high effort. `--contracts` is a flag in the option table after
+      `--structures`, in the filters form after Structures (16 fields, so a preset holds 16), and
+      in the saved settings; saved text and presets from before it leave it off or as it is. The
+      details list each contract after the market goods: number, price, title, issuer, expiry,
+      what pays and the total in m³, and its items in green (needed), cyan (other carried) and dark
+      gray (left behind, items valued at 0 and blueprint copies among them), with the use in words
+      too. The scan's progress names the item requests; the log, `--report` and the search's
+      warnings give the contract scan's counts, a stopped item fetch included. A re-check shows a
+      contract's changes. `c` copies market lines only and says how many contracts were left out.
+      The footer is unchanged. The issuer is shown by ID, chosen by the user on 2026-12-08: a name
+      would need a request per issuer and a store of other players' names; the acceptance above is
+      amended to match.
+      Reviews: two read-only reviewers on Sonnet at their usual effort, one for the view and the
+      export, one for the rest, read the whole diff. Found and fixed in the same commit, each with
+      a test that failed before the fix: `e` on a deal of contracts alone opened an empty window
+      and `c` then sent an empty OSC 52, which clears most clipboards (confirmed by a run); now no
+      window opens and says why, chosen by the user, and `c` never sends an empty sequence. The
+      order window's title counted the contracts' prices as the order's cost. A title of wide
+      characters overflowed the details at 80 columns (confirmed): the view's text helpers now
+      measure, cut, wrap and pad by display width, through `unicode-width`, which ratatui already
+      used at that version and is now a direct dependency; chosen by the user. `printable` passed
+      the characters that reorder text (U+202E and the like); it now replaces U+200E-200F,
+      U+202A-202E, U+2066-2069 and U+061C in every text it cleans, chosen by the user. A re-check
+      counted no contract items. The contract scan's log line counted contracts never asked as both
+      asked and waiting, and a stop's warning left out the failed ones. ADR 0033 said 15 fields and
+      the README named `structures` as the only flag of the presets file. `/simplify` was run by
+      the task's agent before and after the reviews, and its findings acted on where the agent
+      judged them worth it.
+      Mutations, by hand: 58 that compiled in the first pass, 46 caught at once, 12 made caught;
+      then 37 on the review fixes, 33 caught at once, 2 made caught, 2 equivalent (widths of
+      cells that hold only ASCII digits and flag letters). Quick CI row on 9557969, run by the
+      orchestrator with `pipefail`: 881 library tests, 35 more than at P11-3, plus 4 of the example,
+      11 s warm. The page built with `trunk` (build only) and was not opened. Not run against ESI.
+      Unverified: the page drawing the three colours and wide characters as the terminal does
+      (tested in the buffer only); the deal list's alignment with a structure name of wide
+      characters, since `src/tui/ui/table.rs` still pads by characters (inferred from the code);
+      the `--interest` and `--scan-stats` warnings in `src/main.rs`, which no test runs.
+- [x] P11-6 Deals with contracts marked in the list (0030, 0014)
+      Depends on: P11-4. Areas: `src/tui/ui/table.rs`, `src/deals/mod.rs`, `src/deals/flags.rs`
+      (the legend), `src/report.rs`, the help, `README.md`, ADR 0030. Model: Sonnet/medium.
+      Acceptance: view tests that a deal with a contract shows `C` in the flags column and its row
+      in purple, in the terminal's and the page's buffer, at 80 columns; that a selected, gone,
+      filtered or struck-out row keeps its marking; that `--hide-flagged` keeps a deal whose only
+      letter is `C`; the legend, help and README tests; the Quick CI row.
+      Marks: full CI. Decision: none (0030 updated).
+      Found by the user during P11-5 on 2026-12-09: the deal list did not show which deals buy a
+      contract; P11-4's task had not asked for it and its reviews did not catch it. Chosen by the
+      user on 2026-12-09: the letter `C` and the whole row in purple.
+      Done 2026-12-09. `Deal::letters` adds `C` to the flags' letters at display time; it is not
+      in `Flags`, so `--hide-flagged` and the details' flag line ignore it. A colour a row has for
+      another reason wins over purple (gone, filtered, below the minimum, a favorite found gone);
+      the selection reverses it. The flags column, as wide as its title, holds `P1NSC` at 80
+      columns (observed in the test buffer at 80x24 and 120x40). Mutations, by hand: 11, 10
+      caught at once, 1 made caught. Quick CI row on ad89b5f, run by the orchestrator with
+      `pipefail`: 887 library tests, 6 more than at P11-4, plus 4 of the example, 11 s warm. The
+      page built with `trunk` and was not opened; how the purple looks in a real terminal theme
+      and in the page is not checked.
+- [x] P11-7 Why a contract item is left behind (0030)
+      Depends on: P11-4. Areas: `src/deals/search.rs`, `src/deals/mod.rs` (`LotItem`), `src/format.rs`,
+      `src/tui/ui/details.rs`, `src/report.rs`, `README.md`, ADR 0030. Model: Sonnet/medium.
+      Acceptance: tests that no left-behind item shows `-0.00` in the details, the page's buffer or
+      the report; that the use column says "no buy order", "no room" or "blueprint copy" for an item
+      left for that reason, in the terminal, the page and the report; a partly carried item; the
+      details at 80 columns; the Quick CI row.
+      Marks: full CI. Decision: none (0030 updated).
+      Found by the user during P11-5 on 2026-12-09, in the details of contract 238981469: every
+      left-behind item sold for `-0.00`, and "left behind" did not say why, with about 9,200 m³ of
+      the hold free. Chosen by the user on 2026-12-09: no negative zero, and the reason in words.
+      Done 2026-12-09. Observed by the agent: an empty `f64` sum is -0.0 with this toolchain, so an
+      item with no usable bid sold for -0.0; its sale now starts from +0.0, and `format_number` and
+      `short` drop the sign of any figure that rounds to nothing. `LotItem.left` holds the reason,
+      set by the search: a blueprint copy, else "no room" where a usable bid exists, else "no buy
+      order". The best bid of an item is now taken from the bids the fill may count on after the
+      filters of ADR 0020, so an item whose bids the filters drop is valued at 0, as the ADR says.
+      A partly carried item keeps "needed" or "carried", and its units and carried columns show
+      the rest. Mutations, by hand: 15, 14 caught at once, 1 made caught. Quick CI row on 38355ff,
+      run by the orchestrator with `pipefail`: 890 library tests, 3 more than at P11-6, plus 4 of
+      the example, 11 s warm. The page built with `trunk` and was not opened. Not seen in a live
+      view: which reason the items of contract 238981469 now get (inferred: "no buy order").
+- [x] P11-8 Assembled ships and fitted rigs in contracts (0030, 0018)
+      Depends on: P11-7. Areas: `src/static_data/` (a kind per type from the groups, version 4),
+      `src/deals/search.rs`, `src/deals/mod.rs` (`Left::RigLost`), `src/deals/change.rs`,
+      `src/report.rs`, `src/tui/ui/details.rs`, `README.md`, ADR 0030. Model: Sonnet/high.
+      Acceptance: tests that an assembled ship in a contract is marked and counted at its packaged
+      volume; that an assembled rig beside an assembled ship other than a T3 cruiser is valued at
+      0, left behind with its reason, and the contract must pay without it; that the same rig keeps
+      its value with a T3 cruiser, a packaged ship, or packaged itself; the words in the terminal,
+      the page and the report; an older static data file replaced without a manual step; the
+      bound of ADR 0012; the details at 80 columns; the Quick CI row.
+      Marks: full CI. Decision: none (0030 updated).
+      Found by the user during P11-5 on 2026-12-09: contract 238981469 holds an assembled
+      Rattlesnake, counted at its packaged 50,000 m³. Chosen by the user on 2026-12-09: repackage
+      at the source, so an assembled ship keeps its packaged volume and is marked; rigs fitted to a
+      ship other than a T3 cruiser are marked, and valued at 0.
+      Done 2026-12-09. The static data keeps a kind per type, from the export's groups: a ship
+      (category 6), a T3 cruiser (category 6, group "Strategic Cruiser"), a rig (category 7, a group
+      named "Rig ..."); only types that are not other carry it. Its version went from 3 to 4, so an
+      older file is downloaded again once, at the next start. The mark is for ships only, T3
+      cruisers included, since only a ship's packaged volume differs from its assembled one
+      (recalled). An assembled rig beside an assembled ship other than a T3 cruiser is a part of
+      its own, valued at 0, "rig, lost when repackaged"; a re-check leaves such rigs out.
+      Checked by the user on 2026-12-09 with this build's `--update-static` in a scratch directory,
+      the counts read by the orchestrator: 114 regions, 8,490 systems, 13,982 gates, 5,211 NPC
+      stations, 27,673 market items; 426 ships, 4 T3 cruisers (Tengu, Legion, Proteus, Loki) and 673
+      rigs; the Rattlesnake a ship at 50,000 m³, Large Core Defense Field Purger II a rig, the
+      Caldari Navy Large Shield Extender and the Mobile Tractor Unit neither; the file 2,738,388
+      bytes. Mutations, by hand: 31, 29 caught at once, 2 made caught. Quick CI row on 481c550,
+      run by the orchestrator with `pipefail`: 898 library tests, 8 more than at P11-7, plus 4 of
+      the example, 11 s warm. The page built with `trunk` and was not opened. Inferred, not checked:
+      contract 238981469 no longer pays once its 3 rigs count at 0 (1.11B less 210M against a
+      price of 1.00B), if ESI lists them as assembled.
+      Correction, 2026-12-09: the rule above never fired. ESI's public items of contract
+      238945311, asked for by the orchestrator at the user's request, carried only `is_included`,
+      `item_id`, `quantity`, `record_id` and `type_id` on all 18 items, the Hulk included, so no
+      item was ever taken as assembled; the tests passed because their fixtures set
+      `is_singleton`. Seen by the user the same day: contract 238945311 listed its rigs as needed,
+      in green. Replaced by P11-9.
+- [x] P11-9 Ships and fitted rigs without `is_singleton` (0030)
+      Depends on: P11-8. Areas: `src/deals/search.rs`, `src/deals/mod.rs`, `src/report.rs`, the
+      test fixtures of `src/esi/` and `src/deals/`, `README.md`, ADR 0030. Model: Sonnet/medium.
+      Acceptance: tests that a ship in a contract without `is_singleton` is marked; that a rig
+      record of quantity 1 beside a ship other than a T3 cruiser is left behind and the contract
+      must pay without it; that a record of quantity 2, a rig beside only a T3 cruiser, and a rig
+      with no ship keep their value; contract 238945311 as ESI gave it; the words in the
+      terminal, the page and the report; the bound of ADR 0012; the Quick CI row.
+      Marks: full CI. Decision: none (0030 updated).
+      Chosen by the user on 2026-12-09: every ship in a contract, T3 cruisers included, is marked
+      "may be assembled: repackage at the source" and counts at its packaged volume; a rig record
+      of quantity 1 beside a ship other than a T3 cruiser is taken as fitted, valued at 0, "rig,
+      taken as fitted: lost when repackaged"; a record of more, or no such ship, keeps its value.
+      That a fitted rig is a record of quantity 1 is a guess.
+      Done 2026-12-09. `is_singleton` is still read when present and used by no rule. The test
+      fixtures now have the shape ESI gave: `is_included`, `item_id`, `quantity`, `record_id`,
+      `type_id`, and `is_blueprint_copy` where true. Mutations, by hand: 9, 8 caught, 1 equivalent
+      (`== 1` against `<= 1`, which differ only for a quantity ESI does not give, inferred). Quick
+      CI row on ef50dfc, run by the orchestrator with `pipefail`: 899 library tests, 1 more than at
+      P11-8, plus 4 of the example, 16 s warm. The page built with `trunk` and was not opened. The
+      groups that give the kinds were read from the real export in P11-8's check; the game rules
+      behind both marks are under *To verify in game*.
+      Seen by the user on 2026-12-09 in the terminal view, with the release build of 0f60515:
+      contract 238945311's rigs dimmed and said to be taken as fitted, and the Hulk marked as may
+      be assembled.
+- [x] P11-5 Contracts in a live view (0030)
+      Depends on: P11-4, P11-6, P11-7, P11-8, P11-9. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
       Acceptance: what was seen, recorded here.
       Marks: exit; user-run, a scan with `--contracts`, the tokens it cost in the log, and one
       contract deal checked in game: its price, items, volume, and the sale of one item. Decision:
       none.
+      Seen by the user on 2026-12-09, three scans with `--contracts` in the terminal view, release
+      build of 0f60515, their `w` log lines:
+      | scan | order tokens / responses | pages / regions | kept | known before | asked | gone | left |
+      |---|---|---|---|---|---|---|---|
+      | 1 | 2,910 / 1,532 | 63 / 24 | 29,853 | 6,365 | 500 | 1 | 22,988 |
+      | 2 | 892 / 480 | 63 / 24 | 32,641 | 8,408 | 500 | 0 | 23,733 |
+      | 3 | 2,123 / 1,643 | 63 / 24 | 32,641 | 8,908 | 500 | 0 | 23,233 |
+      Every scan listed 33,192 item exchanges, with 0 pages and 0 items failed. The settings changed
+      between scans 1 and 2 (the hold went from 524,288-1,048,575 m³ to 8,192-16,383 m³, and the
+      kept count moved, which only the budget, the From filter, `--structures` or the time can
+      move); scan 3 had the settings of scan 2. Observed: from scan 2 to 3 the known count rose by
+      exactly the 500 asked and the count left fell by 500, so a scan moves on to the next 500 and
+      the items of the last stay known. Each line adds up: kept - known - asked = left. The contract
+      routes cost no tokens by the program's count, as measured in P11-2; the tokens above are the
+      order requests'. Inferred: the 6,365 known at scan 1 came from the scans of P11-8 and P11-9.
+      Correction, 2026-12-09: this line first said "within the hour items are kept"; the code
+      keeps a contract's items in the cache until the contract expires (`contract_items` and
+      `kept_page`), not for an hour. Not measured: how long a scan with contracts takes. The user
+      reported item requests at about 100 a second in one scan, then rates varying from 10 to 100 a
+      second; at those rates 500 requests take 5 to 50 s (inferred).
+      Contract 238981469 was checked by the user: its price and items matched, and its Rattlesnake
+      is assembled (P11-7, P11-8). Not checked in game: its volume, and the sale of one item.
+      Checked by the user's choice on 2026-12-09 with the time and the two game checks left open.
+      Chosen by the user on 2026-12-09, written into ADR 0030: `--contracts` stays off by default;
+      the number of contracts a scan asks items for becomes an option, a flag and a field of the
+      filters form kept in presets, 500 by default (P11-10).
+- [x] P11-10 Contracts asked per scan as an option (0030, 0033)
+      Depends on: P11-5. Areas: `src/market/contracts.rs` (`ITEMS_PER_SCAN` becomes the default),
+      `src/engine.rs`, the options and the saved settings, the filters form of the terminal and the
+      page, the presets (`src/presets.rs` or where they are kept), `README.md`, ADR 0030, ADR 0033.
+      Model: Sonnet/medium.
+      Acceptance: tests that the option sets how many contracts a scan asks items for, newest
+      first, and that 500 is the default; that the flag and the form field take the same values
+      and refuse the same ones; that the field is kept with the saved settings and in a preset, and
+      that an older preset without it keeps the form's value (ADR 0033); the filters form at 80x24
+      with the added field; the Quick CI row.
+      Marks: full CI. Decision: none (0030 and 0033 updated).
+      Chosen by the user on 2026-12-09, after P11-5: the number of contracts whose items a scan asks
+      for becomes an option, a command-line flag and a field of the filters form, saved with the
+      settings and in presets, 500 by default. `--contracts` stays off by default. Chosen by the
+      user on 2026-12-09: the flag is `--contract-scan-count`, and it takes 1 to 50,000, above the
+      48,505 contracts P11-2 listed in all regions.
+      Done 2026-12-09 (bc8f83a), with the log's "1 items" made "1 item" and "1 is" in its own
+      commit (2cf29f0). `Query.contract_scan_count`, 500 by default (`ITEMS_PER_SCAN`), at most
+      `MOST_PER_SCAN` = 50,000; the flag and the form field go through `Options::set`, so they take
+      and refuse the same values (0, 50,001, `x`, `1.5`, `-1`, `1e3`, `1,000` refused; a blank
+      field is 500). The field is the 17th of the filters form and of a preset, labelled
+      "Contract count" since labels have 16 columns, and saved as `contract-scan-count`. Not in the
+      brief: a changed count with `--contracts` off does not make the view scan again
+      (`Session::in_memory`); with it on, a changed count does, as the query differs (inferred
+      from the code and one test, not seen in a running view). Chosen by the user on 2026-12-09:
+      the label, and no warning for the option without `--contracts`. Observed by the agent in the
+      80x24 render: the fields take rows 1 to 17, and a note and a mistake fill rows 19 and 20,
+      leaving no row spare, where there was one before. Mutations, by hand: 12, all caught. Quick
+      CI row on bc8f83a, run by the orchestrator with `pipefail`: 908 library tests, plus 4 of the
+      example. `trunk build --release` passed, run by the orchestrator with `web/data/` empty.
+      Correction to the agent's report: it said the page could not be built without the static
+      data in `web/data/`; the build does not need it. Reviews: `/code-review low` found nothing;
+      `/simplify` was not run; one doc line rewrapped by the orchestrator. Not seen: the field in
+      a running terminal or page.
+- [x] P11-11 Contract items fetched in the background (0030, 0026)
+      Depends on: P11-10. Areas: `src/engine.rs`, `src/market/contracts.rs`, `src/esi/mod.rs` (the
+      error limit, if it must be read), the view's session in `src/tui/session/` and the page's,
+      `README.md`, ADR 0030. Model: Sonnet/high.
+      Acceptance: tests that with `--contracts` on, the view asks for the items of the contracts
+      the last scan's rules keep and whose items are not known, newest first, between scans; that
+      none is asked while a scan runs, and the fetch resumes after; that the listing is asked for
+      again once its pages have expired; that the fetch holds when ESI says few errors are left and
+      stops after 2 server errors in a row, as a scan does; that a gone contract is not asked for
+      twice; that a scan after a background fetch finds those items known and asks for none of
+      them; that nothing is fetched with `--contracts` off or in `--report`; the Quick CI row.
+      Marks: full CI; user-run, a view left open with `--contracts` between scans, its log.
+      Decision: none (0030 updated).
+      Chosen by the user on 2026-12-09, after P11-5: between scans the view fetches the items of
+      contracts not yet known, those the current filters and budget keep, newest first; it pauses
+      while a scan runs, asks for the listing again when ESI's 30 minutes have passed, and holds
+      when ESI says few errors are left. A contract's items stay in the cache until it expires, so
+      what is fetched stays of use. Plan: where the progress is shown, the number of errors left
+      at which it holds, and whether the page does the same; the agent proposes them.
+      Chosen by the user on 2026-12-09: it starts once the first scan has finished, and follows the
+      listing and the rules (budget, From filter, `--structures`) of the last scan, not the form's
+      fields before they are applied; nothing is fetched on the filters screen at start.
+      Done 2026-12-09 (39012de). `Engine::fetch_between_scans` in `src/engine/background.rs`,
+      started by the view's session when no job runs and a scan with contracts has left its rules
+      (`Loaded.wanted`); any job but a search of what is in memory stops it. It reads the listing
+      through the cache, asks in chunks of 40 (`BACKGROUND_CHUNK`), 4 in flight, newest first,
+      reads the listing again once its earliest page has expired but not within 60 s, holds below
+      20 errors left (`ERRORS_KEPT`) until the window resets, and stops after 2 server errors in a
+      row until the next scan. A lock (`Engine.fetching`) that a scan holds for its contract step
+      and the fetch for each chunk keeps the two from asking for one contract together. Observed
+      in tests against the local test server: each rule above, including that a scan after the
+      fetch asks for none of what it got, and that nothing is fetched before a scan, without
+      `--contracts`, or by a scan alone as `--report` runs one; a test running a scan beside the
+      fetch saw no contract asked twice, and failed 3 of 3 runs with the lock removed from either
+      side. Observed in a session test: the requests in flight when the fetch is stopped are lost
+      and asked again later, up to 4 at each stop. Not in the brief: Esc on a scan resumes the
+      fetch with the rules of the scan on screen. Chosen by the user on 2026-12-09, from the
+      agent's proposals: the progress as a line above the list, with a log line only when the
+      listing is read, it holds, nothing is left, or it stops; the 20; the page left out (its one
+      thread, inferred, not measured); and the up to 4 asked twice at each stop accepted.
+      Not observed: whether the contract routes send the error-limit headers; without them the
+      hold at 20 never applies and only the client's hold on a 420 does. Mutations, by hand: 11,
+      all caught. Quick CI row on 39012de, run by the orchestrator with `pipefail`: 927 library
+      tests, 19 more than at P11-10, plus 4 of the example. `trunk build --release` passed, run by
+      the agent. One session test failed 1 run in 8 before the agent widened its bound to
+      `ITEMS_AT_ONCE + 1` requests during a pause; it then passed 8 of 8. Reviews:
+      `/code-review low` found nothing; `/simplify` was not run; a broken doc comment in
+      `src/engine.rs` fixed by the orchestrator. Not seen in a running terminal: the user-run
+      mark, a view left open with `--contracts` between scans and its log, is open.
+- [x] P11-12 Contracts found in the background added on a key (0030)
+      Depends on: P11-11. Areas: `src/engine/background.rs`, `src/engine.rs` (adding to a
+      `Loaded`'s snapshot), `src/tui/session.rs`, `src/tui/app.rs`, the keys and help in
+      `src/tui/`, `README.md` (the keys table, contracts), ADR 0030. Model: Sonnet/medium.
+      Acceptance: tests that the progress line counts the contracts the fetch has found with
+      items, not gone, that are not in the list's data, and offers `a`; that `a` puts them into
+      the data of the scan on screen and searches again in memory with the settings on screen,
+      asking ESI for nothing, and the count goes back to 0; that `a` with none found says so and
+      changes nothing; that a new scan starts the count again; that a contract added is not
+      added twice; that the page, which has no fetch between scans, neither shows nor takes `a`;
+      the help and the README keys table; the Quick CI row.
+      Marks: full CI. Decision: none (0030 updated).
+      Chosen by the user on 2026-12-09, after P11-11: the deal list does not change while the
+      fetch runs; the progress line says how many contracts it has found since the scan, and
+      `a` adds them and searches again from memory, so the list changes only when asked.
+      Done 2026-12-09 (8e070d3). `Finds` in `src/market/contracts.rs`, held in `Loaded.found`:
+      the fetch inserts each contract it gets listed items for, open and asking nothing in return;
+      `Loaded::add_found` takes them, applies the scan's rules again at that time, and adds them to
+      the snapshot; `Session::add_found` is `a`. Observed in tests against the local test server:
+      the count leaves out gone contracts and those in the scan's data; `a` sends no request, adds
+      them, searches again, and the count goes back to 0; a second `a` says none and changes
+      nothing; a new scan starts the count at 0; a contract reported again after `a` is not held
+      again (engine level only, since the fetch reads the listing at most once a minute); the page
+      does not take `a`, and its help has no `a` row. Observed by the agent: a running scan takes
+      no keys, so `a` never reaches the view during one. Chosen by the user on 2026-12-09: the count
+      and the key first in the line, the counts shorter, so that 80 columns show the key; the
+      agent had put them last, which a line under about 124 columns cut. The orchestrator made
+      that change on the branch, with a test at 80 and 120 columns, which failed with the count
+      put last again. Inferred, not stress-tested: `a` empties `found` and adds to the snapshot
+      under the data's write lock, and `found` refuses an ID it has handed out, so a contract is
+      neither lost nor added twice. Mutations, by hand: 4 by the agent and 1 by the orchestrator,
+      all caught. Quick CI row on 8e070d3, run by the orchestrator with `pipefail`: 933 library
+      tests, 6 more than at P11-11, plus 4 of the example. `trunk build --release` passed, run by
+      the agent before the line change, which touched no page code. Reviews: `/code-review low`
+      found nothing; `/simplify` was not run. Not seen in a running terminal.
 
 ### Phase 12: Favorites
 

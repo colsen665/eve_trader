@@ -87,6 +87,9 @@ pub(super) struct Limits {
     /// By route.
     spent: Mutex<HashMap<String, Spent>>,
     error_limits: Mutex<HashMap<String, ErrorLimit>>,
+    /// By route: the errors the last response with the error-limit headers said were left, and
+    /// when its window ends by this machine's clock.
+    error_windows: Mutex<HashMap<String, (u32, Instant)>>,
 }
 
 impl Limits {
@@ -215,6 +218,11 @@ impl Limits {
             }),
             _ => None,
         };
+        if let Some(ErrorLimit::Left { errors, resets_in }) = said {
+            let ends = Instant::now() + Duration::from_secs(u64::from(resets_in));
+            let mut windows = self.error_windows.lock().unwrap();
+            windows.insert(route.to_string(), (errors, ends));
+        }
         let mut limits = self.error_limits.lock().unwrap();
         let limit = limits.entry(route.to_string()).or_default();
         match said {
@@ -234,6 +242,14 @@ impl Limits {
     pub(super) fn error_limit(&self, route: &str) -> ErrorLimit {
         let limits = self.error_limits.lock().unwrap();
         limits.get(route).copied().unwrap_or_default()
+    }
+
+    /// The errors left in the window that the last response to `route` with the error-limit
+    /// headers said, and when that window ends, while it has not ended.
+    pub(super) fn errors_left(&self, route: &str) -> Option<(u32, Instant)> {
+        let windows = self.error_windows.lock().unwrap();
+        let (errors, ends) = *windows.get(route)?;
+        (ends > Instant::now()).then_some((errors, ends))
     }
 
     /// What the group of a route has left, when ESI has said.

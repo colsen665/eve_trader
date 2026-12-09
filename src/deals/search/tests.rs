@@ -566,6 +566,7 @@ fn every_deal(setup: &Setup, query: &Query, params: &Params) -> Vec<Deal> {
                 extra: params.extra,
                 volume: filled.shares.iter().map(|share| share.units as f64).sum(),
                 lines,
+                lots: Vec::new(),
                 as_of: None,
                 own_tax: (tax != params.tax).then_some(OwnTax {
                     rate: tax,
@@ -1181,6 +1182,8 @@ fn the_pruned_search_finds_what_evaluating_every_pair_finds() {
             route_security: parse_floor(["any", "0.5"][rng.gen_range(0..2)]).unwrap(),
             max_jumps: [None, Some(1), Some(3)][rng.gen_range(0..3)],
             structures: true,
+            contracts: false,
+            contract_scan_count: 500,
         };
         let maybe = |rng: &mut StdRng, high: f64| {
             if rng.gen_bool(0.5) {
@@ -2130,7 +2133,7 @@ fn places(setup: &Setup, params: &Params) -> Vec<i64> {
     let mut pairs = index.pairs(&market, &query, params);
     pairs.retain(|pair| index.sources[pair.source as usize].number == 0);
     assert_eq!(pairs.len(), 1);
-    let items = index.items(&market, params, &pairs[0], None);
+    let items = index.items(&market, params, &pairs[0], None, &[]);
     let places = index.places(&market, params, &pairs[0], &items);
     places.into_iter().collect()
 }
@@ -2617,7 +2620,7 @@ fn every_distinct_set_of_orders_has_a_place_and_no_other_place_is_added() {
         let market = setup.market();
         let index = Index::new(&market, &ends, &params);
         for pair in index.pairs(&market, &query, &params) {
-            let items = index.items(&market, &params, &pair, None);
+            let items = index.items(&market, &params, &pair, None, &[]);
             let found = index.places(&market, &params, &pair, &items);
             let from = index.sources[pair.source as usize].station;
             let system = setup.graph.id(pair.system as usize);
@@ -2644,7 +2647,7 @@ fn every_distinct_set_of_orders_has_a_place_and_no_other_place_is_added() {
             let usual = stations.clone().find(|place| !taxed(place)).copied();
             let mut always: BTreeSet<i64> = items
                 .iter()
-                .flat_map(|(_, buys)| buys)
+                .flat_map(|item| &item.buys)
                 .filter(|order| order.system_id == system && order.location_id != from)
                 .map(|order| order.location_id)
                 .collect();
@@ -2871,6 +2874,7 @@ fn the_bound_of_a_pair_is_net_of_its_extra() {
         per_m3: 1e9,
         per_cost: 1e9,
         per_sale: 1e9,
+        ..Sum::default()
     };
     let bound = |sort, min_profit, extra: Extra| {
         let params = Params {
@@ -2943,3 +2947,5 @@ fn an_extra_cost_changes_no_goods_only_the_figures() {
     println!("{same} deals kept their goods and {dropped} fell below a profit of 0");
     assert!(same > 300 && dropped > 50, "{same} {dropped}");
 }
+
+mod contracts;

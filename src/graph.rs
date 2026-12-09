@@ -242,8 +242,19 @@ pub(crate) mod tests {
             .iter()
             .flat_map(|s| (0..stations).map(move |number| (station(s.0, number), s.0, 1_000_000)))
             .collect();
+        // Types 3, 4 and 5 are a T3 cruiser, a ship and a rig, which only a contract's assembled
+        // items tell from the rest (ADR 0030).
+        let kind = |id: i32| match id {
+            3 => "strategic_cruiser",
+            4 => "ship",
+            5 => "rig",
+            _ => "other",
+        };
         let types: Vec<_> = (1..=9)
-            .map(|id| serde_json::json!({"id": id, "name": format!("T{id}"), "volume": 1.0}))
+            .map(|id| {
+                let name = format!("T{id}");
+                serde_json::json!({"id": id, "name": name, "volume": 1.0, "kind": kind(id)})
+            })
             .collect();
         StaticData::from_json(&serde_json::json!({
             "version": 2, "regions": regions, "systems": systems_json, "gates": gates,

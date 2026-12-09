@@ -190,6 +190,8 @@ pub fn label(field: Field) -> &'static str {
         Field::MinRoi => "Min ROI %",
         Field::Accounting => "Accounting",
         Field::Structures => "Structures",
+        Field::Contracts => "Contracts",
+        Field::ContractScanCount => "Contract count",
         Field::SkipBids => "Skip bids",
         Field::MinBids => "Min bids",
         Field::MinVolume => "Min volume",
@@ -219,6 +221,8 @@ pub fn hint(field: Field) -> &'static str {
         Field::MinRoi => "in percent of the cost. Blank: none",
         Field::Accounting => "the skill, 0 to 5. Blank: 0",
         Field::Structures => "space toggles. Docking is not checked",
+        Field::Contracts => "space toggles. More requests per scan",
+        Field::ContractScanCount => "asked per scan, to 50000. Blank: 500",
         Field::SkipBids => "price as if the N best were gone",
         Field::MinBids => "least bids within 10% of the best",
         Field::MinVolume => "least units on those bids",
@@ -280,6 +284,82 @@ mod tests {
     }
 
     #[test]
+    fn the_contracts_flag_is_on_the_filters_form_after_structures_and_space_toggles_it() {
+        let fields = FormKind::Filters.fields();
+        let at = |field| fields.iter().position(|it| *it == field).unwrap();
+        assert_eq!(at(Field::Contracts), at(Field::Structures) + 1);
+        // Its hint is beside it on the narrowest screen: 80 columns less the label, value, and gaps.
+        let hint = hint(Field::Contracts);
+        assert!(!hint.is_empty() && hint.len() < 80 - 2 - 16 - 22, "{hint}");
+        assert!(!FormKind::Display.fields().contains(&Field::Contracts));
+        let base = Settings::default();
+        let mut form = Form::new(FormKind::Filters, &base);
+        assert!(!form.is_on(Field::Contracts), "off by default");
+        form.focus = Field::Contracts;
+        form.type_char('x');
+        assert!(!form.settings(&base).has(Field::Contracts));
+        form.type_char(' ');
+        let on = form.settings(&base);
+        assert!(on.has(Field::Contracts));
+        assert!(!on.has(Field::Structures), "no other flag moves");
+        // Opened on settings that have it, the form shows it on, and space turns it off.
+        let mut form = Form::new(FormKind::Filters, &on);
+        assert!(form.is_on(Field::Contracts));
+        form.focus = Field::Contracts;
+        form.type_char(' ');
+        assert!(!form.settings(&on).has(Field::Contracts));
+    }
+
+    #[test]
+    fn the_contract_scan_count_is_the_last_field_of_the_filters_form_and_in_a_preset() {
+        assert_eq!(
+            FormKind::Filters.fields().last(),
+            Some(&Field::ContractScanCount)
+        );
+        assert!(
+            !FormKind::Display
+                .fields()
+                .contains(&Field::ContractScanCount)
+        );
+        let hint = hint(Field::ContractScanCount);
+        assert!(!hint.is_empty() && hint.len() < 80 - 2 - 16 - 22, "{hint}");
+        assert_eq!(label(Field::ContractScanCount), "Contract count");
+        let mut form = Form::new(FormKind::Filters, &Settings::default());
+        assert_eq!(form.text(Field::ContractScanCount), "", "blank is 500");
+        type_into(&mut form, Field::ContractScanCount, "1234");
+        let settings = form.settings(&Settings::default());
+        assert_eq!(settings.get(Field::ContractScanCount), Some("1234"));
+        // Opened on settings that have it, the form shows it.
+        let reopened = Form::new(FormKind::Filters, &settings);
+        assert_eq!(reopened.text(Field::ContractScanCount), "1234");
+        // A preset keeps it as typed, and loading it puts it back; an older one leaves it.
+        let preset = form.preset("p");
+        assert_eq!(
+            preset.value(Field::ContractScanCount),
+            Some(&Value::Text("1234".into()))
+        );
+        let mut other = Form::new(FormKind::Filters, &Settings::default());
+        other.load(&preset);
+        assert_eq!(other.text(Field::ContractScanCount), "1234");
+        let older = Preset::new("old", [(Field::Cargo, Value::Text("1k".into()))]);
+        other.load(&older);
+        assert_eq!(other.text(Field::ContractScanCount), "1234", "kept");
+        assert_eq!(other.text(Field::Cargo), "1k");
+        // A refused value shows at its field, as the flag's would.
+        type_into(&mut other, Field::ContractScanCount, "0");
+        let said = Options::parse(
+            &other.settings(&Settings::default()),
+            &world(&[(1, 0.9, 1)], &[]),
+            false,
+        )
+        .unwrap_err();
+        other.set_mistakes(said);
+        assert_eq!(other.focus, Field::ContractScanCount);
+        let mistake = other.mistake(Field::ContractScanCount).unwrap();
+        assert_eq!(mistake, "takes a whole number from 1 to 50,000, not '0'");
+    }
+
+    #[test]
     fn the_npc_flag_is_on_the_display_form_and_space_toggles_it() {
         assert!(
             FormKind::Display
@@ -327,7 +407,7 @@ mod tests {
             .into_iter()
             .filter(|field| preset.value(*field).is_some())
             .collect();
-        assert_eq!(kept.len(), 15);
+        assert_eq!(kept.len(), 17);
         assert!(
             kept.iter()
                 .all(|field| FormKind::Filters.fields().contains(field))

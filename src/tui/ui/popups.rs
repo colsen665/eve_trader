@@ -15,6 +15,11 @@ pub(in crate::tui) const KEYS: &[(&str, &str)] = &[
     ),
     ("u", "scan everything again"),
     (
+        ADD,
+        "add the contracts the fetch between scans has found since the scan, as the line above \
+         the list counts them, and search again in memory. Not in the page, which has no such fetch",
+    ),
+    (
         "r",
         "re-check the selected deal: fetch only its items, and show what changed",
     ),
@@ -79,10 +84,14 @@ pub(in crate::tui) const KEYS: &[(&str, &str)] = &[
 /// The help's key column for the quit row.
 const QUIT: &str = "q, Ctrl-C";
 
-/// The rows of the help: in the page (`page`), which has no quit (ADR 0027), without the quit row.
+/// The help's key column for the row of `a`, which the page leaves out.
+const ADD: &str = "a";
+
+/// The rows of the help: in the page (`page`), which has no quit (ADR 0027) and no fetch between
+/// scans (ADR 0030), without the quit row and the row of `a`.
 pub(super) fn listed(page: bool) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
     KEYS.iter()
-        .filter(move |(keys, _)| !(page && *keys == QUIT))
+        .filter(move |(keys, _)| !(page && (*keys == QUIT || *keys == ADD)))
 }
 
 const MARKS: &str = "Before a deal, after a re-check: = nothing changed, ~ nothing changed in the items that could \

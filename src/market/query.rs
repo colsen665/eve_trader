@@ -2,6 +2,7 @@
 
 use crate::esi::markets::Side;
 use crate::graph::{Graph, UNREACHABLE};
+use crate::market::contracts::ITEMS_PER_SCAN;
 use crate::static_data::{SecurityFilter, StaticData, displayed_security};
 use std::collections::BTreeSet;
 
@@ -181,6 +182,11 @@ pub struct Query {
     pub max_jumps: Option<u16>,
     /// Whether player structures are traded in.
     pub structures: bool,
+    /// Whether public item exchanges at the sources are bought from, with their items fetched
+    /// (ADR 0030). Off by default.
+    pub contracts: bool,
+    /// How many contracts a scan asks the items of, at most, with `contracts` (ADR 0030).
+    pub contract_scan_count: usize,
 }
 
 impl Default for Query {
@@ -193,6 +199,8 @@ impl Default for Query {
             route_security: SecurityFilter::at_least(5),
             max_jumps: None,
             structures: false,
+            contracts: false,
+            contract_scan_count: ITEMS_PER_SCAN,
         }
     }
 }
@@ -233,6 +241,13 @@ impl Ends {
             sources: near(sources.clone(), &destinations),
             destinations: near(destinations, &sources),
         }
+    }
+
+    /// The regions whose public contracts a scan lists: those of the sources, where a contract is
+    /// bought (ADR 0030).
+    pub fn contract_regions(&self, graph: &Graph) -> Vec<i32> {
+        let regions = self.sources.iter().map(|&number| graph.region(number));
+        regions.collect::<BTreeSet<i32>>().into_iter().collect()
     }
 
     /// The region books to download: sell orders where goods can be bought, and buy orders where

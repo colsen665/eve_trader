@@ -11,6 +11,7 @@ use crate::esi::{Budget, ErrorLimit, Freshness, Spent, unix_now};
 use crate::favorites::{self, Favorite, Favorites, Finding};
 use crate::format::{format_number, short};
 use crate::interest::{self, Refresh};
+use crate::market::contracts::{Pace, Report};
 use crate::market::outage::Unavailable;
 use crate::market::query::Place;
 use crate::options::{Field, Mistake, Options, Settings};
@@ -131,6 +132,8 @@ pub(super) enum Event {
     Failed(String),
     /// ESI answered none of the job's first requests, so it stopped (ADR 0026).
     Unavailable(Unavailable),
+    /// What the fetch of contracts' items between scans reports, with the number of that fetch.
+    Background(u64, Report),
 }
 
 pub(super) struct Message {
@@ -162,6 +165,15 @@ impl Reporter {
     }
 }
 
+/// The fetch of contracts' items between scans (ADR 0030) that is running: what it was started
+/// for, and the task that does it.
+struct Fetching {
+    id: u64,
+    /// The scan whose rules it follows.
+    data: Data,
+    task: Task,
+}
+
 pub(super) struct Session {
     pub engine: Arc<Engine>,
     /// Where the settings and the favorites are kept.
@@ -182,6 +194,13 @@ pub(super) struct Session {
     /// The scan that is running, with what it changes once its results are on screen. Those results
     /// are for the settings it was started with, and those are saved then.
     pending: Option<Pending>,
+    /// The fetch of contracts' items between scans, while it runs. It runs only while no job does.
+    fetching: Option<Fetching>,
+    /// How many fetches were started, which numbers them so that the report of one that was
+    /// stopped is ignored.
+    fetches: u64,
+    /// The scan whose fetch stopped on its own, which is not started again until a scan has run.
+    stopped_for: Option<Data>,
 }
 
 impl Session {
@@ -214,6 +233,9 @@ impl Session {
             naming_again: false,
             both: None,
             pending: None,
+            fetching: None,
+            fetches: 0,
+            stopped_for: None,
         }
     }
 
@@ -227,8 +249,14 @@ impl Session {
         self.engine.client.error_limit_of(&orders_path(0))
     }
 
-    /// Stops the job that is running. What it has already sent is ignored.
+    /// Stops the job that is running, and the fetch of contracts' items between scans. What the
+    /// job has already sent is ignored.
     pub fn stop(&mut self) {
+        self.stop_job();
+        self.pause_fetching();
+    }
+
+    fn stop_job(&mut self) {
         self.run += 1;
         self.incoming = None;
         self.pending = None;
@@ -237,12 +265,100 @@ impl Session {
         }
     }
 
-    /// Starts a job in place of the one that is running.
+    /// Stops the fetch of contracts' items between scans, if it runs. What it has got is kept.
+    fn pause_fetching(&mut self) {
+        if let Some(fetching) = self.fetching.take() {
+            fetching.task.abort();
+        }
+    }
+
+    /// Starts the fetch of contracts' items between scans when nothing else runs, and ends it
+    /// when a job runs (ADR 0030). It follows the rules of the scan that is on screen, and only a
+    /// scan with contracts leaves any. Where it stopped on its own it waits for the next scan.
+    fn tend_fetching(&mut self, app: &mut App) {
+        // The page has one thread, which reading a listing of tens of thousands of contracts and
+        // looking each up in the browser's cache would take (chosen by the user, ADR 0030).
+        if cfg!(target_arch = "wasm32") {
+            return;
+        }
+        match app.job {
+            // A search of what is in memory asks ESI for nothing, and leaves the fetch as it is.
+            Some(Job::Search) => return,
+            Some(_) => {
+                self.pause_fetching();
+                app.background = None;
+                return;
+            }
+            None => {}
+        }
+        if self.fetching.is_some() {
+            return;
+        }
+        let Some(data) = self.data.clone() else {
+            return;
+        };
+        if (self.stopped_for.as_ref()).is_some_and(|stopped| Arc::ptr_eq(stopped, &data)) {
+            return;
+        }
+        let (wanted, sink) = {
+            let loaded = data.read().unwrap();
+            (loaded.wanted.clone(), loaded.found.clone())
+        };
+        let Some(wanted) = wanted else {
+            return;
+        };
+        self.fetches += 1;
+        let id = self.fetches;
+        let (engine, sender) = (self.engine.clone(), self.sender.clone());
+        let task = rt::spawn(async move {
+            let report = |report| {
+                let _ = sender.send(Message {
+                    run: None,
+                    event: Event::Background(id, report),
+                });
+            };
+            engine
+                .fetch_between_scans(&wanted, &sink, Pace::default(), report)
+                .await;
+        });
+        self.fetching = Some(Fetching { id, data, task });
+    }
+
+    /// What the fetch between scans reported, unless it is one that was stopped.
+    fn fetched(&mut self, app: &mut App, id: u64, report: Report) {
+        if self
+            .fetching
+            .as_ref()
+            .is_none_or(|fetching| fetching.id != id)
+        {
+            return;
+        }
+        if let Some(line) = report.log() {
+            app.push_log(line);
+        }
+        app.background = Some(report.line());
+        if matches!(report, Report::Stopped(_)) {
+            self.stopped_for = self.fetching.take().map(|fetching| fetching.data);
+        }
+    }
+
+    /// Starts a job in place of the one that is running. The fetch of contracts' items between
+    /// scans waits until it is done.
     fn start<F>(&mut self, job: impl FnOnce(Reporter) -> F)
     where
         F: Future<Output = ()> + MaybeSend + 'static,
     {
-        self.stop();
+        self.pause_fetching();
+        self.start_beside_fetch(job);
+    }
+
+    /// Starts a job that asks ESI for nothing, a search of what is in memory, in place of the one
+    /// that is running. The fetch of contracts' items between scans goes on.
+    fn start_beside_fetch<F>(&mut self, job: impl FnOnce(Reporter) -> F)
+    where
+        F: Future<Output = ()> + MaybeSend + 'static,
+    {
+        self.stop_job();
         let reporter = Reporter {
             run: self.run,
             sender: self.sender.clone(),
@@ -295,8 +411,18 @@ impl Session {
                     self.pending = None;
                     app.unavailable(&unavailable);
                 }
+                Event::Background(id, report) => self.fetched(app, id, report),
             }
         }
+        self.tend_fetching(app);
+        app.found = self.found_count(app.found);
+    }
+
+    /// How many contracts the fetch between scans has found since the scan on screen, or `before`
+    /// where a job holds its data for writing.
+    fn found_count(&self, before: usize) -> usize {
+        let Some(data) = &self.data else { return 0 };
+        data.try_read().map_or(before, |loaded| loaded.found.len())
     }
 
     fn rename(&self, app: &mut App) {
@@ -402,6 +528,7 @@ impl Session {
             Action::Recheck => self.recheck(app),
             Action::Interest => self.interest(app),
             Action::Both => self.both_ways(app),
+            Action::AddFound => self.add_found(app),
             Action::Cancel => {
                 self.stop();
                 app.stopped("Stopped".to_string(), false);
@@ -493,7 +620,7 @@ impl Session {
             (Some(data), _) => {
                 self.both = both;
                 self.remember(app);
-                self.search_in(app, data, options);
+                self.search_in(app, data, options, "Nothing was fetched".to_string());
             }
             (None, Some(freshness)) => {
                 self.scan(app, options, plan, freshness);
@@ -510,12 +637,26 @@ impl Session {
 
     fn plan(&self, options: &Options) -> Result<Plan, String> {
         let with_asks = options.params.bids.needs_asks();
-        self.engine.plan(&options.query, with_asks)
+        let plan = self.engine.plan(&options.query, with_asks)?;
+        Ok(plan.within(options.params.limits.budget))
     }
 
+    /// What is in memory, when it holds what a search with `options` needs: the same places, and
+    /// with contracts, those of a budget at least as high, since a dearer contract had no items
+    /// asked for (ADR 0030).
     fn in_memory(&self, options: &Options) -> Option<Data> {
         let data = self.data.as_ref()?;
-        let same = data.read().unwrap().query == options.query;
+        let held = data.read().unwrap();
+        let budget = options.params.limits.budget;
+        let contracts = !options.query.contracts
+            || (held.contracts.as_ref()).is_some_and(|scan| budget <= scan.budget);
+        // How many contracts to ask the items of changes nothing without contracts.
+        let mut wanted = options.query.clone();
+        if !wanted.contracts {
+            wanted.contract_scan_count = held.query.contract_scan_count;
+        }
+        let same = held.query == wanted && contracts;
+        drop(held);
         same.then(|| data.clone())
     }
 
@@ -558,6 +699,9 @@ impl Session {
             if let Some(why) = nothing_fetched(&loaded) {
                 reporter.send(Event::Failed(why));
                 return;
+            }
+            if let Some(contracts) = &loaded.contracts {
+                reporter.send(Event::Log(contracts.text()));
             }
             let data = Arc::new(RwLock::new(loaded));
             reporter.send(Event::Loaded(data.clone()));
@@ -633,13 +777,50 @@ impl Session {
         });
     }
 
+    /// `a`: puts the contracts the fetch between scans has found into the data of the scan on
+    /// screen, as a scan puts its own, and searches it again with the settings on screen, as `s`
+    /// does (ADR 0030). It asks ESI for nothing, and the fetch goes on. With none found, or where
+    /// the settings on screen need another scan, it changes nothing.
+    fn add_found(&mut self, app: &mut App) {
+        let Some(data) = self.data.clone() else {
+            return app.complain("There is nothing in memory to add to");
+        };
+        if data.read().unwrap().found.is_empty() {
+            return app.complain("No contracts found in the background are waiting to be added");
+        }
+        let options = match Options::parse(&app.settings, &self.engine.statics, true) {
+            Ok(options) => options,
+            Err(mistakes) => return app.complain(first_mistake(&mistakes)),
+        };
+        if self.in_memory(&options).is_none() {
+            return app.complain("There is nothing in memory to search. f asks for filters");
+        }
+        // A search that was running holds the data for reading until it is done.
+        let Ok(mut loaded) = data.try_write() else {
+            return app.complain("A search is running. Try again when it is done");
+        };
+        let added = loaded.add_found(&self.engine.statics, unix_now());
+        drop(loaded);
+        app.found = 0;
+        let said = match added {
+            0 => "None of the contracts found in the background still met the rules".to_string(),
+            1 => "Added 1 contract found in the background".to_string(),
+            count => format!("Added {count} contracts found in the background"),
+        };
+        app.push_log(said.clone());
+        self.remember(app);
+        self.search_in(app, data, options, said);
+    }
+
     /// Searches what is in memory with the settings of the view.
     fn search(&mut self, app: &mut App) {
         match Options::parse(&app.settings, &self.engine.statics, true) {
             Ok(options) => {
                 self.remember(app);
                 match self.in_memory(&options) {
-                    Some(data) => self.search_in(app, data, options),
+                    Some(data) => {
+                        self.search_in(app, data, options, "Nothing was fetched".to_string())
+                    }
                     None => app.complain("There is nothing in memory to search"),
                 }
             }
@@ -647,17 +828,17 @@ impl Session {
         }
     }
 
-    /// Searches `data`, after fetching the books that are needed and not in it.
-    fn search_in(&mut self, app: &mut App, data: Data, options: Options) {
+    /// Searches `data`, after fetching the books that are needed and not in it. `said` is what to
+    /// say when nothing needed fetching.
+    fn search_in(&mut self, app: &mut App, data: Data, options: Options, said: String) {
         let with_asks = options.params.bids.needs_asks();
         let missing = self.engine.missing(&data.read().unwrap(), with_asks);
         let engine = self.engine.clone();
         let ask = Ask::new(app.settings.clone(), options, &app.favorites);
         if missing.is_empty() {
             app.started(Job::Search, "Searching".to_string(), 0);
-            self.start(|reporter| async move {
-                let said = "Nothing was fetched";
-                search(engine, data, ask, reporter, said).await;
+            self.start_beside_fetch(|reporter| async move {
+                search(engine, data, ask, reporter, &said).await;
             });
             return;
         }
@@ -704,7 +885,7 @@ impl Session {
             }
         }
         let listings = self.engine.listings(&row.deal, &options.params).len();
-        let items = row.deal.lines.len();
+        let items = row.deal.carried_types().len();
         let title = format!(
             "Re-checking {items} items with {listings} requests, about {} tokens",
             2 * listings
@@ -938,13 +1119,16 @@ fn said_of(row: &Row, items: usize) -> (String, bool) {
             false,
         ),
         State::Partly => (format!("{done}, nothing changed in them"), true),
-        State::Changed => (
-            format!(
-                "{done}, {} changed{profit}",
-                plural(checked.changes.len(), "item")
-            ),
-            false,
-        ),
+        State::Changed => {
+            let items =
+                (!checked.changes.is_empty()).then(|| plural(checked.changes.len(), "item"));
+            let lots = (!checked.lots.is_empty()).then(|| plural(checked.lots.len(), "contract"));
+            let what: Vec<String> = items.into_iter().chain(lots).collect();
+            (
+                format!("{done}, {} changed{profit}", what.join(" and ")),
+                false,
+            )
+        }
         State::BelowMinimum => {
             let but = checked.without.as_ref().map_or(String::new(), |without| {
                 format!(". It would without: {}", without.by.name())

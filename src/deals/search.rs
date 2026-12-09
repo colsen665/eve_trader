@@ -2,17 +2,18 @@
 //! reaches, each pair gets an upper bound on its profit, and pairs are filled exactly in order of
 //! that bound until no other can beat what was found. Near-identical deals are merged.
 
-use super::fill::{Ask, Bid, Candidate, Fill, Share, Sold, fill};
+use super::fill::{Ask, Bid, Candidate, Fill, Part, Share, Sold, fill};
 use super::flags::{Flags, NEW_SECONDS, is_far_above};
 use super::steady::{Asks, LOWEST_NEAR, steady};
 use super::tax::{StationTax, Taxes};
-use super::{Deal, Limits, Line, Other, Params, SortKey, Spot, per_jump};
+use super::{Deal, Left, Limits, Line, Lot, LotItem, Other, Params, SortKey, Spot, per_jump};
+use crate::esi::contracts::ContractItem;
 use crate::esi::markets::{FIRST_STRUCTURE_ID, MarketOrder, Side};
 use crate::graph::{Graph, UNREACHABLE};
 use crate::market::query::{Ends, Query};
 use crate::market::reach::Reach;
-use crate::market::snapshot::Snapshot;
-use crate::static_data::StaticData;
+use crate::market::snapshot::{OpenContract, Snapshot};
+use crate::static_data::{ItemKind, StaticData};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -28,6 +29,10 @@ const SAME_HAUL: f64 = 0.8;
 
 /// Bounds are raised by this much, so rounding never makes one too low.
 const ROUND_UP: f64 = 1.0 + 1e-9;
+
+/// The most contracts tried in the hold of one deal, those that could earn the most first. Each
+/// costs up to two fills of the place (ADR 0030).
+const MOST_LOTS: usize = 20;
 
 /// What a search looks at.
 #[derive(Clone, Copy)]
@@ -69,6 +74,33 @@ struct Source {
     number: usize,
     /// By kind.
     offers: Vec<Offer>,
+    /// The contracts that start here, by their index in the index's list.
+    lots: Vec<usize>,
+}
+
+/// A contract that could be bought at a source (ADR 0030).
+struct IndexLot<'a> {
+    open: &'a OpenContract,
+    price: f64,
+    /// Its items, one per type and kind of blueprint.
+    parts: Vec<LotPart>,
+}
+
+/// The units of one type that a contract gives.
+struct LotPart {
+    type_id: i32,
+    /// The kind that sells them. `None` where nothing can: a blueprint copy, a type with no usable
+    /// buy order or not known, or one too large for the hold. Such units are valued at 0.
+    kind: Option<usize>,
+    units: u64,
+    /// Of one unit, where the static data knows the type.
+    volume: Option<f64>,
+    blueprint_copy: bool,
+    /// Of the units, those of a ship, which may be assembled.
+    assembled: u64,
+    /// Rigs taken as fitted to a ship of the contract, which repackaging destroys: the part holds
+    /// those alone, and nothing sells them (`kind` is `None`).
+    lost: bool,
 }
 
 /// A type with orders on both sides.
@@ -82,6 +114,9 @@ struct Kind<'a> {
     buys: Vec<&'a MarketOrder>,
     /// The delivery systems with a buyer, by the most that is left of a sale there.
     wanted: Vec<Wanted>,
+    /// Where a contract gives the type: every delivery system with a buyer, whatever it pays, by
+    /// system.
+    for_lots: Vec<Wanted>,
     /// The regions with exactly one buy order.
     lone_buy: BTreeSet<i32>,
     /// What is for sale in each region, when a bid filter compares with it.
@@ -102,8 +137,16 @@ struct Wanted {
 /// A type, and its offers with the station and the system each is in.
 type Built<'a> = (Kind<'a>, Vec<(i64, usize, Offer)>);
 
-/// An offer, and the buy orders that reach the delivery system.
-type Item<'a> = (&'a Offer, Vec<&'a MarketOrder>);
+/// A kind that a pair's source offers, and the buy orders that reach the delivery system.
+struct Item<'a> {
+    kind: usize,
+    /// The sell orders at the source, where it has any.
+    offer: Option<&'a Offer>,
+    /// The least a unit costs: the cheapest sell order, or nothing where a contract of the pair may
+    /// give the type, since its units are paid for with the contract.
+    ask: f64,
+    buys: Vec<&'a MarketOrder>,
+}
 
 /// A source station and a delivery system, with the most its deals can score.
 #[derive(Clone, Copy)]
@@ -121,6 +164,11 @@ struct Sum {
     per_m3: f64,
     per_cost: f64,
     per_sale: f64,
+    /// The most each contract could earn, added up, each already capped by the limits.
+    lots: f64,
+    /// The most a contract's profit could be per m³ carried, and per ISK of its price.
+    lots_per_m3: f64,
+    lots_per_cost: f64,
 }
 
 pub fn search(market: &Market, query: &Query, ends: &Ends, params: &Params) -> Found {
@@ -306,21 +354,24 @@ pub fn alone(
 /// the profit as it is from the deal's: subtracting the same amount from a larger number leaves the
 /// larger one. The return and the profit per m³ keep the bounds of the profit before it, which are
 /// looser: the extra lowers a profit and raises a cost, and the goods' cost is not known here.
+///
+/// Contracts (ADR 0030) add what each could earn to the profit: the market goods can earn no more
+/// for sharing the hold, the budget, and the bids with them. A deal's return and profit per m³ are
+/// of sums whose parts each have one of the bounds taken here, so they are no more than the largest.
 fn bounded(sum: Sum, source: usize, system: usize, jumps: u16, params: &Params) -> Option<Pair> {
     let limits = &params.limits;
-    let profit = sum
+    let market = sum
         .profit
         .min(limits.cargo * sum.per_m3)
         .min(limits.budget * sum.per_cost)
-        .min(limits.collateral * sum.per_sale)
-        * ROUND_UP
-        - params.extra.of(jumps);
-    let roi = sum.per_cost * ROUND_UP;
+        .min(limits.collateral * sum.per_sale);
+    let profit = (market + sum.lots) * ROUND_UP - params.extra.of(jumps);
+    let roi = sum.per_cost.max(sum.lots_per_cost) * ROUND_UP;
     let bound = match params.sort {
         SortKey::ProfitPerJump => per_jump(profit, jumps),
         SortKey::Profit => profit,
         SortKey::Roi => roi,
-        SortKey::ProfitPerM3 => sum.per_m3 * ROUND_UP,
+        SortKey::ProfitPerM3 => sum.per_m3.max(sum.lots_per_m3) * ROUND_UP,
     };
     (profit >= params.min_profit && roi >= params.min_roi).then_some(Pair {
         bound,
@@ -333,6 +384,8 @@ fn bounded(sum: Sum, source: usize, system: usize, jumps: u16, params: &Params) 
 struct Index<'a> {
     kinds: Vec<Kind<'a>>,
     sources: Vec<Source>,
+    /// The contracts at the sources that could pay at some place.
+    lots: Vec<IndexLot<'a>>,
     /// For each delivery system, the kinds wanted there.
     wanted_at: Vec<Vec<u32>>,
     taxes: Taxes,
@@ -356,10 +409,40 @@ impl<'a> Index<'a> {
             set
         };
         let (is_source, is_destination) = (members(&ends.sources), members(&ends.destinations));
-        let types: Vec<(&i32, &Vec<MarketOrder>)> = market.snapshot.sells.iter().collect();
+        // The contracts that could be bought: at a source, open, within the budget, asking for
+        // nothing (ADR 0030).
+        let open: Vec<(i64, usize, &OpenContract, f64)> = market
+            .snapshot
+            .contracts
+            .iter()
+            .flat_map(|(&location, here)| here.iter().map(move |open| (location, open)))
+            .filter_map(|(location, open)| {
+                let number = market.graph.number(open.system)?;
+                let contract = &open.contract;
+                let price = contract.price?;
+                let usable = is_source[number]
+                    && contract.is_open_item_exchange()
+                    && contract.date_expired > market.now
+                    && price <= params.limits.budget
+                    && open.items.iter().all(|item| item.is_included);
+                usable.then_some((location, number, open, price))
+            })
+            .collect();
+        let lot_types: HashSet<i32> = open
+            .iter()
+            .flat_map(|(_, _, open, _)| &open.items)
+            .filter(|item| !item.is_blueprint_copy)
+            .map(|item| item.type_id)
+            .collect();
+        let mut types: Vec<i32> = market.snapshot.sells.keys().copied().collect();
+        types.extend(&lot_types);
+        types.sort_unstable();
+        types.dedup();
         let built: Vec<Built> = types
             .into_par_iter()
-            .filter_map(|(&type_id, sells)| {
+            .filter_map(|type_id| {
+                let sells = market.snapshot.sells.get(&type_id);
+                let sells = sells.map_or(&[][..], Vec::as_slice);
                 let all = market.snapshot.buys.get(&type_id)?;
                 let volume = market.statics.item(type_id)?.volume;
                 if volume > params.limits.cargo {
@@ -388,30 +471,40 @@ impl<'a> Index<'a> {
                     }
                     start = end;
                 }
-                let lowest = offers.iter().map(|o| o.2.ask).min_by(f64::total_cmp)?;
-                let mut wanted: HashMap<usize, (f64, f64)> = HashMap::new();
-                for order in buys.iter().take_while(|order| order.price * most > lowest) {
-                    market.reach.for_each_system(order, |number| {
-                        if is_destination[number] && order.price * keeps[number] > lowest {
-                            let entry = wanted.entry(number).or_insert((order.price, 0.0));
-                            entry.1 += f64::from(order.volume_remain);
-                        }
-                    });
-                }
-                if wanted.is_empty() {
-                    return None;
-                }
-                let mut wanted: Vec<Wanted> = wanted
-                    .into_iter()
-                    .map(|(system, (bid, units))| Wanted {
+                // The delivery systems with a bid above `lowest` after their lowest tax.
+                let reached = |lowest: f64| {
+                    let mut wanted: HashMap<usize, (f64, f64)> = HashMap::new();
+                    for order in buys.iter().take_while(|order| order.price * most > lowest) {
+                        market.reach.for_each_system(order, |number| {
+                            if is_destination[number] && order.price * keeps[number] > lowest {
+                                let entry = wanted.entry(number).or_insert((order.price, 0.0));
+                                entry.1 += f64::from(order.volume_remain);
+                            }
+                        });
+                    }
+                    let wanted = wanted.into_iter().map(|(system, (bid, units))| Wanted {
                         system,
                         bid,
                         net: bid * keeps[system],
                         units,
-                    })
-                    .collect();
+                    });
+                    wanted.collect::<Vec<Wanted>>()
+                };
+                let lowest = offers.iter().map(|o| o.2.ask).min_by(f64::total_cmp);
+                let mut wanted = lowest.map_or(Vec::new(), reached);
                 wanted
                     .sort_unstable_by(|a, b| b.net.total_cmp(&a.net).then(a.system.cmp(&b.system)));
+                if wanted.is_empty() {
+                    offers.clear();
+                }
+                let mut for_lots = match lot_types.contains(&type_id) {
+                    true => reached(0.0),
+                    false => Vec::new(),
+                };
+                for_lots.sort_unstable_by_key(|wanted| wanted.system);
+                if wanted.is_empty() && for_lots.is_empty() {
+                    return None;
+                }
                 let lone_buy = lone_regions(buys.iter().copied(), market.graph);
                 let kind = Kind {
                     type_id,
@@ -419,6 +512,7 @@ impl<'a> Index<'a> {
                     sells,
                     buys,
                     wanted,
+                    for_lots,
                     lone_buy,
                     asks: match params.bids.needs_asks() {
                         true => asks_by_region(sells, market.graph),
@@ -433,19 +527,23 @@ impl<'a> Index<'a> {
         let mut sources: Vec<Source> = Vec::new();
         let mut source_at: HashMap<i64, usize> = HashMap::new();
         let mut wanted_at = vec![Vec::new(); market.graph.len()];
+        let mut source_of = |station: i64, system: usize, sources: &mut Vec<Source>| {
+            *source_at.entry(station).or_insert_with(|| {
+                sources.push(Source {
+                    station,
+                    number: system,
+                    offers: Vec::new(),
+                    lots: Vec::new(),
+                });
+                sources.len() - 1
+            })
+        };
         for (number, (kind, offers)) in built.into_iter().enumerate() {
             for wanted in &kind.wanted {
                 wanted_at[wanted.system].push(number as u32);
             }
             for (station, system, offer) in offers {
-                let source = *source_at.entry(station).or_insert_with(|| {
-                    sources.push(Source {
-                        station,
-                        number: system,
-                        offers: Vec::new(),
-                    });
-                    sources.len() - 1
-                });
+                let source = source_of(station, system, &mut sources);
                 sources[source].offers.push(Offer {
                     kind: number,
                     ..offer
@@ -453,12 +551,159 @@ impl<'a> Index<'a> {
             }
             kinds.push(kind);
         }
-        Self {
+        let kind_of: HashMap<i32, usize> = kinds
+            .iter()
+            .enumerate()
+            .map(|(number, kind)| (kind.type_id, number))
+            .collect();
+        let mut index = Self {
             kinds,
             sources,
+            lots: Vec::new(),
             wanted_at,
             taxes,
             keeps,
+        };
+        for (location, system, open, price) in open {
+            // ESI does not say whether a ship is assembled, so every ship may be (ADR 0030).
+            let kind_at = |item: &ContractItem| market.statics.kind(item.type_id);
+            // A ship that is not a T3 cruiser loses its fitted rigs when it is repackaged. ESI
+            // does not say what is fitted: a rig record of one unit in such a contract is taken as
+            // fitted (ADR 0030, a guess).
+            let repackages = open
+                .items
+                .iter()
+                .any(|item| kind_at(item) == ItemKind::Ship);
+            let mut parts: Vec<LotPart> = Vec::new();
+            for item in &open.items {
+                let units = u64::try_from(item.quantity).unwrap_or(0);
+                let what = kind_at(item);
+                let assembled = if what.is_ship() { units } else { 0 };
+                let lost = repackages && what == ItemKind::Rig && item.quantity == 1;
+                let key = (item.type_id, item.is_blueprint_copy, lost);
+                match parts
+                    .iter_mut()
+                    .find(|part| (part.type_id, part.blueprint_copy, part.lost) == key)
+                {
+                    Some(part) => {
+                        part.units += units;
+                        part.assembled += assembled;
+                    }
+                    None => parts.push(LotPart {
+                        type_id: item.type_id,
+                        kind: match item.is_blueprint_copy || lost {
+                            true => None,
+                            false => kind_of.get(&item.type_id).copied(),
+                        },
+                        units,
+                        volume: market.statics.item(item.type_id).map(|item| item.volume),
+                        blueprint_copy: item.is_blueprint_copy,
+                        assembled,
+                        lost,
+                    }),
+                }
+            }
+            let lot = IndexLot { open, price, parts };
+            // One that pays nowhere is left out at once.
+            if !index.lot_can_pay(&lot, params) {
+                continue;
+            }
+            let source = source_of(location, system, &mut index.sources);
+            index.sources[source].lots.push(index.lots.len());
+            index.lots.push(lot);
+        }
+        index
+    }
+
+    /// Whether a contract's items could pay its price and the minimum profit somewhere, if each
+    /// sold all its units at its best bid anywhere, after the lowest tax there.
+    fn lot_can_pay(&self, lot: &IndexLot, params: &Params) -> bool {
+        let most: f64 = lot
+            .parts
+            .iter()
+            .filter_map(|part| {
+                let kind = &self.kinds[part.kind?];
+                let best = kind.for_lots.iter().map(|wanted| wanted.net);
+                Some(part.units as f64 * best.fold(0.0, f64::max))
+            })
+            .sum();
+        pays(most, lot.price, params)
+    }
+
+    /// What a contract could earn at most when its goods are delivered to `system`, and per m³
+    /// carried, when that pays: all its units sold at the best bid there, after the lowest tax
+    /// there, as far as the bids' units go, capped by the hold at the best value per m³ and by the
+    /// collateral, less its price (ADR 0030).
+    fn lot_at(&self, lot: &IndexLot, system: usize, params: &Params) -> Option<(f64, f64)> {
+        let (mut sale, mut per_m3) = (0.0, 0.0f64);
+        for part in &lot.parts {
+            let Some(kind) = part.kind.map(|kind| &self.kinds[kind]) else {
+                continue;
+            };
+            let Ok(at) = kind
+                .for_lots
+                .binary_search_by_key(&system, |wanted| wanted.system)
+            else {
+                continue;
+            };
+            let wanted = &kind.for_lots[at];
+            sale += wanted.net * (part.units as f64).min(wanted.units);
+            per_m3 = per_m3.max(wanted.net / kind.volume);
+        }
+        let limits = &params.limits;
+        let capped = sale.min(limits.cargo * per_m3).min(limits.collateral);
+        pays(capped, lot.price, params).then_some((capped - lot.price, per_m3))
+    }
+
+    /// The contracts of a pair's source that could pay where its goods are delivered, those that
+    /// could earn the most first, at most [`MOST_LOTS`].
+    fn lots_at(&self, pair: &Pair, params: &Params) -> Vec<usize> {
+        let source = &self.sources[pair.source as usize];
+        let system = pair.system as usize;
+        let mut found: Vec<(f64, usize)> = source
+            .lots
+            .iter()
+            .filter_map(|&lot| Some((self.lot_at(&self.lots[lot], system, params)?.0, lot)))
+            .collect();
+        found.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        found.truncate(MOST_LOTS);
+        found.into_iter().map(|(_, lot)| lot).collect()
+    }
+
+    /// Adds what each contract of a source can earn in each delivery system that it reaches to
+    /// `sums`.
+    fn add_lots(
+        &self,
+        sums: &mut HashMap<usize, Sum>,
+        source: &Source,
+        distances: &[u16],
+        params: &Params,
+    ) {
+        // A pair tries the contracts that could earn the most, so its bound adds theirs alone.
+        let mut gains: HashMap<usize, Vec<f64>> = HashMap::new();
+        for lot in source.lots.iter().map(|&lot| &self.lots[lot]) {
+            let systems: BTreeSet<usize> = lot
+                .parts
+                .iter()
+                .filter_map(|part| part.kind)
+                .flat_map(|kind| self.kinds[kind].for_lots.iter())
+                .map(|wanted| wanted.system)
+                .filter(|&system| distances[system] != UNREACHABLE)
+                .collect();
+            for system in systems {
+                let Some((gain, per_m3)) = self.lot_at(lot, system, params) else {
+                    continue;
+                };
+                gains.entry(system).or_default().push(gain);
+                let sum = sums.entry(system).or_default();
+                sum.lots_per_m3 = sum.lots_per_m3.max(per_m3);
+                sum.lots_per_cost = sum.lots_per_cost.max(gain / lot.price);
+            }
+        }
+        for (system, mut gains) in gains {
+            gains.sort_by(|a, b| b.total_cmp(a));
+            let most: f64 = gains.iter().take(MOST_LOTS).sum();
+            sums.entry(system).or_default().lots += most;
         }
     }
 
@@ -488,8 +733,9 @@ impl<'a> Index<'a> {
             system: system as u32,
             jumps: distances[system],
         };
-        let items = self.items(market, params, &pair, None);
-        self.deal(market, params, &pair, &items, to.location)
+        let lots = self.lots_at(&pair, params);
+        let items = self.items(market, params, &pair, None, &lots);
+        self.deal(market, params, &pair, &items, &lots, to.location)
     }
 
     /// Every pair that can be profitable and meet the minimums, with its bound.
@@ -507,6 +753,7 @@ impl<'a> Index<'a> {
                 for offer in &source.offers {
                     self.add(&mut sums, offer, &distances, &params.limits);
                 }
+                self.add_lots(&mut sums, source, &distances, params);
                 sums.into_iter().filter_map(move |(system, sum)| {
                     bounded(sum, source_index, system, distances[system], params)
                 })
@@ -548,14 +795,16 @@ impl<'a> Index<'a> {
         }
     }
 
-    /// The offers of a pair's source that have buy orders reaching its delivery system, with them.
-    /// With `only`, the offer of that kind alone.
+    /// The offers of a pair's source that have buy orders reaching its delivery system, with them,
+    /// and the kinds that the contracts `lots` give, whatever their bids. With `only`, the offer of
+    /// that kind alone.
     fn items(
         &self,
         market: &Market,
         params: &Params,
         pair: &Pair,
         only: Option<usize>,
+        lots: &[usize],
     ) -> Vec<Item<'_>> {
         let source = &self.sources[pair.source as usize];
         let system = pair.system as usize;
@@ -566,23 +815,46 @@ impl<'a> Index<'a> {
             .iter()
             .map(|&kind| kind as usize)
             .peekable();
-        let mut items: Vec<Item> = Vec::new();
+        let mut offered: BTreeMap<usize, Option<&Offer>> = BTreeMap::new();
         let offers = source.offers.iter();
         for offer in offers.filter(|offer| only.is_none_or(|kind| kind == offer.kind)) {
             while wanted.next_if(|&kind| kind < offer.kind).is_some() {}
-            if wanted.peek() != Some(&offer.kind) {
-                continue;
+            if wanted.peek() == Some(&offer.kind) {
+                offered.insert(offer.kind, Some(offer));
             }
-            let kind = &self.kinds[offer.kind];
+        }
+        let given: BTreeSet<usize> = lots
+            .iter()
+            .flat_map(|&lot| &self.lots[lot].parts)
+            .filter_map(|part| part.kind)
+            .collect();
+        for &kind in &given {
+            let at = source
+                .offers
+                .binary_search_by_key(&kind, |offer| offer.kind);
+            offered.insert(kind, at.ok().map(|at| &source.offers[at]));
+        }
+        let mut items: Vec<Item> = Vec::new();
+        for (number, offer) in offered {
+            let ask = match (given.contains(&number), offer) {
+                (false, Some(offer)) => offer.ask,
+                _ => 0.0,
+            };
+            let kind = &self.kinds[number];
             let buys: Vec<&MarketOrder> = kind
                 .buys
                 .iter()
                 .copied()
-                .take_while(|order| order.price * keep > lowest_bid(offer.ask, params))
+                .take_while(|order| order.price * keep > lowest_bid(ask, params))
                 .filter(|order| market.reach.reaches(order, system))
                 .collect();
             if !buys.is_empty() {
-                items.push((offer, buys));
+                items.push(Item {
+                    kind: number,
+                    offer,
+                    ask,
+                    buys,
+                });
             }
         }
         items
@@ -597,10 +869,15 @@ impl<'a> Index<'a> {
         pair: &Pair,
         only: Option<usize>,
     ) -> Vec<Deal> {
-        let items = self.items(market, params, pair, only);
+        // An item alone in the hold is a market item (ADR 0015).
+        let lots = match only {
+            None => self.lots_at(pair, params),
+            Some(_) => Vec::new(),
+        };
+        let items = self.items(market, params, pair, only, &lots);
         self.places(market, params, pair, &items)
             .into_iter()
-            .filter_map(|place| self.deal(market, params, pair, &items, place))
+            .filter_map(|place| self.deal(market, params, pair, &items, &lots, place))
             .collect()
     }
 
@@ -627,7 +904,7 @@ impl<'a> Index<'a> {
         let mut places: BTreeSet<i64> = own_tax.into_iter().collect();
         let own = items
             .iter()
-            .flat_map(|(_, buys)| buys)
+            .flat_map(|item| &item.buys)
             .filter(|order| order.system_id == here && order.location_id != source);
         places.extend(own.map(|order| order.location_id));
 
@@ -666,13 +943,13 @@ impl<'a> Index<'a> {
         let keep = 1.0 - params.tax;
         let mut alone = HashSet::new();
         let mut any = false;
-        for item @ (offer, _) in items {
-            let least = lowest_bid(offer.ask, params);
+        for item in items {
+            let least = lowest_bid(item.ask, params);
             // The orders come highest first, so this is settled before one that earns nothing.
             let mut shared = false;
             for order in self.shown(market, params, pair, item) {
                 let left = order.price * keep;
-                let earns = left > offer.ask;
+                let earns = left > item.ask;
                 if !Reach::is_filled_only_there(order) {
                     shared |= earns;
                 } else if earns || (shared && left > least) {
@@ -690,9 +967,9 @@ impl<'a> Index<'a> {
         market: &Market,
         params: &Params,
         pair: &Pair,
-        (offer, buys): &'i Item,
+        Item { kind, buys, .. }: &'i Item,
     ) -> impl Iterator<Item = &'i MarketOrder> {
-        let kind = &self.kinds[offer.kind];
+        let kind = &self.kinds[*kind];
         let from = self.sources[pair.source as usize].station;
         let to_region = market.graph.region(pair.system as usize);
         let hide = params.hide_flagged;
@@ -706,53 +983,209 @@ impl<'a> Index<'a> {
             .filter(move |order| !hide || !order_flags(order, average, now).any())
     }
 
+    /// The deal at one place of a pair's delivery system.
+    ///
+    /// The hold is filled with market goods alone, and then with contracts (ADR 0030): each of
+    /// `lots` is tried by itself, and those that raise the profit are tried again in order of how
+    /// much, each taken when the profit with it and those already taken is higher still. A
+    /// contract's items are asks at no cost beside the market's, so they share the bids and the
+    /// hold with market goods of their type in one fill, and are sold first. Every contract taken
+    /// has to pay its price and the minimum profit from what is carried of it, and once the deal
+    /// meets the minimum profit and return, a contract that would take it below them is not taken.
     fn deal(
         &self,
         market: &Market,
         params: &Params,
         pair: &Pair,
         items: &[Item],
+        lots: &[usize],
         place: i64,
+    ) -> Option<Deal> {
+        let to_region = market.graph.region(pair.system as usize);
+        let tax = self.taxes.at(place);
+        let books: Vec<Book> = items
+            .iter()
+            .map(|item| {
+                let kind = &self.kinds[item.kind];
+                let bids = self
+                    .shown(market, params, pair, item)
+                    .filter(|order| Reach::fills_at(order, place))
+                    .collect();
+                Book {
+                    number: item.kind,
+                    kind,
+                    sells: item
+                        .offer
+                        .map_or(&[][..], |offer| &kind.sells[offer.start..offer.end]),
+                    bids,
+                    asks: kind.asks.get(&to_region).copied(),
+                    floor: item.offer.map_or(0.0, |offer| offer.ask / (1.0 - tax)),
+                    given: Vec::new(),
+                }
+            })
+            .collect();
+        let build = |held: Held| self.assemble(market, params, pair, place, held);
+        let meets = |deal: &Option<Deal>| deal.as_ref().is_some_and(|it| it.meets_minimums(params));
+        if lots.is_empty() {
+            let deal = self.hold(books, &[], params, tax).and_then(build);
+            return deal.filter(|deal| deal.meets_minimums(params));
+        }
+        let held = |chosen: &[usize]| self.hold(books.clone(), chosen, params, tax);
+        let market_goods = held(&[]);
+        let alone = market_goods.as_ref().map_or(0.0, |held| held.profit);
+        let mut gains: Vec<(f64, usize)> = lots
+            .iter()
+            .filter_map(|&lot| {
+                let gain = held(&[lot])?.profit - alone;
+                (gain > 0.0).then_some((gain, lot))
+            })
+            .collect();
+        gains.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let start = market_goods.and_then(build);
+        // Contracts in order of gain, each taken when it raises the profit and, once the deal meets
+        // the minimums or when `strict`, keeps them met.
+        let greedy = |strict: bool| {
+            let (mut chosen, mut profit) = (Vec::new(), alone);
+            let mut best = start.clone();
+            for &(_, lot) in &gains {
+                let mut with = chosen.clone();
+                with.push(lot);
+                let Some(filled) = held(&with).filter(|filled| filled.profit > profit) else {
+                    continue;
+                };
+                let higher = filled.profit;
+                let deal = build(filled);
+                if (strict || meets(&best)) && !meets(&deal) {
+                    continue;
+                }
+                (chosen, profit, best) = (with, higher, deal);
+            }
+            best
+        };
+        // Where the contracts taken by profit end below the minimums, those that keep them met are
+        // taken instead, down to the market goods alone.
+        let best = greedy(false);
+        let best = match meets(&best) {
+            true => best,
+            false => greedy(true),
+        };
+        best.filter(|deal| deal.meets_minimums(params))
+    }
+
+    /// The hold filled from `books` with the contracts `chosen` bought. `None` when nothing pays,
+    /// when they cost more than the budget, or when one of them does not pay its price and the
+    /// minimum profit from what is carried of it.
+    fn hold<'b>(
+        &self,
+        mut books: Vec<Book<'b>>,
+        chosen: &[usize],
+        params: &Params,
+        tax: f64,
+    ) -> Option<Held<'b>> {
+        let price: f64 = chosen.iter().map(|&lot| self.lots[lot].price).sum();
+        let limits = Limits {
+            budget: params.limits.budget - price,
+            ..params.limits
+        };
+        if limits.budget < 0.0 {
+            return None;
+        }
+        for &lot in chosen {
+            for part in &self.lots[lot].parts {
+                let book = books.iter_mut().find(|book| Some(book.number) == part.kind);
+                if let Some(book) = book {
+                    book.given.push((lot, part.units));
+                    // A contract's units earn whatever they sell for.
+                    book.floor = 0.0;
+                }
+            }
+        }
+        let filled = fill_books(&mut books, params, &limits, tax)?;
+        let (kept, _, fill) = &filled;
+        let mut sales = vec![0.0; chosen.len()];
+        for (share, (index, _)) in fill.shares.iter().zip(kept) {
+            let given = &books[*index].given;
+            for part in share.parts.iter().filter(|part| part.ask < given.len()) {
+                let lot = given[part.ask].0;
+                let at = chosen.iter().position(|&one| one == lot);
+                sales[at.expect("a contract given is chosen")] +=
+                    part.sold.units as f64 * part.sold.price * (1.0 - tax);
+            }
+        }
+        let paid = |(&lot, &sale): (&usize, &f64)| pays(sale, self.lots[lot].price, params);
+        if !chosen.iter().zip(&sales).all(paid) {
+            return None;
+        }
+        Some(Held {
+            profit: fill.profit - price,
+            books,
+            filled,
+            lots: chosen.to_vec(),
+        })
+    }
+
+    /// The deal of a filled hold, whether or not it meets the minimums. `None` when it holds nothing.
+    fn assemble(
+        &self,
+        market: &Market,
+        params: &Params,
+        pair: &Pair,
+        place: i64,
+        held: Held,
     ) -> Option<Deal> {
         let source = &self.sources[pair.source as usize];
         let system = pair.system as usize;
         let from_region = market.graph.region(source.number);
         let to_region = market.graph.region(system);
         let tax = self.taxes.at(place);
-        let mut books: Vec<Book> = Vec::new();
-        for item @ (offer, _) in items {
-            let kind = &self.kinds[offer.kind];
-            let bids = self
-                .shown(market, params, pair, item)
-                .filter(|order| Reach::fills_at(order, place))
-                .collect();
-            books.push(Book {
-                kind,
-                sells: &kind.sells[offer.start..offer.end],
-                bids,
-                asks: kind.asks.get(&to_region).copied(),
-                floor: offer.ask / (1.0 - tax),
-            });
-        }
-        let (kept, candidates, filled) = fill_books(books, params, tax)?;
+        let structure = source.station >= FIRST_STRUCTURE_ID || place >= FIRST_STRUCTURE_ID;
+        let Held {
+            books,
+            filled: (kept, candidates, filled),
+            lots: chosen,
+            ..
+        } = held;
         let mut lines = Vec::new();
-        for ((share, candidate), (kind, bids)) in
+        // What the contracts' items sold, by the contract and the kind, with their flags.
+        let mut given: HashMap<(usize, usize), (Vec<Sold>, Flags)> = HashMap::new();
+        for ((share, candidate), (index, bids)) in
             filled.shares.into_iter().zip(&candidates).zip(&kept)
         {
             if share.units == 0 {
                 continue;
             }
+            let book = &books[*index];
+            let kind = book.kind;
             let average = market.averages.get(&kind.type_id).copied();
-            let mut flags = Flags {
-                price: false,
-                single: kind.lone_buy.contains(&to_region),
-                new: false,
-                structure: source.station >= FIRST_STRUCTURE_ID || place >= FIRST_STRUCTURE_ID,
-            };
-            for sold in &share.bids {
-                if let Some(order) = bids.iter().find(|order| order.order_id == sold.order_id) {
-                    flags = flags.merge(order_flags(order, average, market.now));
+            let flags_of = |sold: &[Sold]| {
+                let mut flags = Flags {
+                    price: false,
+                    single: kind.lone_buy.contains(&to_region),
+                    new: false,
+                    structure,
+                };
+                for sold in sold {
+                    if let Some(order) = bids.iter().find(|order| order.order_id == sold.order_id) {
+                        flags = flags.merge(order_flags(order, average, market.now));
+                    }
                 }
+                flags
+            };
+            let lots = book.given.len();
+            for (at, &(lot, _)) in book.given.iter().enumerate() {
+                let parts = share.parts.iter().filter(|part| part.ask == at);
+                let sold = merged(parts.map(|part| part.sold));
+                if !sold.is_empty() {
+                    let flags = flags_of(&sold);
+                    given.insert((lot, book.number), (sold, flags));
+                }
+            }
+            let share = match lots {
+                0 => share,
+                _ => bought(&share, candidate, lots),
+            };
+            if share.units == 0 {
+                continue;
             }
             lines.push(Line {
                 type_id: kind.type_id,
@@ -763,8 +1196,8 @@ impl<'a> Index<'a> {
                 volume: share.units as f64 * candidate.volume,
                 highest_ask: share.highest_ask,
                 lowest_bid: share.lowest_bid,
+                flags: flags_of(&share.bids),
                 bids: share.bids,
-                flags,
             });
         }
         lines.sort_by(|a, b| {
@@ -772,18 +1205,48 @@ impl<'a> Index<'a> {
                 .total_cmp(&a.profit)
                 .then(a.type_id.cmp(&b.type_id))
         });
+        // The best bid that a cargo may count on, by kind. Only a contract's items left behind are
+        // ranked by it, and it says whether bids were there to take them.
+        let best_bid: HashMap<usize, f64> = kept
+            .iter()
+            .filter(|_| !chosen.is_empty())
+            .filter_map(|(index, bids)| Some((books[*index].number, bids.first()?.price)))
+            .collect();
+        let mut lots: Vec<Lot> = chosen
+            .iter()
+            .map(|&lot| self.lot(lot, &given, &best_bid, 1.0 - tax, params, structure))
+            .collect();
+        lots.sort_by(|a, b| {
+            b.profit
+                .total_cmp(&a.profit)
+                .then(a.contract_id.cmp(&b.contract_id))
+        });
+        if lines.is_empty() && lots.is_empty() {
+            return None;
+        }
         let total = |of: fn(&Line) -> f64| lines.iter().map(of).sum::<f64>();
-        let mut used = vec![(from_region, Side::Sell), (to_region, Side::Buy)];
+        let of_lots = |of: fn(&Lot) -> f64| lots.iter().map(of).sum::<f64>();
+        let mut used = vec![(to_region, Side::Buy)];
         if params.bids.needs_asks() {
             used.push((to_region, Side::Sell));
         }
-        let taken = |line: &Line| {
-            let type_id = line.type_id;
-            used.iter()
-                .filter_map(move |&(region, side)| market.snapshot.taken(region, side, type_id))
+        let taken = |type_id: i32, bought: bool| {
+            let bought = bought.then_some((from_region, Side::Sell));
+            bought
+                .iter()
+                .chain(&used)
+                .filter_map(|&(region, side)| market.snapshot.taken(region, side, type_id))
                 .min()
         };
-        let deal = Deal {
+        let lines_taken = lines.iter().filter_map(|line| taken(line.type_id, true));
+        let sold = lots.iter().flat_map(|lot| &lot.items);
+        let sold = sold.filter(|item| item.carried > 0);
+        let lots_taken = sold.filter_map(|item| taken(item.type_id, false));
+        let listed = match lots.is_empty() {
+            true => None,
+            false => market.snapshot.contracts_as_of.get(&from_region).copied(),
+        };
+        Some(Deal {
             from: Spot {
                 system: market.graph.id(source.number),
                 location: source.station,
@@ -793,50 +1256,234 @@ impl<'a> Index<'a> {
                 location: place,
             },
             jumps: pair.jumps,
-            cost: total(|line| line.cost),
-            sale: total(|line| line.sale),
+            cost: total(|line| line.cost) + of_lots(|lot| lot.price),
+            sale: total(|line| line.sale) + of_lots(|lot| lot.sale),
             // The fill chose the goods by their profit alone: the extra is the same for any cargo of
             // the pair, so it moves no choice of the fill (ADR 0034).
-            profit: total(|line| line.profit) - params.extra.of(pair.jumps),
+            profit: total(|line| line.profit) + of_lots(|lot| lot.profit)
+                - params.extra.of(pair.jumps),
             extra: params.extra,
-            volume: total(|line| line.volume),
-            as_of: lines.iter().filter_map(taken).min(),
+            volume: total(|line| line.volume) + of_lots(|lot| lot.volume),
+            as_of: lines_taken.chain(lots_taken).chain(listed).min(),
             flags: lines
                 .iter()
-                .fold(Flags::default(), |all, line| all.merge(line.flags)),
+                .map(|line| line.flags)
+                .chain(lots.iter().map(|lot| lot.flags))
+                .fold(Flags::default(), Flags::merge),
             lines,
+            lots,
             own_tax: self.taxes.own(place),
             others: Vec::new(),
-        };
-        deal.meets_minimums(params).then_some(deal)
+        })
+    }
+
+    /// A contract of a deal, from what its items sold (`given`, by the contract and the kind), as
+    /// ADR 0030 shows it: every item, the volume that pays, and the total.
+    fn lot(
+        &self,
+        number: usize,
+        given: &HashMap<(usize, usize), (Vec<Sold>, Flags)>,
+        best_bid: &HashMap<usize, f64>,
+        keep: f64,
+        params: &Params,
+        structure: bool,
+    ) -> Lot {
+        let lot = &self.lots[number];
+        let contract = &lot.open.contract;
+        let mut items: Vec<((u8, f64), LotItem)> = lot
+            .parts
+            .iter()
+            .map(|part| {
+                let sold = part.kind.and_then(|kind| given.get(&(number, kind)));
+                let (bids, flags) = sold.cloned().unwrap_or_default();
+                let carried: u64 = bids.iter().map(|sold| sold.units).sum();
+                let sale = sum(bids.iter().map(|sold| sold.units as f64 * sold.price));
+                let volume = part.volume.unwrap_or(0.0);
+                let bid = part.kind.and_then(|kind| best_bid.get(&kind));
+                // Carried first, then those with a bid here, then those valued at 0.
+                let rank = match (carried, bid) {
+                    (0, Some(bid)) => (1, bid / volume),
+                    (0, None) => (2, 0.0),
+                    (carried, _) => (0, sale / carried as f64 / volume),
+                };
+                // A bid here, usable under the bid filters, means the hold was what fell short.
+                let left = match (carried < part.units, part.blueprint_copy, part.lost, bid) {
+                    (false, ..) => None,
+                    (true, true, ..) => Some(Left::BlueprintCopy),
+                    (true, false, true, _) => Some(Left::RigLost),
+                    (true, false, false, Some(_)) => Some(Left::NoRoom),
+                    (true, false, false, None) => Some(Left::NoBuyOrder),
+                };
+                let item = LotItem {
+                    type_id: part.type_id,
+                    units: part.units,
+                    carried,
+                    needed: 0,
+                    sale,
+                    volume: part.volume,
+                    blueprint_copy: part.blueprint_copy,
+                    left,
+                    assembled: part.assembled,
+                    bids,
+                    flags,
+                };
+                (rank, item)
+            })
+            .collect();
+        items.sort_by(|(a, one), (b, other)| {
+            a.0.cmp(&b.0)
+                .then(b.1.total_cmp(&a.1))
+                .then(one.type_id.cmp(&other.type_id))
+                .then(one.blueprint_copy.cmp(&other.blueprint_copy))
+                .then(one.left.cmp(&other.left))
+        });
+        let mut items: Vec<LotItem> = items.into_iter().map(|(_, item)| item).collect();
+        let viable = needed(&mut items, lot.price + params.min_profit.max(0.0), keep);
+        let sale: f64 = items.iter().map(|item| item.sale).sum();
+        let volume = |item: &LotItem, units: u64| units as f64 * item.volume.unwrap_or(0.0);
+        let known = items.iter().all(|item| item.volume.is_some());
+        let every: f64 = items.iter().map(|item| volume(item, item.units)).sum();
+        Lot {
+            contract_id: contract.contract_id,
+            price: lot.price,
+            title: contract.title.clone(),
+            issuer_id: contract.issuer_id,
+            expires: contract.date_expired,
+            sale,
+            profit: sale * keep - lot.price,
+            volume: items.iter().map(|item| volume(item, item.carried)).sum(),
+            viable,
+            total_volume: match known {
+                true => every,
+                false => contract.volume.unwrap_or(every),
+            },
+            flags: items.iter().map(|item| item.flags).fold(
+                Flags {
+                    structure,
+                    ..Flags::default()
+                },
+                Flags::merge,
+            ),
+            items,
+        }
     }
 }
 
+/// The sum of amounts, which is 0 and not -0 for none: `Sum` for `f64` starts at -0.0, which
+/// reads as `-0.00` where it is shown.
+fn sum(amounts: impl Iterator<Item = f64>) -> f64 {
+    amounts.fold(0.0, |total, amount| total + amount)
+}
+
+/// The volume that pays `need` after tax: the carried units are taken in order of their sale value
+/// per m³, and each item's units among them are counted as `needed` (ADR 0030).
+fn needed(items: &mut [LotItem], need: f64, keep: f64) -> f64 {
+    let mut units: Vec<(f64, usize, Sold)> = items
+        .iter()
+        .enumerate()
+        .flat_map(|(at, item)| {
+            let volume = item.volume.unwrap_or(0.0);
+            item.bids
+                .iter()
+                .map(move |sold| (sold.price / volume, at, *sold))
+        })
+        .collect();
+    units.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let (mut sale, mut viable) = (0.0, 0.0);
+    for (_, at, sold) in units {
+        if sale >= need {
+            break;
+        }
+        let each = sold.price * keep;
+        // The fewest units that reach it, kept from rounding up by a hair.
+        let count = ((need - sale) / each * (1.0 - 1e-12)).ceil().max(1.0);
+        let count = (count as u64).min(sold.units);
+        items[at].needed += count;
+        sale += count as f64 * each;
+        viable += count as f64 * items[at].volume.unwrap_or(0.0);
+    }
+    viable
+}
+
+/// A share of market goods and contracts' units, `given` asks of which are the contracts', as the
+/// share of the market goods alone.
+fn bought(share: &Share, candidate: &Candidate, given: usize) -> Share {
+    let parts: Vec<Part> = share
+        .parts
+        .iter()
+        .filter(|part| part.ask >= given)
+        .copied()
+        .collect();
+    let mut bought = Share {
+        bids: merged(parts.iter().map(|part| part.sold)),
+        ..Share::default()
+    };
+    for part in &parts {
+        let (units, ask) = (part.sold.units, candidate.asks[part.ask].price);
+        bought.units += units;
+        bought.cost += units as f64 * ask;
+        bought.sale += units as f64 * part.sold.price;
+        bought.highest_ask = ask;
+        bought.lowest_bid = part.sold.price;
+    }
+    bought.parts = parts;
+    bought
+}
+
+/// Sales into the same order one after another, as one.
+fn merged(sales: impl IntoIterator<Item = Sold>) -> Vec<Sold> {
+    let mut found: Vec<Sold> = Vec::new();
+    for sold in sales {
+        match found.last_mut() {
+            Some(last) if last.order_id == sold.order_id => last.units += sold.units,
+            _ => found.push(sold),
+        }
+    }
+    found
+}
+
+/// A filled hold of one place, with the contracts bought for it.
+struct Held<'a> {
+    books: Vec<Book<'a>>,
+    filled: Filled<'a>,
+    lots: Vec<usize>,
+    /// The fill's, less the contracts' prices.
+    profit: f64,
+}
+
 /// An item's orders at both ends of a deal.
+#[derive(Clone)]
 struct Book<'a> {
+    /// Of the kind.
+    number: usize,
     kind: &'a Kind<'a>,
     sells: &'a [MarketOrder],
     /// Those that can be filled at the delivery place, highest first.
     bids: Vec<&'a MarketOrder>,
     /// What is for sale in the delivery region.
     asks: Option<Asks>,
-    /// The highest bid that earns nothing, at the tax of the delivery place.
+    /// The highest bid that earns nothing on the sell orders, at the tax of the delivery place; 0
+    /// once a contract gives units, which earn whatever they sell for.
     floor: f64,
+    /// The units that contracts give, by contract. They are paid for with the contract, so they
+    /// are asks at no cost, before the sell orders (ADR 0030).
+    given: Vec<(usize, u64)>,
 }
 
 impl Book<'_> {
     fn candidate(&self, bids: &[&MarketOrder]) -> Candidate {
+        let given = self
+            .given
+            .iter()
+            .map(|&(_, units)| Ask { price: 0.0, units });
+        let sells = self.sells.iter().map(|order| Ask {
+            price: order.price,
+            units: order.volume_remain as u64,
+        });
         Candidate {
             type_id: self.kind.type_id,
             volume: self.kind.volume,
-            asks: self
-                .sells
-                .iter()
-                .map(|order| Ask {
-                    price: order.price,
-                    units: order.volume_remain as u64,
-                })
-                .collect(),
+            asks: given.chain(sells).collect(),
             bids: bids
                 .iter()
                 .map(|order| Bid {
@@ -850,31 +1497,36 @@ impl Book<'_> {
     }
 }
 
-/// A filled hold: each item with the bids it may count on, and what was offered to the fill.
-type Filled<'a> = (
-    Vec<(&'a Kind<'a>, Vec<&'a MarketOrder>)>,
-    Vec<Candidate>,
-    Fill,
-);
+/// A filled hold: the index of each book offered, with the bids it may count on, what was offered
+/// to the fill, and what it took.
+type Filled<'a> = (Vec<(usize, Vec<&'a MarketOrder>)>, Vec<Candidate>, Fill);
 
-/// Fills the hold from the bids a cargo may count on.
+/// Fills the hold from the bids a cargo may count on, within `limits`.
 ///
 /// A bid that the cargo leaves too few units for, after those above it, cannot be sold into. It must
 /// neither stand behind the others nor be the one that is skipped, since the best bid that can be
 /// used would then be counted on. How much is carried is known only after the fill, so such bids
 /// are taken out and the hold is filled again, until there are none.
-fn fill_books<'a>(mut books: Vec<Book<'a>>, params: &Params, tax: f64) -> Option<Filled<'a>> {
+fn fill_books<'a>(
+    books: &mut [Book<'a>],
+    params: &Params,
+    limits: &Limits,
+    tax: f64,
+) -> Option<Filled<'a>> {
     loop {
         let mut items = Vec::new();
         let mut candidates = Vec::new();
         for (index, book) in books.iter().enumerate() {
+            if book.sells.is_empty() && book.given.is_empty() {
+                continue;
+            }
             let bids = steady(&book.bids, book.asks, &params.bids, book.floor);
             if !bids.is_empty() {
                 candidates.push(book.candidate(&bids));
                 items.push((index, bids));
             }
         }
-        let filled = fill(&candidates, &params.limits, tax)?;
+        let filled = fill(&candidates, limits, tax)?;
         let mut changed = false;
         if params.bids.is_active() {
             for (share, (index, offered)) in filled.shares.iter().zip(&items) {
@@ -889,11 +1541,7 @@ fn fill_books<'a>(mut books: Vec<Book<'a>>, params: &Params, tax: f64) -> Option
             }
         }
         if !changed {
-            let kept = items
-                .into_iter()
-                .map(|(index, bids)| (books[index].kind, bids))
-                .collect();
-            return Some((kept, candidates, filled));
+            return Some((items, candidates, filled));
         }
     }
 }
@@ -924,6 +1572,12 @@ fn unusable(bids: &[&MarketOrder], offered: &[&MarketOrder], share: &Share) -> H
         found.extend(passed.map(|order| order.order_id));
     }
     found
+}
+
+/// Whether a contract's items, selling for `sale` after tax, pay its price and the minimum profit,
+/// and earn something (ADR 0030).
+fn pays(sale: f64, price: f64, params: &Params) -> bool {
+    sale > price && sale >= price + params.min_profit.max(0.0)
 }
 
 /// Bids above this, before tax is paid on them, are looked at where goods cost `ask`. A bid filter
@@ -983,8 +1637,14 @@ fn order(sort: SortKey, a: &Deal, b: &Deal) -> Ordering {
 
 /// What a sale is compared by. The same order has the same key, and so do two orders for one type
 /// at one price, such as those that buy one thing at one price at many stations.
-fn key(line: &Line, sold: &Sold) -> (i32, u64) {
-    (line.type_id, sold.price.to_bits())
+fn key(type_id: i32, sold: &Sold) -> (i32, u64) {
+    (type_id, sold.price.to_bits())
+}
+
+/// What each contract of a deal sells, as one list of a type and the sales into each order.
+fn lot_sales(deal: &Deal) -> impl Iterator<Item = (i32, &Sold)> {
+    let items = deal.lots.iter().flat_map(|lot| &lot.items);
+    items.flat_map(|item| item.bids.iter().map(|sold| (item.type_id, sold)))
 }
 
 /// A deal that will be listed, and what it sells: the types with the prices they sell for.
@@ -995,27 +1655,42 @@ struct Row {
 
 impl Row {
     fn new(deal: Deal) -> Self {
-        let sold = deal
-            .lines
-            .iter()
-            .flat_map(|line| line.bids.iter().map(|sold| key(line, sold)))
+        let lines = deal.lines.iter();
+        let sold = lines
+            .flat_map(|line| line.bids.iter().map(|sold| key(line.type_id, sold)))
+            .chain(lot_sales(&deal).map(|(type_id, sold)| key(type_id, sold)))
             .collect();
         Self { deal, sold }
     }
 
     /// The share of `deal`'s profit that comes from what this row sells too, at the same price. A
-    /// line's profit is spread evenly over its units. The profit is that of the cargo, before the
-    /// extra cost, which is no part of what is sold.
+    /// line's profit is spread evenly over its units, and a contract's over its carried units. The
+    /// profit is that of the cargo, before the extra cost, which is no part of what is sold.
     fn shared(&self, deal: &Deal) -> f64 {
-        let (shared, gross) = deal.lines.iter().fold((0.0, 0.0), |(shared, gross), line| {
-            let in_both = line
-                .bids
+        let in_both = |type_id: i32, bids: &[Sold]| -> u64 {
+            let in_both = bids
                 .iter()
-                .filter(|sold| self.sold.contains(&key(line, sold)));
-            let units: u64 = in_both.map(|sold| sold.units).sum();
+                .filter(|sold| self.sold.contains(&key(type_id, sold)));
+            in_both.map(|sold| sold.units).sum()
+        };
+        let (shared, gross) = deal.lines.iter().fold((0.0, 0.0), |(shared, gross), line| {
+            let units = in_both(line.type_id, &line.bids);
             let part = line.profit * units as f64 / line.units as f64;
             (shared + part, gross + line.profit)
         });
+        let (shared, gross) = deal
+            .lots
+            .iter()
+            .fold((shared, gross), |(shared, gross), lot| {
+                let items = lot.items.iter();
+                let units: u64 = items
+                    .clone()
+                    .map(|item| in_both(item.type_id, &item.bids))
+                    .sum();
+                let carried: u64 = items.map(|item| item.carried).sum();
+                let part = lot.profit * units as f64 / carried as f64;
+                (shared + part, gross + lot.profit)
+            });
         shared / gross
     }
 

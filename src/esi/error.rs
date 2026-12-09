@@ -27,6 +27,13 @@ pub enum EsiError {
 
     #[error("a page task failed: {0}")]
     Task(String),
+
+    /// The page said there are more pages than [`MOST_PAGES`](super::MOST_PAGES).
+    #[error(
+        "ESI said there are {pages} pages, more than the {} any listing is believed to have",
+        super::MOST_PAGES
+    )]
+    TooManyPages { pages: u64 },
 }
 
 impl EsiError {

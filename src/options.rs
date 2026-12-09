@@ -3,7 +3,8 @@
 use crate::cli::Args;
 use crate::deals::steady::BidFilter;
 use crate::deals::{Extra, Limits, Params, SortKey, sales_tax};
-use crate::format::{parse_amount, parse_whole};
+use crate::format::{format_number, parse_amount, parse_whole};
+use crate::market::contracts::MOST_PER_SCAN;
 use crate::market::query::{Places, Query, parse_floor, parse_security};
 use crate::static_data::StaticData;
 use std::collections::BTreeMap;
@@ -48,12 +49,14 @@ pub enum Field {
     SkipBids,
     MinBids,
     Structures,
+    Contracts,
+    ContractScanCount,
     HideFlagged,
 }
 
 impl Field {
     /// In the order mistakes are reported.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 26] = [
         Self::From,
         Self::To,
         Self::FromSecurity,
@@ -77,6 +80,8 @@ impl Field {
         Self::SkipBids,
         Self::MinBids,
         Self::Structures,
+        Self::Contracts,
+        Self::ContractScanCount,
         Self::HideFlagged,
     ];
 
@@ -106,6 +111,8 @@ impl Field {
             Self::SkipBids => "--skip-bids",
             Self::MinBids => "--min-bids",
             Self::Structures => "--structures",
+            Self::Contracts => "--contracts",
+            Self::ContractScanCount => "--contract-scan-count",
             Self::HideFlagged => "--hide-flagged",
         }
     }
@@ -114,7 +121,7 @@ impl Field {
     pub fn is_flag(self) -> bool {
         matches!(
             self,
-            Self::Structures | Self::HideFlagged | Self::IncludeNpcOrders
+            Self::Structures | Self::Contracts | Self::HideFlagged | Self::IncludeNpcOrders
         )
     }
 
@@ -373,6 +380,14 @@ impl Options {
                 query.structures = true;
                 Ok(())
             }
+            Field::Contracts => {
+                query.contracts = true;
+                Ok(())
+            }
+            Field::ContractScanCount => {
+                query.contract_scan_count = contract_scan_count(text)?;
+                Ok(())
+            }
             Field::HideFlagged => {
                 params.hide_flagged = true;
                 Ok(())
@@ -383,6 +398,17 @@ impl Options {
             }
         };
         read.map_err(Problem::Invalid)
+    }
+}
+
+/// Reads how many contracts a scan asks the items of: a whole number from 1 to [`MOST_PER_SCAN`].
+fn contract_scan_count(text: &str) -> Result<usize, Problem> {
+    match text.trim().parse::<usize>() {
+        Ok(count) if (1..=MOST_PER_SCAN).contains(&count) => Ok(count),
+        _ => Err(Problem::Takes(format!(
+            "a whole number from 1 to {}, not '{text}'",
+            format_number(MOST_PER_SCAN as f64, 0)
+        ))),
     }
 }
 
@@ -433,6 +459,7 @@ mod tests {
             "--max-jumps",
             "12",
             "--structures",
+            "--contracts",
             "--cargo",
             "60k",
             "--budget",
@@ -460,6 +487,7 @@ mod tests {
         assert_eq!(query.to_security, parse_security("any").unwrap());
         assert_eq!(query.route_security, parse_floor("0.4").unwrap());
         assert_eq!((query.max_jumps, query.structures), (Some(12), true));
+        assert!(query.contracts);
         let limits = Limits {
             cargo: 6e4,
             budget: 2e9,
@@ -473,6 +501,102 @@ mod tests {
             (SortKey::Roi, 3, true)
         );
         assert!(params.include_npc);
+    }
+
+    #[test]
+    fn contracts_are_off_unless_asked_for_and_are_a_flag_without_a_value() {
+        assert!(!read(&["--cargo", "1"]).unwrap().query.contracts);
+        let on = read(&["--cargo", "1", "--contracts"]).unwrap();
+        assert!(on.query.contracts);
+        // Only the query's contracts change: the rest stays as it was.
+        let off = read(&["--cargo", "1"]).unwrap();
+        assert_eq!(on.params, off.params);
+        let query = Query {
+            contracts: false,
+            ..on.query
+        };
+        assert_eq!(query, off.query);
+        assert!(Field::Contracts.is_flag());
+        assert_eq!(Field::Contracts.key(), "contracts");
+        let mut settings = Settings::default();
+        settings.set_flag(Field::Contracts, true);
+        assert_eq!(settings.get(Field::Contracts), Some(""));
+    }
+
+    #[test]
+    fn the_contract_scan_count_is_500_by_default_and_the_flag_and_the_field_take_and_refuse_the_same()
+     {
+        use crate::market::contracts::{ITEMS_PER_SCAN, MOST_PER_SCAN};
+        assert_eq!(ITEMS_PER_SCAN, 500);
+        assert_eq!(MOST_PER_SCAN, 50_000);
+        assert_eq!(
+            read(&["--cargo", "1"]).unwrap().query.contract_scan_count,
+            500
+        );
+        assert_eq!(Query::default().contract_scan_count, 500);
+        assert!(!Field::ContractScanCount.is_flag());
+        assert_eq!(Field::ContractScanCount.option(), "--contract-scan-count");
+        assert_eq!(Field::ContractScanCount.key(), "contract-scan-count");
+        let statics = world(&[(1, 0.9, 1)], &[]);
+        // The field's text is read as the flag's value is, since both go through the settings.
+        let by_field = |text: &str| {
+            let mut settings = Settings::default();
+            settings.set(Field::Cargo, Some("1"));
+            settings.set_typed(Field::ContractScanCount, Some(text));
+            Options::parse(&settings, &statics, true)
+        };
+        for (text, count) in [
+            ("1", 1),
+            ("500", 500),
+            (" 7 ", 7),
+            ("49999", 49_999),
+            ("50000", 50_000),
+        ] {
+            let by_flag = read(&["--cargo", "1", "--contract-scan-count", text]).unwrap();
+            assert_eq!(by_flag.query.contract_scan_count, count, "{text}");
+            assert_eq!(by_field(text).unwrap(), by_flag, "{text}");
+        }
+        for text in [
+            "0",
+            "50001",
+            "100000",
+            "x",
+            "1.5",
+            "-1",
+            "1e3",
+            "1,000",
+            "99999999999999999999",
+        ] {
+            let said = format!(
+                "--contract-scan-count takes a whole number from 1 to 50,000, not '{text}'"
+            );
+            assert_eq!(
+                read(&["--cargo", "1", "--contract-scan-count", text]).unwrap_err(),
+                [said],
+                "{text}"
+            );
+            let mistakes = by_field(text).unwrap_err();
+            assert_eq!(mistakes.len(), 1, "{text}");
+            assert_eq!(mistakes[0].field, Field::ContractScanCount);
+            assert_eq!(
+                mistakes[0].message(),
+                format!("takes a whole number from 1 to 50,000, not '{text}'")
+            );
+        }
+        // Blank in the form is the default.
+        assert_eq!(by_field("  ").unwrap().query.contract_scan_count, 500);
+        // The rest of the query is as it was.
+        let off = read(&["--cargo", "1"]).unwrap();
+        let on = read(&["--cargo", "1", "--contract-scan-count", "9"]).unwrap();
+        assert_eq!(on.params, off.params);
+        assert!(!on.query.contracts, "it does not turn contracts on");
+        assert_eq!(
+            Query {
+                contract_scan_count: 500,
+                ..on.query
+            },
+            off.query
+        );
     }
 
     #[test]

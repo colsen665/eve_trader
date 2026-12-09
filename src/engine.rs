@@ -5,21 +5,25 @@ use crate::deals::search::{Found, Market, alone, between, between_each, search, 
 use crate::deals::steady::BidFilter;
 use crate::deals::tax::{STATIONS, StationTax};
 use crate::deals::{Deal, Params, SortKey, Spot};
+use crate::esi::contracts::{Contract, Items, cached_items};
 use crate::esi::markets::{AveragePrice, FIRST_STRUCTURE_ID, PRICES_PATH, Side, orders_path};
 use crate::esi::{EsiClient, EsiError, Freshness, Spent, unix_now};
 use crate::graph::Graph;
 use crate::interest::{self, FILE, Interest, PAIRS, Paid, Refresh, class, class_text};
+use crate::market::contracts::{
+    ContractScan, Finds, RegionContracts, Wanted, fetch_items, listed, newest_first,
+};
 use crate::market::coverage::{Coverage, fetched_in_full, has_books};
 use crate::market::fetch::{Progress, scan, type_orders};
 use crate::market::outage::{Unavailable, Watch};
 use crate::market::query::{Ends, Query};
 use crate::market::reach::Reach;
-use crate::market::snapshot::{RegionBook, Snapshot};
+use crate::market::snapshot::{OpenContract, RegionBook, Snapshot};
 use crate::names::{self, StationNames};
 use crate::rt::{JoinSet, MaybeSend};
 use crate::static_data::StaticData;
 use crate::text_store::SharedTextStore;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
@@ -37,6 +41,13 @@ pub struct Engine {
     /// The stations with a sales tax of their own.
     taxes: &'static [StationTax],
     reach: Reach,
+    /// The items of contracts asked for or read from the cache in this session, gone ones too, by
+    /// contract ID, with the contract's expiry.
+    known_items: Mutex<HashMap<i64, (i64, Items)>>,
+    /// Held while contracts' items are asked for, by a scan and by the fetch between scans, one at
+    /// a time, so that no contract is asked for by both and what is asked for is in
+    /// `known_items` before the other looks (ADR 0030).
+    fetching: tokio::sync::Mutex<()>,
 }
 
 /// What has to be downloaded for a query.
@@ -44,6 +55,21 @@ pub struct Engine {
 pub struct Plan {
     pub ends: Ends,
     pub books: Vec<(i32, Side)>,
+    /// The regions whose public contracts are listed: those of the sources with
+    /// [`Query::contracts`], none without (ADR 0030).
+    pub contracts: Vec<i32>,
+    /// The most a contract may cost for its items to be asked for. Infinite unless set by
+    /// [`within`](Self::within).
+    pub budget: f64,
+}
+
+impl Plan {
+    /// The plan with the budget of the search, so that the items of a contract that costs more
+    /// are not asked for (ADR 0030).
+    #[must_use]
+    pub fn within(self, budget: f64) -> Self {
+        Self { budget, ..self }
+    }
 }
 
 /// What was downloaded for a query.
@@ -59,12 +85,23 @@ pub struct Loaded {
     /// The favorites' pairs that [`Engine::fetch_pair`] fetched the books of. A search of this
     /// answers for them wherever its places are, while it has their books (ADR 0031).
     pub fetched_for: BTreeSet<(Spot, Spot)>,
+    /// What the scan did with contracts, with [`Query::contracts`] (ADR 0030).
+    pub contracts: Option<ContractScan>,
+    /// What the scan kept contracts by, which the fetch between scans keeps to (ADR 0030).
+    pub wanted: Option<Wanted>,
+    /// What the fetch between scans found since the scan, which `a` adds to `snapshot` (ADR 0030).
+    pub found: Finds,
 }
 
 /// Where the download of a query stands.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
     Scan(Progress),
+    /// Asking for the items of contracts: `done` of `total` (ADR 0030).
+    Contracts {
+        done: usize,
+        total: usize,
+    },
     /// Reading CCP's average prices.
     Averages,
     /// Sorting the orders by type.
@@ -212,12 +249,17 @@ pub struct Refreshed {
 /// What the order requests of a job cost, by ESI's `X-Ratelimit-Used`, as a line of the log. `job`
 /// names it, as in "the re-check".
 pub fn spent_text(job: &str, spent: Spent) -> String {
+    spent_by(&format!("The order requests of {job}"), spent)
+}
+
+/// What `requests` spent, as [`spent_text`] says it of a job's order requests.
+pub fn spent_by(requests: &str, spent: Spent) -> String {
     let responses = match spent.responses {
         1 => "1 response".to_string(),
         count => format!("{count} responses"),
     };
     let mut text = format!(
-        "The order requests of {job} spent {} tokens by ESI's count, over {responses}",
+        "{requests} spent {} tokens by ESI's count, over {responses}",
         spent.tokens
     );
     match spent.unreported {
@@ -247,6 +289,8 @@ impl Engine {
             names: Mutex::new(StationNames::load_from(store.clone())),
             interest: Mutex::new(Interest::load_from(store)),
             taxes: &STATIONS,
+            known_items: Mutex::default(),
+            fetching: tokio::sync::Mutex::new(()),
             statics,
             graph,
             client,
@@ -257,9 +301,18 @@ impl Engine {
     pub fn plan(&self, query: &Query, with_asks: bool) -> Result<Plan, String> {
         let ends = Ends::find(query, &self.graph, &self.statics);
         let books = ends.books(&self.graph, with_asks);
+        let contracts = match query.contracts {
+            true => ends.contract_regions(&self.graph),
+            false => Vec::new(),
+        };
         match books.is_empty() {
             true => Err(NOTHING_MATCHES.to_string()),
-            false => Ok(Plan { ends, books }),
+            false => Ok(Plan {
+                ends,
+                books,
+                contracts,
+                budget: f64::INFINITY,
+            }),
         }
     }
 
@@ -276,15 +329,30 @@ impl Engine {
         freshness: Freshness,
         mut on: impl FnMut(Step),
     ) -> Result<Loaded, Unavailable> {
-        let watch = Watch::new(plan.books.len());
-        let fetch = scan(&self.client, &plan.books, freshness, &watch, |progress| {
-            on(Step::Scan(progress));
-        });
-        let mut books = watch.run(fetch).await?;
+        // A region's first page of contracts is a first page of the job, as a book's is.
+        let watch = Watch::new(plan.books.len() + plan.contracts.len());
+        // The contracts are listed while the books are fetched; their requests share the client.
+        let fetch = async {
+            let books = scan(&self.client, &plan.books, freshness, &watch, |progress| {
+                on(Step::Scan(progress));
+            });
+            let listed = listed(&self.client, &plan.contracts, freshness, &watch);
+            tokio::join!(books, listed)
+        };
+        let (mut books, listed) = watch.run(fetch).await?;
+        let mut snapshot = Snapshot::new(&books, query.structures, &self.statics);
+        let (contracts, wanted) = match plan.contracts.is_empty() {
+            true => (None, None),
+            false => {
+                let (scan, wanted) = self
+                    .contracts(&mut snapshot, listed, &query, &plan, &mut on)
+                    .await;
+                (Some(scan), Some(wanted))
+            }
+        };
         on(Step::Averages);
         let (averages, averages_error) = self.averages(freshness).await;
         on(Step::Grouping);
-        let snapshot = Snapshot::new(&books, query.structures, &self.statics);
         books.iter_mut().for_each(drop_orders);
         Ok(Loaded {
             query,
@@ -294,7 +362,138 @@ impl Engine {
             averages,
             averages_error,
             fetched_for: BTreeSet::new(),
+            contracts,
+            wanted,
+            found: Finds::default(),
         })
+    }
+
+    /// Puts the listed contracts whose items are known into `snapshot`, after asking for the
+    /// items of at most [`Query::contract_scan_count`] of those that pass the rules of
+    /// ADR 0030 ([`Wanted::rules`]), newest issued first. Items known from an earlier scan, in
+    /// memory or in the cache, cost no request and do not count toward that number. A contract
+    /// whose items are not known is not searched. Also returns what it kept them by, for the fetch
+    /// between scans.
+    async fn contracts(
+        &self,
+        snapshot: &mut Snapshot,
+        listed: Vec<RegionContracts>,
+        query: &Query,
+        plan: &Plan,
+        on: &mut impl FnMut(Step),
+    ) -> (ContractScan, Wanted) {
+        // Alone among those who ask for contracts' items, from what is known to what is asked.
+        let _fetching = self.fetching.lock().await;
+        let now = unix_now();
+        let sources: HashSet<i32> = plan
+            .ends
+            .sources
+            .iter()
+            .map(|&n| self.graph.id(n))
+            .collect();
+        let structure_systems = match query.structures {
+            true => snapshot.structure_systems(),
+            false => HashMap::new(),
+        };
+        let wanted = Wanted {
+            regions: plan.contracts.clone(),
+            budget: plan.budget,
+            structures: query.structures,
+            sources,
+            structure_systems,
+        };
+        let rules = wanted.rules(now, &self.statics);
+        let mut scan = ContractScan {
+            regions: listed.len(),
+            budget: plan.budget,
+            ..ContractScan::default()
+        };
+        let mut eligible = Vec::new();
+        for region in listed {
+            scan.pages = scan.pages.saturating_add(region.pages);
+            scan.failed_pages += region.failed.len();
+            if let Some(as_of) = region.as_of {
+                snapshot.contracts_as_of.insert(region.region, as_of);
+            }
+            for contract in region.contracts {
+                scan.listed += usize::from(contract.is_open_item_exchange());
+                if let Some(system) = rules.system(&contract) {
+                    eligible.push((contract, system));
+                }
+            }
+        }
+        scan.eligible = eligible.len();
+        newest_first(&mut eligible);
+        let (mut known, mut unknown) = self.split_known(eligible).await;
+        scan.known = known.len();
+        scan.waiting = unknown.len().saturating_sub(query.contract_scan_count);
+        unknown.truncate(query.contract_scan_count);
+        let to_ask = unknown.len();
+        let systems: HashMap<i64, i32> = unknown
+            .iter()
+            .map(|(contract, system)| (contract.contract_id, *system))
+            .collect();
+        let asked = unknown.into_iter().map(|(contract, _)| contract).collect();
+        let fetched = fetch_items(&self.client, asked, |done, total| {
+            on(Step::Contracts { done, total });
+        })
+        .await;
+        scan.asked = to_ask - fetched.not_asked;
+        scan.failed = fetched.failed;
+        scan.waiting += fetched.not_asked;
+        scan.stopped = fetched.stopped;
+        {
+            let mut memory = self.known_items.lock().unwrap();
+            memory.retain(|_, (expires, _)| *expires > now);
+            for (contract, items) in fetched.items {
+                scan.gone += usize::from(matches!(items, Items::Gone { .. }));
+                memory.insert(contract.contract_id, (contract.date_expired, items.clone()));
+                let system = systems[&contract.contract_id];
+                known.push((contract, system, items));
+            }
+        }
+        let open = known
+            .into_iter()
+            .filter_map(|(contract, system, items)| match items {
+                Items::Listed(items) => Some(OpenContract {
+                    contract,
+                    system,
+                    items,
+                }),
+                Items::Gone { .. } => None,
+            });
+        snapshot.add_contracts(open);
+        (scan, wanted)
+    }
+
+    /// `contracts` split into those whose items are known without a request, with them, and the
+    /// others, each in the order given.
+    async fn split_known(
+        &self,
+        contracts: Vec<(Contract, i32)>,
+    ) -> (Vec<(Contract, i32, Items)>, Vec<(Contract, i32)>) {
+        let mut known = Vec::new();
+        let mut unknown = Vec::new();
+        for (contract, system) in contracts {
+            match self.known(&contract).await {
+                Some(items) => known.push((contract, system, items)),
+                None => unknown.push((contract, system)),
+            }
+        }
+        (known, unknown)
+    }
+
+    /// The items of a contract when they are known without a request: from an earlier scan of this
+    /// session, or kept in the cache until the contract expires.
+    async fn known(&self, contract: &Contract) -> Option<Items> {
+        let id = contract.contract_id;
+        if let Some((_, items)) = self.known_items.lock().unwrap().get(&id) {
+            return Some(items.clone());
+        }
+        let items = cached_items(&self.client, contract).await?;
+        let mut memory = self.known_items.lock().unwrap();
+        memory.insert(id, (contract.date_expired, items.clone()));
+        Some(items)
     }
 
     /// CCP's average prices by type, or why they are not known.
@@ -471,9 +670,7 @@ impl Engine {
             now,
         );
         let kept = interest.top(scored.class, now).len();
-        let text = format!(
-            "{found} items paid alone in the hold. {kept} are of interest for holds of {holds}"
-        );
+        let text = scored_text(found, kept, &holds);
         match interest.save() {
             Ok(true) => {
                 // What was wrong with the file is gone with it.
@@ -675,6 +872,9 @@ impl Engine {
             averages,
             averages_error,
             fetched_for: BTreeSet::new(),
+            contracts: None,
+            wanted: None,
+            found: Finds::default(),
         };
         let mut problems = Vec::new();
         for (type_id, book) in &listings {
@@ -774,10 +974,10 @@ impl Engine {
                 .iter()
                 .map(move |&(region, side)| (region, side, type_id))
         };
-        deal.lines
-            .iter()
-            .flat_map(|line| of_line(line.type_id))
-            .collect()
+        // A contract's items sold are re-checked as market goods are. The contract is not: what it
+        // gives cannot change, and whether it is still open is not asked here.
+        let types = deal.carried_types();
+        types.into_iter().flat_map(of_line).collect()
     }
 
     /// Fetches the items of `deal` again, replaces their orders in `loaded`, and fills the haul
@@ -790,9 +990,21 @@ impl Engine {
         on: impl FnMut(usize),
     ) -> Result<Rechecked, Unavailable> {
         let listings = self.listings(deal, params);
-        let watch = Watch::new(listings.len());
-        let fetch = self.listings_of(listings, Freshness::Revalidate, &watch, on);
-        let fetched = watch.run(fetch).await?;
+        // With contracts, the source region's are listed again, so one that is gone leaves the deal
+        // (ADR 0030).
+        let source = self.graph.number(deal.from.system);
+        let source = source.filter(|_| !deal.lots.is_empty());
+        let regions: Vec<i32> = source
+            .map(|number| self.graph.region(number))
+            .into_iter()
+            .collect();
+        let watch = Watch::new(listings.len() + regions.len());
+        let fetch = async {
+            let books = self.listings_of(listings, Freshness::Revalidate, &watch, on);
+            let contracts = listed(&self.client, &regions, Freshness::Revalidate, &watch);
+            tokio::join!(books, contracts)
+        };
+        let (fetched, contracts) = watch.run(fetch).await?;
 
         let (engine, loaded) = (self.clone(), loaded.clone());
         let (params, from, to) = (*params, deal.from, deal.to);
@@ -808,6 +1020,11 @@ impl Engine {
                         problems.push(problem);
                         unreplaced.insert(*type_id);
                     }
+                }
+            }
+            for region in &contracts {
+                if let Err(problem) = held.snapshot.keep_listed(region, from.location) {
+                    problems.push(problem);
                 }
             }
             drop(held);
@@ -931,6 +1148,25 @@ fn left_out(
 }
 
 impl Loaded {
+    /// Puts the contracts the fetch between scans found into the snapshot, as a scan puts its own,
+    /// each at its system by the rules of the scan that is here at `now`, so that one that has
+    /// expired since is left out. Returns how many were added; none are held after.
+    pub fn add_found(&mut self, statics: &StaticData, now: i64) -> usize {
+        let Some(wanted) = &self.wanted else {
+            return 0;
+        };
+        let rules = wanted.rules(now, statics);
+        let open: Vec<OpenContract> = (self.found.take().into_iter())
+            .filter_map(|open| {
+                let system = rules.system(&open.contract)?;
+                Some(OpenContract { system, ..open })
+            })
+            .collect();
+        let added = open.len();
+        self.snapshot.add_contracts(open);
+        added
+    }
+
     fn add(&mut self, mut books: Vec<RegionBook>, statics: &StaticData) {
         self.snapshot.add(&books, self.query.structures, statics);
         books.iter_mut().for_each(drop_orders);
@@ -1045,9 +1281,18 @@ fn listing_name(type_id: i32, book: &RegionBook, statics: &StaticData) -> String
     )
 }
 
+/// What a scoring says: how many items paid alone, and how many of them are of interest for `holds`.
+fn scored_text(found: usize, kept: usize, holds: &str) -> String {
+    let items = if found == 1 { "item" } else { "items" };
+    let are = if kept == 1 { "is" } else { "are" };
+    format!("{found} {items} paid alone in the hold. {kept} {are} of interest for holds of {holds}")
+}
+
 fn drop_orders(book: &mut RegionBook) {
     book.orders = Vec::new();
 }
+
+mod background;
 
 // Native only: tokio's runtime, the local test server, and files.
 #[cfg(all(test, not(target_arch = "wasm32")))]

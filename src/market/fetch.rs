@@ -398,6 +398,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_book_that_says_it_has_too_many_pages_fails_without_asking_for_them() {
+        let server = Server::start(|request| {
+            let pages = match request.target.contains("/10/") {
+                true => crate::esi::MOST_PAGES + 1,
+                false => 2,
+            };
+            page_of(request, pages, OLD)
+        })
+        .await;
+        let (books, _) = run(&server, &[(10, Side::Sell), (20, Side::Sell)]).await;
+        assert_eq!(
+            server.requests().len(),
+            3,
+            "the first page of each, and 20's second"
+        );
+        assert!(
+            books[0].failed[0].1.contains("pages"),
+            "{:?}",
+            books[0].failed
+        );
+        assert!(books[0].orders.is_empty());
+        assert_eq!(ids(&books[1]), [1, 2]);
+    }
+
+    #[tokio::test]
     async fn every_first_page_comes_before_any_second() {
         let server = Server::start(|request| page_of(request, 3, OLD)).await;
         run(
@@ -498,6 +523,29 @@ mod tests {
         assert_eq!(books[0].failed.len(), 1);
         assert_eq!(books[0].failed[0].0, 2);
         assert!(books[0].failed[0].1.contains("broken"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_body_is_a_failed_page_not_an_empty_one() {
+        let server = Server::start(|request| {
+            let empty = match request.target.contains("/1/") {
+                true => request.page() == 1,
+                false => request.page() == 2,
+            };
+            match empty {
+                true => Reply::new(200, "").header("x-pages", 3),
+                false => page_of(request, 3, OLD),
+            }
+        })
+        .await;
+        let (books, _) = run(&server, &[(1, Side::Sell), (2, Side::Sell)]).await;
+        let failed = |book: &RegionBook| -> Vec<u32> {
+            book.failed.iter().map(|(number, _)| *number).collect()
+        };
+        assert_eq!(failed(&books[0]), [1], "a book whose first page is empty");
+        assert!(books[0].orders.is_empty());
+        assert_eq!(failed(&books[1]), [2]);
+        assert_eq!(ids(&books[1]), [1, 3]);
     }
 
     #[tokio::test]

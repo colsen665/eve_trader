@@ -9,7 +9,35 @@ const FILE: &str = "static_data.json";
 /// Raised when a stored field changes meaning, so an older file is downloaded again.
 ///
 /// 3: a station has its owner, and the file holds the corporations' trades (ADR 0029).
-pub(super) const VERSION: u32 = 3;
+/// 4: a type has its kind (ADR 0030), which a file without it would read as `Other` for every type.
+pub(super) const VERSION: u32 = 4;
+
+/// What a type is, as far as a contract's items need to know (ADR 0030). Taken from the type's
+/// group when the export is read, so that the file holds one word for the few types that are not
+/// `Other`, and not the group table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemKind {
+    #[default]
+    Other,
+    /// A ship of a group other than Strategic Cruiser: the category Ship.
+    Ship,
+    /// A T3 cruiser, the group Strategic Cruiser. Its rigs are not lost when it is repackaged.
+    StrategicCruiser,
+    /// A ship rig: a module of a group whose name starts with "Rig ".
+    Rig,
+}
+
+impl ItemKind {
+    /// Whether it is a ship, a T3 cruiser included.
+    pub fn is_ship(self) -> bool {
+        matches!(self, Self::Ship | Self::StrategicCruiser)
+    }
+
+    fn is_other(&self) -> bool {
+        *self == Self::Other
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct TypeRow {
@@ -17,6 +45,9 @@ pub(super) struct TypeRow {
     pub(super) name: String,
     /// Packaged, in m³.
     pub(super) volume: f64,
+    /// Left out of the file where it is `Other`.
+    #[serde(default, skip_serializing_if = "ItemKind::is_other")]
+    pub(super) kind: ItemKind,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

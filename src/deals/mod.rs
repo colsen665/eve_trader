@@ -9,6 +9,7 @@ pub mod tax;
 
 use fill::Sold;
 use flags::Flags;
+use std::collections::BTreeSet;
 use steady::BidFilter;
 use tax::OwnTax;
 
@@ -143,6 +144,136 @@ pub struct Line {
     pub flags: Flags,
 }
 
+/// A public item exchange bought whole in a deal (ADR 0030): its price is paid, and only its items
+/// worth carrying go in the hold.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lot {
+    pub contract_id: i64,
+    pub price: f64,
+    pub title: Option<String>,
+    pub issuer_id: Option<i64>,
+    /// In unix seconds.
+    pub expires: i64,
+    /// Every item it gives, one per type and kind of blueprint: those carried in order of their
+    /// sale value per m³, highest first, then those left behind, those with a usable bid at the
+    /// place by the same order, and last those valued at 0.
+    pub items: Vec<LotItem>,
+    /// Of the carried items, before tax.
+    pub sale: f64,
+    /// Of the carried items after tax, less the price.
+    pub profit: f64,
+    /// Of the carried items, in m³.
+    pub volume: f64,
+    /// What pays: the smallest volume, taking the carried units in order of sale value per m³,
+    /// whose sale after tax pays the price and the minimum profit.
+    pub viable: f64,
+    /// Of every item, by the static data; ESI's figure for the contract where an item's volume is
+    /// not known (ADR 0030).
+    pub total_volume: f64,
+    pub flags: Flags,
+}
+
+/// The units of one type that a contract gives, and what is done with them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LotItem {
+    pub type_id: i32,
+    /// In the contract.
+    pub units: u64,
+    /// In the hold. The rest stay at the source.
+    pub carried: u64,
+    /// Of the carried units, those needed for the viable volume.
+    pub needed: u64,
+    /// Of the carried units, before tax.
+    pub sale: f64,
+    /// Of one unit, packaged, in m³. `None` where the static data does not know the type.
+    pub volume: Option<f64>,
+    /// A blueprint copy, which no buy order takes (ADR 0030).
+    pub blueprint_copy: bool,
+    /// Why units stay at the source, as the search decided it: `None` where all are carried. Where
+    /// some are carried and some are not, it says why the rest are not.
+    pub left: Option<Left>,
+    /// Of the units, those of a ship, which ESI cannot say is assembled: an assembled one takes
+    /// more room than its packaged volume says and has to be repackaged at the source (ADR 0030).
+    pub assembled: u64,
+    /// What is sold into each buy order.
+    pub bids: Vec<Sold>,
+    pub flags: Flags,
+}
+
+/// Why units of a contract's item stay at the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Left {
+    /// No usable buy order takes the item at the place, bid filters included.
+    NoBuyOrder,
+    /// Buy orders take it, but the hold was full.
+    NoRoom,
+    /// A blueprint copy, which no buy order takes.
+    BlueprintCopy,
+    /// A rig taken as fitted to a ship of the contract, which repackaging destroys (a guess).
+    RigLost,
+}
+
+impl Left {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::NoBuyOrder => "no buy order",
+            Self::NoRoom => "no room",
+            Self::BlueprintCopy => "blueprint copy",
+            Self::RigLost => "rig, taken as fitted: lost when repackaged",
+        }
+    }
+}
+
+/// What is done with a contract's item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LotUse {
+    /// Some of its carried units are needed for the viable volume.
+    Needed,
+    /// Carried, though none of it is needed for the viable volume.
+    Carried,
+    /// None of it is carried: it stays at the source.
+    Left,
+}
+
+impl LotUse {
+    /// In words, so that a colour is not all that says it.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Needed => "needed",
+            Self::Carried => "carried",
+            Self::Left => "left behind",
+        }
+    }
+}
+
+impl LotItem {
+    /// Of the carried units, in m3, where the volume of a unit is known.
+    pub fn carried_volume(&self) -> Option<f64> {
+        self.volume.map(|each| each * self.carried as f64)
+    }
+
+    /// What to do about a ship, for the item's entry: `None` for an item that is not one.
+    pub fn assembled_text(&self) -> Option<&'static str> {
+        (self.assembled > 0).then_some("may be assembled: repackage at the source")
+    }
+
+    /// The use in words: for an item none of which is carried, the reason it is left.
+    pub fn usage_text(&self) -> &'static str {
+        match (self.usage(), self.left) {
+            (LotUse::Left, Some(why)) => why.text(),
+            (usage, _) => usage.text(),
+        }
+    }
+
+    pub fn usage(&self) -> LotUse {
+        match (self.carried, self.needed) {
+            (0, _) => LotUse::Left,
+            (_, 0) => LotUse::Carried,
+            _ => LotUse::Needed,
+        }
+    }
+}
+
 /// A place in a system.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -164,7 +295,7 @@ pub struct Deal {
     pub from: Spot,
     pub to: Spot,
     pub jumps: u16,
-    /// Of the goods alone.
+    /// Of the goods alone, contracts included.
     pub cost: f64,
     /// Before tax.
     pub sale: f64,
@@ -175,6 +306,9 @@ pub struct Deal {
     pub volume: f64,
     /// The most profitable item first.
     pub lines: Vec<Line>,
+    /// The contracts bought whole, the most profitable first. Their prices are in the cost, the
+    /// sale of their carried items in the sale, and those items' volume in the volume.
+    pub lots: Vec<Lot>,
     /// When ESI took the oldest of the books used, in unix seconds.
     pub as_of: Option<i64>,
     pub flags: Flags,
@@ -198,6 +332,25 @@ pub struct Other {
 impl Deal {
     pub fn per_jump(&self) -> f64 {
         per_jump(self.profit, self.jumps)
+    }
+
+    /// The types of the items carried: the market lines', and those of each contract's items that
+    /// are carried. A type in two of them is one item. A re-check fetches a listing for each.
+    pub fn carried_types(&self) -> BTreeSet<i32> {
+        let lines = self.lines.iter().map(|line| line.type_id);
+        let sold = self.lots.iter().flat_map(|lot| &lot.items);
+        let sold = sold
+            .filter(|item| item.carried > 0)
+            .map(|item| item.type_id);
+        lines.chain(sold).collect()
+    }
+
+    /// The letters of the flags, and `C` after them when the deal buys a contract. `C` marks and
+    /// does not warn, so it is not in [`Flags`], which `--hide-flagged` and the warnings read
+    /// (ADR 0030).
+    pub fn letters(&self) -> String {
+        let contract = if self.lots.is_empty() { "" } else { "C" };
+        format!("{}{contract}", self.flags.letters())
     }
 
     /// The goods and the extra cost.

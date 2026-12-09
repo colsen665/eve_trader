@@ -128,12 +128,14 @@ mod tests {
             (Field::Depth, "30"),
             (Field::SkipBids, "1"),
             (Field::MinBids, "2"),
+            (Field::ContractScanCount, "1234"),
         ];
         let mut settings = Settings::default();
         for (field, text) in values {
             settings.set(field, Some(text));
         }
         settings.set_flag(Field::Structures, true);
+        settings.set_flag(Field::Contracts, true);
         settings.set_flag(Field::HideFlagged, true);
         settings.set_flag(Field::IncludeNpcOrders, true);
         let missing = load(&dir, &statics());
@@ -144,8 +146,10 @@ mod tests {
         // Saved again, a field that is no longer set is not kept.
         settings.set(Field::Budget, None);
         settings.set_flag(Field::Structures, false);
+        settings.set_flag(Field::Contracts, false);
         save(&dir, &settings).unwrap();
         assert_eq!(load(&dir, &statics()).settings, settings);
+        assert!(!load(&dir, &statics()).settings.has(Field::Contracts));
         let files = std::fs::read_dir(&dir).unwrap().count();
         assert_eq!(files, 1, "no temporary file is left");
         let _ = std::fs::remove_dir_all(dir);
@@ -189,6 +193,54 @@ mod tests {
         let saved = load(&dir, &statics());
         assert!(!saved.settings.has(Field::Structures));
         assert!(saved.settings.has(Field::HideFlagged));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_contract_scan_count_is_kept_by_its_key_and_is_the_default_where_the_file_lacks_it() {
+        let dir = scratch_dir("saved_contract_scan_count");
+        let mut settings = Settings::default();
+        settings.set(Field::ContractScanCount, Some("1234"));
+        save(&dir, &settings).unwrap();
+        let file = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+        assert!(file.contains("\"contract-scan-count\": \"1234\""), "{file}");
+        assert_eq!(load(&dir, &statics()).settings, settings);
+        // A file from before the setting has none, and says nothing of it.
+        write(&dir, r#"{"contracts": true, "to": "S1"}"#);
+        let saved = load(&dir, &statics());
+        assert_eq!(saved.settings.get(Field::ContractScanCount), None);
+        assert_eq!(saved.note, None);
+        write(&dir, r#"{"contract-scan-count": 5}"#);
+        let saved = load(&dir, &statics());
+        assert!(!saved.settings.has(Field::ContractScanCount));
+        assert!(
+            saved
+                .note
+                .unwrap()
+                .contains("contract-scan-count has the wrong type")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn contracts_are_off_where_the_file_does_not_say() {
+        let dir = scratch_dir("saved_contracts");
+        // A file from before the setting, then one that has it on, off, and of the wrong type.
+        write(
+            &dir,
+            r#"{"structures": true, "to": "S1", "hide-flagged": true}"#,
+        );
+        let saved = load(&dir, &statics());
+        assert!(!saved.settings.has(Field::Contracts));
+        assert_eq!(saved.note, None);
+        write(&dir, r#"{"contracts": true}"#);
+        assert!(load(&dir, &statics()).settings.has(Field::Contracts));
+        write(&dir, r#"{"contracts": false}"#);
+        assert!(!load(&dir, &statics()).settings.has(Field::Contracts));
+        write(&dir, r#"{"contracts": "yes"}"#);
+        let saved = load(&dir, &statics());
+        assert!(!saved.settings.has(Field::Contracts));
+        assert!(saved.note.unwrap().contains("contracts has the wrong type"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

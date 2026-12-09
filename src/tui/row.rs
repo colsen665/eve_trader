@@ -1,17 +1,18 @@
 //! What the view shows of a search, with every name looked up, so drawing needs nothing else.
 
-use crate::deals::change::{Change, changes};
+use crate::deals::change::{Change, LotChange, changes, lot_changes};
 use crate::deals::flags::Flags;
-use crate::deals::{Deal, Extra, Spot};
+use crate::deals::{Deal, Extra, Lot, Spot};
 use crate::engine::{Engine, Filter, LeftOut, Loaded, Rechecked};
 use crate::favorites::{self, Favorite, Figures, Finding};
+use crate::market::contracts::ContractScan;
 use crate::market::query::Query;
 use crate::names::{StationNames, placeholder};
 use crate::options::{Options, Settings};
 use crate::report::warnings;
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A deal of the list.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +31,8 @@ pub struct Row {
     pub route: Vec<(String, i32)>,
     /// The names of the deal's items, in their order.
     pub items: Vec<String>,
+    /// The names of the items of each of the deal's contracts, in the order of its items.
+    pub lot_items: Vec<Vec<String>>,
     /// The names of the deal's other delivery places, in their order.
     pub others: Vec<String>,
     /// The deal's items that are of interest for its hold (ADR 0015).
@@ -63,6 +66,7 @@ impl Row {
                 .map(|number| (system(graph.id(number)), graph.security(number)))
                 .collect(),
             items: item_names(&deal, engine),
+            lot_items: lot_item_names(&deal, engine),
             others: deal.others.iter().map(|other| place(other.to)).collect(),
             of_interest: BTreeSet::new(),
             checked: None,
@@ -115,6 +119,7 @@ impl Row {
             to_system: system(favorite.to),
             route: Vec::new(),
             items: Vec::new(),
+            lot_items: Vec::new(),
             others: Vec::new(),
             of_interest: BTreeSet::new(),
             checked: None,
@@ -122,9 +127,10 @@ impl Row {
         }
     }
 
-    /// Whether it has a deal to carry, rather than a favorite's figures alone.
+    /// Whether it has a deal to carry, rather than a favorite's figures alone: market goods or a
+    /// contract.
     pub fn has_deal(&self) -> bool {
-        !self.deal.lines.is_empty()
+        !self.deal.lines.is_empty() || !self.deal.lots.is_empty()
     }
 
     /// The pair of stations of its deal, by their locations.
@@ -155,11 +161,13 @@ impl Row {
         self.route.iter().map(|(_, security)| *security).min()
     }
 
-    /// Whether `text`, in lower case, is in a name of a station, system, or item of the deal.
+    /// Whether `text`, in lower case, is in a name of a station, system, or item of the deal, those
+    /// of its contracts included.
     pub fn matches(&self, text: &str) -> bool {
         [&self.from, &self.to, &self.from_system, &self.to_system]
             .into_iter()
             .chain(&self.items)
+            .chain(self.lot_items.iter().flatten())
             .any(|name| name.to_lowercase().contains(text))
     }
 }
@@ -178,6 +186,7 @@ fn figures_deal(favorite: &Favorite) -> Deal {
         extra: Extra::default(),
         volume: figures.volume,
         lines: Vec::new(),
+        lots: Vec::new(),
         as_of: Some(figures.seen),
         flags: Flags::default(),
         own_tax: None,
@@ -258,6 +267,23 @@ fn item_names(deal: &Deal, engine: &Engine) -> Vec<String> {
         .collect()
 }
 
+fn lot_item_names(deal: &Deal, engine: &Engine) -> Vec<Vec<String>> {
+    let names = |lot: &Lot| -> Vec<String> {
+        let items = lot.items.iter();
+        items.map(|item| item_name(item.type_id, engine)).collect()
+    };
+    deal.lots.iter().map(names).collect()
+}
+
+/// The names of the types that the changes of contracts speak of.
+fn lot_changes_names(lots: &[LotChange], engine: &Engine) -> BTreeMap<i32, String> {
+    let sides = lots.iter().flat_map(|lot| [&lot.before, &lot.after]);
+    let figures = sides.flatten().flat_map(|figures| &figures.items);
+    figures
+        .map(|item| (item.type_id, item_name(item.type_id, engine)))
+        .collect()
+}
+
 fn item_name(type_id: i32, engine: &Engine) -> String {
     let item = engine.statics.item(type_id);
     item.map_or_else(|| format!("type {type_id}"), |item| item.name.clone())
@@ -291,6 +317,10 @@ pub struct Checked {
     pub after: Option<[f64; 3]>,
     /// The items that changed, with their names.
     pub changes: Vec<(String, Change)>,
+    /// The contracts that changed (ADR 0030).
+    pub lots: Vec<LotChange>,
+    /// The names of the items of those contracts, by type.
+    pub lot_names: BTreeMap<i32, String>,
     pub without: Option<Without>,
     pub problems: Vec<String>,
     /// The items whose every listing was replaced, and the items of the deal before it.
@@ -353,19 +383,19 @@ impl Row {
         let now = found.deal.as_ref();
         let now = now.or(found.left_out.as_ref().map(|left_out| &left_out.deal));
         let changed = changes(&self.deal, now);
+        let lots_changed = lot_changes(&self.deal, now);
         let params = &options.params;
-        let lines = &self.deal.lines;
-        let whole = lines
-            .iter()
-            .filter(|line| !found.unreplaced.contains(&line.type_id));
-        let items = (whole.count(), lines.len());
+        let types = self.deal.carried_types();
+        let whole = types.iter().filter(|id| !found.unreplaced.contains(id));
+        let items = (whole.count(), types.len());
+        let same = changed.is_empty() && lots_changed.is_empty();
         let state = match &found.deal {
             _ if !found.replaced => State::Failed,
             None if found.left_out.is_some() => State::Filtered,
             None => State::Gone,
             Some(deal) if !deal.meets_minimums(params) => State::BelowMinimum,
-            Some(_) if changed.is_empty() && found.problems.is_empty() => State::Same,
-            Some(_) if changed.is_empty() => State::Partly,
+            Some(_) if same && found.problems.is_empty() => State::Same,
+            Some(_) if same => State::Partly,
             Some(_) => State::Changed,
         };
         let mut row = self.clone();
@@ -376,6 +406,8 @@ impl Row {
                 before: totals(&self.deal),
                 after: Some(totals(&self.deal)),
                 changes: Vec::new(),
+                lots: Vec::new(),
+                lot_names: BTreeMap::new(),
                 without: None,
                 problems: found.problems,
                 items,
@@ -388,6 +420,8 @@ impl Row {
             at,
             before: totals(&self.deal),
             after: found.deal.as_ref().map(totals),
+            lot_names: lot_changes_names(&lots_changed, engine),
+            lots: lots_changed,
             changes: changed
                 .into_iter()
                 .map(|change| (item_name(change.type_id, engine), change))
@@ -406,6 +440,7 @@ impl Row {
                 ..deal
             };
             row.items = item_names(&row.deal, engine);
+            row.lot_items = lot_item_names(&row.deal, engine);
             row.mark(&engine.interest_types(params.limits.cargo));
         }
         row
@@ -473,6 +508,7 @@ impl Results {
         let failed = loaded.books.iter().filter(|book| !book.failed.is_empty());
         let mut warnings = warnings(&loaded.books, &engine.statics);
         warnings.extend(loaded.averages_error.clone());
+        warnings.extend(loaded.contracts.iter().flat_map(ContractScan::warnings));
         warnings.extend(engine.interest.lock().unwrap().note.clone());
         let results = Self {
             rows,
@@ -509,8 +545,23 @@ mod tests {
     use crate::esi::EsiClient;
     use crate::esi::cache::scratch_dir;
     use crate::graph::tests::world;
-    use crate::tui::test_support::row;
+    use crate::tui::test_support::{row, with_contract};
     use std::sync::Arc;
+
+    #[test]
+    fn an_item_carried_in_two_places_is_one_item() {
+        let mut deal = with_contract().deal;
+        // The contract carries types 11 and 12, and the goods are types 1 and 2.
+        assert_eq!(
+            deal.carried_types(),
+            std::collections::BTreeSet::from([1, 2, 11, 12])
+        );
+        deal.lines[0].type_id = 11;
+        assert_eq!(
+            deal.carried_types(),
+            std::collections::BTreeSet::from([2, 11, 12])
+        );
+    }
 
     #[tokio::test]
     async fn a_row_has_the_names_of_its_own_other_places() {

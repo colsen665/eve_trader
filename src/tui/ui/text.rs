@@ -1,39 +1,65 @@
-//! Fitting text to a width. Widths are counted in characters: every name in the static data has
-//! characters one column wide.
+//! Fitting text to a width. Widths are counted in terminal columns, as the terminal and the page
+//! draw them: a character of a contract's title or a structure's name from ESI may take two
+//! columns, or none.
 
 use ratatui::text::Span;
 use std::collections::HashMap;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// The columns `text` takes.
+pub(super) fn width_of(text: &str) -> usize {
+    text.width()
+}
+
+/// `text` with spaces after it up to `width` columns.
+pub(super) fn pad_end(text: &str, width: usize) -> String {
+    format!("{text}{}", " ".repeat(width.saturating_sub(width_of(text))))
+}
+
+/// The characters of `letters`, from the first, that take at most `room` columns together.
+fn fit(letters: impl Iterator<Item = char>, room: usize) -> Vec<char> {
+    let mut used = 0;
+    let fits = |letter: &char| {
+        used += letter.width().unwrap_or(0);
+        used <= room
+    };
+    letters.take_while(fits).collect()
+}
+
+/// The start of `text` that is at most `room` columns, and no character cut.
+fn start_in(text: &str, room: usize) -> String {
+    fit(text.chars(), room).into_iter().collect()
+}
+
+/// The end of `text` that is at most `room` columns.
+fn end_in(text: &str, room: usize) -> String {
+    fit(text.chars().rev(), room).into_iter().rev().collect()
+}
 
 /// Cuts `text` to `width`, ending a cut with an ellipsis.
 pub(super) fn cut(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
+    if width_of(text) <= width {
         return text.to_string();
     }
-    let kept: String = text.chars().take(width.saturating_sub(1)).collect();
-    format!("{kept}…")
+    format!("{}…", start_in(text, width.saturating_sub(1)))
 }
 
 /// The end of `text`, with an ellipsis when the start is cut.
 pub(super) fn tail(text: &str, width: usize) -> String {
-    let count = text.chars().count();
-    if count <= width {
+    if width_of(text) <= width {
         return text.to_string();
     }
-    let kept: String = text.chars().skip(count - width.saturating_sub(1)).collect();
-    format!("…{kept}")
+    format!("…{}", end_in(text, width.saturating_sub(1)))
 }
 
 /// The start and the end of `text`, with an ellipsis between them when it is cut.
 fn middle(text: &str, width: usize) -> String {
-    let count = text.chars().count();
-    if count <= width {
+    if width_of(text) <= width {
         return text.to_string();
     }
     let end = width.saturating_sub(1) / 2;
     let start = width.saturating_sub(1 + end);
-    let kept: String = text.chars().take(start).collect();
-    let rest: String = text.chars().skip(count - end).collect();
-    format!("{kept}…{rest}")
+    format!("{}…{}", start_in(text, start), end_in(text, end))
 }
 
 /// Cuts names to `width`, each in a way that no other of them ends up the same. Equal names stay
@@ -42,7 +68,7 @@ pub(super) fn distinct(names: &[&str], width: usize) -> Vec<String> {
     let mut taken: HashMap<String, &str> = HashMap::new();
     let mut cuts: HashMap<&str, String> = HashMap::new();
     // Those that fit are as they are, so no cut may end up as one of them.
-    for name in names.iter().filter(|name| name.chars().count() <= width) {
+    for name in names.iter().filter(|name| width_of(name) <= width) {
         taken.insert(name.to_string(), name);
     }
     names
@@ -72,7 +98,9 @@ pub(super) fn wrap(text: &str, width: usize, indent: usize) -> Vec<String> {
     wrap_parts(text.split(' ').map(str::to_string), width, indent)
 }
 
-/// The same, for parts that are only broken when one is longer than a row.
+/// The same, for parts that are only broken when one is longer than a row. A character is never
+/// split from its row, so a two-column one that does not fit starts the next row; a row too
+/// narrow for one has it alone.
 pub(super) fn wrap_parts(
     parts: impl IntoIterator<Item = String>,
     width: usize,
@@ -82,29 +110,28 @@ pub(super) fn wrap_parts(
     let indent = indent.min(width - 1);
     let mut rows = Vec::new();
     let mut row = String::new();
-    let mut used = 0;
+    // The columns of the row so far, and those it starts with: none on the first, the indent after.
+    let (mut used, mut start) = (0, 0);
     let mut empty = true;
     for part in parts {
-        let mut letters: Vec<char> = part.chars().collect();
         let gap = usize::from(!empty);
-        if used + gap + letters.len() > width && !empty {
+        if used + gap + width_of(&part) > width && !empty {
             rows.push(std::mem::replace(&mut row, " ".repeat(indent)));
-            used = indent;
-            empty = true;
+            (used, start, empty) = (indent, indent, true);
         }
         if !empty {
             row.push(' ');
             used += 1;
         }
-        while used + letters.len() > width {
-            let rest = letters.split_off(width - used);
-            row.extend(letters);
-            rows.push(std::mem::replace(&mut row, " ".repeat(indent)));
-            used = indent;
-            letters = rest;
+        for letter in part.chars() {
+            let size = letter.width().unwrap_or(0);
+            if used + size > width && used > start {
+                rows.push(std::mem::replace(&mut row, " ".repeat(indent)));
+                (used, start) = (indent, indent);
+            }
+            row.push(letter);
+            used += size;
         }
-        used += letters.len();
-        row.extend(letters);
         empty = false;
     }
     if !empty || rows.is_empty() {
@@ -116,18 +143,17 @@ pub(super) fn wrap_parts(
 /// Cuts `spans` to `width` as `cut` cuts a text, each span keeping its style; the ellipsis takes
 /// the style of the span the cut falls in.
 pub(super) fn cut_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
-    let total: usize = spans.iter().map(|span| span.content.chars().count()).sum();
+    let total: usize = spans.iter().map(|span| width_of(&span.content)).sum();
     if total <= width {
         return spans;
     }
     let mut room = width.saturating_sub(1);
     let mut kept = Vec::new();
     for span in spans {
-        let count = span.content.chars().count();
-        let take = count.min(room);
+        let content = start_in(&span.content, room);
+        let take = width_of(&content);
         room -= take;
-        let content: String = span.content.chars().take(take).collect();
-        let cut_here = take < count;
+        let cut_here = take < width_of(&span.content);
         let content = match cut_here {
             true => format!("{content}…"),
             false => content,
@@ -209,5 +235,49 @@ mod tests {
             wrap_parts(parts, 18, 2),
             ["Old Man Star 0.3", "  > Jita 0.9"]
         );
+    }
+
+    #[test]
+    fn widths_are_those_of_the_columns_a_character_takes() {
+        assert_eq!(width_of("abc"), 3);
+        assert_eq!(width_of("便宜"), 4);
+        // An accent takes none of its own.
+        assert_eq!(width_of("e\u{301}"), 1);
+        assert_eq!(cut("便宜的飞船", 6), "便宜…");
+        assert_eq!(cut("便宜的飞船", 5), "便宜…");
+        assert_eq!(cut("便宜的飞船", 10), "便宜的飞船");
+        assert_eq!(tail("便宜的飞船", 6), "…飞船");
+        assert_eq!(pad_end("便宜", 6), "便宜  ");
+        assert_eq!(pad_end("便宜", 3), "便宜");
+        let spans = vec![Span::raw("ab"), Span::raw("便宜的")];
+        let kept = cut_spans(spans, 6);
+        assert_eq!(kept[0].content, "ab");
+        assert_eq!(kept[1].content, "便…");
+    }
+
+    #[test]
+    fn wide_text_is_wrapped_by_its_columns_and_loses_nothing() {
+        let text = "Sale 便宜的飞船出售 ミサイルとドローン e\u{301}x end";
+        for width in 1..60 {
+            for indent in [0, 2] {
+                let rows = wrap(text, width, indent);
+                let fits = |row: &String| width_of(row) <= width;
+                // A row too narrow for its indent and a character holds the character alone.
+                let narrow = width < 4;
+                assert!(narrow || rows.iter().all(fits), "{width}: {rows:?}");
+                let solid = |text: &str| text.split_whitespace().collect::<String>();
+                assert_eq!(solid(&rows.concat()), solid(text), "{width}");
+            }
+        }
+        assert_eq!(wrap("便宜的飞船", 6, 0), ["便宜的", "飞船"]);
+        // A character that does not fit the rest of a row starts the next one.
+        assert_eq!(wrap("a便宜", 4, 0), ["a便", "宜"]);
+        assert_eq!(wrap("便宜", 1, 0), ["便", "宜"]);
+        let names = ["便宜的飞船出售", "便宜的飞船出租"];
+        for width in 4..20 {
+            let cuts = distinct(&names, width);
+            assert!(cuts.iter().all(|it| width_of(it) <= width), "{cuts:?}");
+            assert_ne!(cuts[0], cuts[1], "{cuts:?}");
+        }
     }
 }

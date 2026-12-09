@@ -8,6 +8,7 @@ mod sde;
 mod security;
 
 pub use error::StaticDataError;
+pub use file::ItemKind;
 pub use security::{SecurityFilter, displayed_security};
 
 use std::collections::{BTreeSet, HashMap};
@@ -33,6 +34,7 @@ pub struct Item {
     pub name: String,
     /// Packaged, in m³.
     pub volume: f64,
+    pub kind: ItemKind,
 }
 
 /// An NPC station.
@@ -157,6 +159,7 @@ impl StaticData {
                     let item = Item {
                         name: row.name,
                         volume: row.volume,
+                        kind: row.kind,
                     };
                     (row.id, item)
                 })
@@ -195,6 +198,11 @@ impl StaticData {
             .min()
     }
 
+    /// Every region's ID and name, in no particular order.
+    pub fn regions(&self) -> impl Iterator<Item = (i32, &str)> {
+        self.regions.iter().map(|(id, name)| (*id, name.as_str()))
+    }
+
     pub fn region_names(&self) -> impl Iterator<Item = &str> {
         self.regions.values().map(String::as_str)
     }
@@ -223,6 +231,11 @@ impl StaticData {
 
     pub fn item(&self, type_id: i32) -> Option<&Item> {
         self.items.get(&type_id)
+    }
+
+    /// What the type is, `Other` for one the static data does not know (ADR 0030).
+    pub fn kind(&self, type_id: i32) -> ItemKind {
+        self.item(type_id).map_or(ItemKind::Other, |item| item.kind)
     }
 
     pub fn counts(&self) -> Counts {
@@ -351,6 +364,44 @@ mod tests {
         let text = serde_json::to_string(&sample()).unwrap();
         assert!(text.contains(r#""trades":[[1000035,[3587],[3643]],[1000004,[3587],[]]]"#));
         assert!(!text.contains("0.25") && !text.contains("0.5379"), "{text}");
+    }
+
+    #[test]
+    fn a_kept_file_without_kinds_is_refused_so_that_it_is_downloaded_again() {
+        // What the last build wrote: the same layout, with no kind on any type, which would read as
+        // `Other` for the ships and the rigs. It is refused, so `main` downloads the export again.
+        let before = r#"{"version":3,"regions":[],"systems":[],"gates":[],
+            "stations":[[60003760,30000142,1000035]],
+            "types":[{"id":587,"name":"Rifter","volume":2500.0}],"trades":[]}"#;
+        assert!(matches!(
+            StaticData::from_text(before),
+            Err(StaticDataError::Version {
+                found: 3,
+                expected: 4
+            })
+        ));
+        let dir = scratch_dir("static_version_3");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(file::path(&dir), before).unwrap();
+        assert!(StaticData::load(&dir).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_kinds_are_written_and_read_back() {
+        let types = r#"{"_key":587,"groupID":25,"name":{"en":"Rifter"},"published":true,"volume":1.0}
+{"_key":26082,"groupID":77,"name":{"en":"Small Hull Rig"},"published":true,"volume":1.0}
+{"_key":34,"groupID":5,"name":{"en":"Tritanium"},"published":true,"volume":0.01}"#;
+        let dir = scratch_dir("static_kinds");
+        file::write(&dir, &sde::extract(&sde::tests::archive(types)).unwrap()).unwrap();
+        let data = StaticData::load(&dir).unwrap();
+        assert_eq!(data.item(587).unwrap().kind, ItemKind::Ship);
+        assert_eq!(data.item(26082).unwrap().kind, ItemKind::Rig);
+        assert_eq!(data.item(34).unwrap().kind, ItemKind::Other);
+        assert!(data.item(587).unwrap().kind.is_ship());
+        assert!(!data.item(26082).unwrap().kind.is_ship());
+        assert!(ItemKind::StrategicCruiser.is_ship() && !ItemKind::Other.is_ship());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

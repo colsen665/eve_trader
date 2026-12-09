@@ -417,6 +417,504 @@ async fn limits_for_the_same_places_search_in_memory_and_other_places_are_scanne
     assert_eq!(view.app.selected_row().unwrap().to_system, "S2");
 }
 
+/// Puts a contract of region 1 at the station of system 1 on the test market: one unit of item 2
+/// for 5, which that system sells at 10 and system 4 buys at 15.
+fn put_contract(view: &View, id: i64, title: &str) {
+    let issued = unix_now() - 100;
+    view.market.change(|state| {
+        let mut contract = crate::esi::test_market::contract_json(id, 60_000_001, 5.0, issued);
+        contract["title"] = title.into();
+        state.contracts.push((1, contract));
+        let items = crate::esi::test_market::items_json(&[(2, 1)]);
+        state.items.insert(id, items);
+    });
+}
+
+#[tokio::test]
+async fn the_contracts_flag_of_the_form_scans_with_contracts_and_the_scan_reports_them() {
+    let mut view = View::new("contracts_flag").await;
+    put_contract(&view, 7, "Cheap\u{1b}[2J");
+    view.fill(Field::From, "S1");
+    view.fill(Field::To, "S4");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    // Only a space turns it on, and it is off until then.
+    view.app.form.as_mut().unwrap().focus = Field::Contracts;
+    assert!(!view.app.form.as_ref().unwrap().is_on(Field::Contracts));
+    view.type_text(" ");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(view.saved().has(Field::Contracts), "kept for the next run");
+    let results = view.app.results.as_ref().unwrap();
+    assert!(results.options.query.contracts);
+    let row = view.app.selected_row().unwrap();
+    assert_eq!(row.deal.lots.len(), 1);
+    assert_eq!(row.deal.lots[0].contract_id, 7);
+    assert_eq!(row.lot_items, [["T2"]]);
+    // The item request was answered, and the counts are in the log.
+    assert_eq!(view.app.scan.contracts, Some((1, 1)));
+    let log: Vec<&String> = view.app.log.iter().collect();
+    let counts = log.iter().find(|line| line.starts_with("Contracts: "));
+    let counts = counts.unwrap_or_else(|| panic!("{log:?}"));
+    assert!(
+        counts.contains("1 item exchanges listed, 1 kept"),
+        "{counts}"
+    );
+    assert!(
+        counts.contains("items asked for 1, 0 gone, 0 failed"),
+        "{counts}"
+    );
+    assert!(counts.ends_with("0 left for later scans"), "{counts}");
+    // Another scan of the same places without the flag finds none.
+    view.press(KeyCode::Char('f'));
+    view.app.form.as_mut().unwrap().focus = Field::Contracts;
+    view.type_text(" ");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(view.app.selected_row().unwrap().deal.lots.is_empty());
+    assert!(!view.saved().has(Field::Contracts));
+}
+
+#[tokio::test]
+async fn failed_contract_pages_and_stopped_item_requests_are_warnings_of_the_search() {
+    let view = View::with_deals("contracts_warn").await;
+    let loaded = view.session.data.clone().unwrap();
+    let results = view.app.results.as_ref().unwrap();
+    assert!(results.warnings.is_empty(), "{:?}", results.warnings);
+    let scan = crate::market::contracts::ContractScan {
+        failed_pages: 2,
+        stopped: true,
+        waiting: 40,
+        ..Default::default()
+    };
+    loaded.write().unwrap().contracts = Some(scan);
+    let engine = &view.session.engine;
+    let (settings, options) = (results.settings.clone(), results.options.clone());
+    let names = engine.names.lock().unwrap();
+    let held = loaded.read().unwrap();
+    let found = Results::find(engine, &held, &names, &settings, &options, TAKEN);
+    assert_eq!(found.warnings.len(), 2, "{:?}", found.warnings);
+    assert!(found.warnings[0].starts_with("2 pages of contracts failed"));
+    assert!(
+        found.warnings[1].contains("stopped"),
+        "{:?}",
+        found.warnings
+    );
+    assert!(found.warnings[1].contains("40 contracts wait"));
+}
+
+#[tokio::test]
+async fn the_contract_count_matters_to_memory_only_with_contracts() {
+    let mut view = View::with_deals("contracts_count").await;
+    let mut options = view.app.results.as_ref().unwrap().options.clone();
+    options.query.contracts = true;
+    options.params.limits.budget = 1000.0;
+    let plan = view.session.plan(&options).unwrap();
+    view.session
+        .scan(&mut view.app, options.clone(), plan, Freshness::Cached);
+    view.idle().await;
+    let held = |options: &Options| view.session.in_memory(options).is_some();
+    assert!(held(&options));
+    options.query.contract_scan_count = 501;
+    assert!(!held(&options), "more contracts' items are to be asked for");
+    // Without contracts the count asks for nothing, and what is held answers.
+    let data = view.session.data.clone().unwrap();
+    data.write().unwrap().query.contracts = false;
+    options.query.contracts = false;
+    assert!(held(&options));
+}
+
+#[tokio::test]
+async fn with_contracts_a_budget_above_the_scans_is_not_answered_from_memory() {
+    let mut view = View::with_deals("contracts_budget").await;
+    let mut options = view.app.results.as_ref().unwrap().options.clone();
+    options.query.contracts = true;
+    options.params.limits.budget = 1000.0;
+    assert!(
+        view.session.in_memory(&options).is_none(),
+        "scanned without"
+    );
+    let plan = view.session.plan(&options).unwrap();
+    view.session
+        .scan(&mut view.app, options.clone(), plan, Freshness::Cached);
+    view.idle().await;
+    let within = |budget: f64| {
+        let mut options = options.clone();
+        options.params.limits.budget = budget;
+        view.session.in_memory(&options).is_some()
+    };
+    assert!(within(1000.0));
+    assert!(
+        within(500.0),
+        "a lower budget leaves out more, which a search does"
+    );
+    assert!(
+        !within(1000.5),
+        "a contract dearer than 1000 had no items asked for"
+    );
+    // Without contracts the budget does not matter.
+    let data = view.session.data.clone().unwrap();
+    data.write().unwrap().query.contracts = false;
+    options.query.contracts = false;
+    options.params.limits.budget = 5000.0;
+    assert!(view.session.in_memory(&options).is_some());
+}
+
+/// Puts contracts with IDs `ids` in region 1 at the station of system 1, as `put_contract` does,
+/// the higher issued later, each for `price`.
+fn put_contracts(view: &View, ids: std::ops::RangeInclusive<i64>, price: f64) {
+    let now = unix_now();
+    view.market.change(|state| {
+        for id in ids {
+            let issued = now - 10_000 + id;
+            let contract = crate::esi::test_market::contract_json(id, 60_000_001, price, issued);
+            state.contracts.push((1, contract));
+            let items = crate::esi::test_market::items_json(&[(2, 1)]);
+            state.items.insert(id, items);
+        }
+    });
+}
+
+/// The contracts whose items were asked for, in the order the requests came.
+fn items_asked(view: &View) -> Vec<i64> {
+    let targets = view.market.targets(0);
+    let asked = targets.iter().filter_map(|target| {
+        let rest = target.strip_prefix("/contracts/public/items/")?;
+        rest.split('/').next()?.parse().ok()
+    });
+    asked.collect()
+}
+
+/// A view that has scanned system 1 to system 4 with contracts, asking the items of one a scan.
+async fn with_contracts_scanned(name: &str, budget: &str) -> View {
+    let mut view = View::new(name).await;
+    view.fill(Field::From, "S1");
+    view.fill(Field::To, "S4");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.fill(Field::Budget, budget);
+    view.fill(Field::ContractScanCount, "1");
+    view.app.form.as_mut().unwrap().focus = Field::Contracts;
+    view.type_text(" ");
+    view
+}
+
+impl View {
+    /// Takes in what jobs report until `done` says so of the view.
+    async fn until_seen(&mut self, done: impl Fn(&View) -> bool) {
+        for _ in 0..2000 {
+            self.session.receive(&mut self.app, &mut self.receiver);
+            if done(self) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!(
+            "it took too long: {:?} {:?}",
+            self.app.job, self.app.background
+        );
+    }
+}
+
+/// Takes in what jobs report until the fetch between scans has nothing left to ask for.
+async fn until_all_are_fetched(view: &mut View) {
+    view.until(|app| {
+        (app.background.as_deref()).is_some_and(|line| line.contains("none left to fetch"))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn with_contracts_the_view_fetches_the_items_left_between_scans_and_a_scan_asks_for_none() {
+    let mut view = with_contracts_scanned("background_view", "1000").await;
+    put_contracts(&view, 1..=8, 5.0);
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert_eq!(
+        items_asked(&view),
+        [8],
+        "the scan asked for the newest only"
+    );
+    until_all_are_fetched(&mut view).await;
+    // The others, once each. The first chunk holds all 7, in 4 at a time: no fixed order.
+    let mut asked = items_asked(&view);
+    assert_eq!(asked[0], 8);
+    asked.sort_unstable();
+    assert_eq!(asked, (1..=8).collect::<Vec<_>>());
+    // The head line says where it stands, and the log has what it found and when it was done.
+    let line = view.app.background.clone().unwrap();
+    assert!(
+        line.starts_with("Contract items: none left to fetch"),
+        "{line}"
+    );
+    let log: Vec<&String> = view.app.log.iter().collect();
+    let listed = log
+        .iter()
+        .find(|line| line.starts_with("Contracts in the background: "));
+    let listed = listed.unwrap_or_else(|| panic!("{log:?}"));
+    assert!(
+        listed.contains("8 kept by the last scan's rules, 7 without items known"),
+        "{listed}"
+    );
+    // A scan asks for none of them, and what it finds is searched.
+    let before = items_asked(&view).len();
+    view.press(KeyCode::Char('u'));
+    view.idle().await;
+    assert_eq!(items_asked(&view).len(), before);
+    let log: Vec<&String> = view.app.log.iter().collect();
+    let counts = log
+        .iter()
+        .rev()
+        .find(|line| line.starts_with("Contracts: "));
+    let counts = counts.unwrap_or_else(|| panic!("{log:?}"));
+    assert!(
+        counts.contains("8 kept by the rules, 8 with items known before; items asked for 0"),
+        "{counts}"
+    );
+}
+
+#[tokio::test]
+async fn nothing_is_asked_for_while_a_scan_runs_and_the_fetch_goes_on_after_it() {
+    let mut view = with_contracts_scanned("background_pause", "1000").await;
+    put_contracts(&view, 1..=100, 5.0);
+    // Slow answers, so that the fetch is partway through its first chunk of 40 when `u` is pressed.
+    view.market
+        .change(|state| state.delay = Duration::from_millis(40));
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    view.until_seen(|view| items_asked(view).len() > 4).await;
+    assert!(view.app.job.is_none());
+    let before = items_asked(&view).len();
+    view.press(KeyCode::Char('u'));
+    assert!(view.app.job.is_some());
+    // The scan asks for one contract itself. The fetch asks for none while the job runs, but
+    // requests it had sent (4 at most) may reach the server after the count above. Left running,
+    // it would ask for about 4 every 40 ms of the scan, some 30.
+    view.idle().await;
+    let during = items_asked(&view).len() - before;
+    let most = crate::market::contracts::ITEMS_AT_ONCE + 1;
+    assert!(during <= most, "{during} asked for while the scan ran");
+    // After it the fetch goes on, and finishes.
+    let after_scan = items_asked(&view).len();
+    view.market.change(|state| state.delay = Duration::ZERO);
+    view.until_seen(|view| items_asked(view).len() > after_scan)
+        .await;
+    until_all_are_fetched(&mut view).await;
+    // Every contract was asked for. A request in flight when the scan started was dropped with
+    // the fetch, and its answer lost, so those (4 at most) and the scan's own are asked for twice.
+    let mut asked = items_asked(&view);
+    asked.sort_unstable();
+    let mut once = asked.clone();
+    once.dedup();
+    assert_eq!(once, (1..=100).collect::<Vec<_>>());
+    let twice = asked.len() - once.len();
+    assert!(
+        twice <= crate::market::contracts::ITEMS_AT_ONCE + 1,
+        "{twice} asked for twice: {asked:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_fetch_follows_the_rules_of_the_last_scan_and_not_the_forms_unapplied_fields() {
+    let mut view = with_contracts_scanned("background_rules", "20").await;
+    put_contracts(&view, 1..=5, 5.0);
+    // Dearer than the scan's budget of 20, and not in the budget the form will say.
+    put_contracts(&view, 50..=50, 50.0);
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    // The form is open with a higher budget that is not applied.
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::Budget, "1000");
+    until_all_are_fetched(&mut view).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut asked = items_asked(&view);
+    asked.sort_unstable();
+    assert_eq!(asked, [1, 2, 3, 4, 5], "not 50");
+    // Applied, the budget is that of the next scan, which asks for it.
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(items_asked(&view).contains(&50));
+}
+
+#[tokio::test]
+async fn nothing_is_fetched_before_a_scan_or_without_contracts() {
+    // The filters screen at start, with contracts on and not applied.
+    let mut view = with_contracts_scanned("background_start", "1000").await;
+    put_contracts(&view, 1..=5, 5.0);
+    for _ in 0..40 {
+        view.session.receive(&mut view.app, &mut view.receiver);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(view.requests(), 0);
+    // A scan without contracts leaves none to fetch.
+    view.app.form.as_mut().unwrap().focus = Field::Contracts;
+    view.type_text(" ");
+    assert!(!view.app.form.as_ref().unwrap().is_on(Field::Contracts));
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    for _ in 0..40 {
+        view.session.receive(&mut view.app, &mut view.receiver);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let targets = view.market.targets(0);
+    assert!(
+        !targets.iter().any(|target| target.contains("contracts")),
+        "{targets:?}"
+    );
+    assert_eq!(view.app.background, None);
+}
+
+#[tokio::test]
+async fn a_fetch_that_stopped_waits_for_the_next_scan() {
+    let mut view = with_contracts_scanned("background_stopped", "1000").await;
+    put_contracts(&view, 1..=20, 5.0);
+    // The scan's one item request fails, which stops nothing; the fetch's first two do.
+    view.market
+        .change(|state| state.down.push(("/contracts/public/items/", 502)));
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    view.until(|app| {
+        (app.background.as_deref()).is_some_and(|line| line.starts_with("Contract items: stopped"))
+    })
+    .await;
+    let line = view.app.background.clone().unwrap();
+    assert!(line.contains("2 server errors in a row"), "{line}");
+    assert!(line.ends_with("A scan starts it again"), "{line}");
+    // It is not started again by the next frames, nor by a search of what is in memory.
+    let asked = items_asked(&view).len();
+    for _ in 0..40 {
+        view.session.receive(&mut view.app, &mut view.receiver);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(items_asked(&view).len(), asked);
+    // A scan starts it, once ESI answers again.
+    view.market.change(|state| state.down.clear());
+    view.press(KeyCode::Char('u'));
+    view.idle().await;
+    until_all_are_fetched(&mut view).await;
+}
+
+/// The IDs of the contracts bought in the deals on screen, in order.
+fn lots_on_screen(view: &View) -> Vec<i64> {
+    let rows = &view.app.results.as_ref().unwrap().rows;
+    let mut ids: Vec<i64> = rows
+        .iter()
+        .flat_map(|row| row.deal.lots.iter().map(|lot| lot.contract_id))
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// The IDs of the contracts in the data of the scan on screen.
+fn contracts_in_data(view: &View) -> Vec<i64> {
+    let data = view.session.data.as_ref().unwrap().read().unwrap();
+    let mut ids: Vec<i64> = data
+        .snapshot
+        .contracts
+        .values()
+        .flatten()
+        .map(|open| open.contract.contract_id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[tokio::test]
+async fn a_adds_the_contracts_the_fetch_found_and_searches_again_in_memory_asking_esi_for_nothing()
+{
+    let mut view = with_contracts_scanned("background_add", "1000").await;
+    put_contracts(&view, 1..=8, 5.0);
+    // Contract 3 is gone: ESI answers 404.
+    view.market.change(|state| {
+        state.items.remove(&3);
+    });
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert_eq!(contracts_in_data(&view), [8]);
+    assert_eq!(lots_on_screen(&view), [8]);
+    until_all_are_fetched(&mut view).await;
+    // 7 were asked for; the gone one is not counted, nor the scan's own. The list has not changed.
+    view.until(|app| app.found == 6).await;
+    assert_eq!(lots_on_screen(&view), [8]);
+    assert_eq!(view.app.job, None);
+
+    let before = view.requests();
+    view.press(KeyCode::Char('a'));
+    assert_eq!(view.app.job, Some(Job::Search));
+    assert_eq!(view.app.found, 0, "the count starts again");
+    view.idle().await;
+    assert_eq!(view.requests(), before, "ESI was asked for nothing");
+    assert_eq!(contracts_in_data(&view), [1, 2, 4, 5, 6, 7, 8]);
+    assert_eq!(lots_on_screen(&view), [1, 2, 4, 5, 6, 7, 8]);
+    assert!(
+        view.status()
+            .contains("Added 6 contracts found in the background"),
+        "{}",
+        view.status()
+    );
+    let said = |text: &str| view.app.log.iter().any(|line| line == text);
+    assert!(said("Added 6 contracts found in the background"));
+    // The scan's own line in the log is as it was.
+    let scan_line = |line: &&String| line.starts_with("Contracts: ");
+    let scan_line = view.app.log.iter().find(scan_line).unwrap();
+    assert!(scan_line.contains("items asked for 1"), "{scan_line}");
+
+    // None are left to add: `a` says so and changes nothing.
+    let listed = lots_on_screen(&view);
+    view.press(KeyCode::Char('a'));
+    assert_eq!(view.app.job, None);
+    assert!(view.app.status.as_ref().unwrap().1, "a complaint");
+    assert!(
+        view.status()
+            .contains("No contracts found in the background"),
+        "{}",
+        view.status()
+    );
+    assert_eq!(lots_on_screen(&view), listed);
+    assert_eq!(contracts_in_data(&view), [1, 2, 4, 5, 6, 7, 8]);
+    assert_eq!(view.app.found, 0);
+}
+
+#[tokio::test]
+async fn a_with_none_found_says_so_and_changes_nothing() {
+    let mut view = with_contracts_scanned("background_none", "1000").await;
+    put_contracts(&view, 1..=1, 5.0);
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    let data = view.session.data.clone().unwrap();
+    view.press(KeyCode::Char('a'));
+    assert_eq!(view.app.job, None);
+    assert!(
+        view.status().contains("No contracts found"),
+        "{}",
+        view.status()
+    );
+    assert!(Arc::ptr_eq(&data, view.session.data.as_ref().unwrap()));
+    assert_eq!(lots_on_screen(&view), [1]);
+}
+
+#[tokio::test]
+async fn a_new_scan_starts_the_count_again() {
+    let mut view = with_contracts_scanned("background_again", "1000").await;
+    put_contracts(&view, 1..=8, 5.0);
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    view.until(|app| app.found == 7).await;
+    view.press(KeyCode::Char('u'));
+    view.idle().await;
+    // The scan includes what was known, so the fetch has found nothing since it.
+    view.until(|app| (app.background.as_deref()).is_some_and(|line| line.contains("none left")))
+        .await;
+    assert_eq!(view.app.found, 0);
+    assert_eq!(contracts_in_data(&view), (1..=8).collect::<Vec<_>>());
+    view.press(KeyCode::Char('a'));
+    assert!(
+        view.status().contains("No contracts found"),
+        "{}",
+        view.status()
+    );
+}
+
 #[tokio::test]
 async fn the_extra_costs_search_in_memory_and_are_saved() {
     let mut view = View::with_deals("extra costs").await;
@@ -1235,6 +1733,56 @@ async fn a_row_stays_as_it_was_shown_when_nothing_could_be_fetched() {
     assert_eq!(checked.state, State::Failed);
     assert!(checked.changes.is_empty());
     assert_eq!(checked.after, Some(checked.before));
+}
+
+#[tokio::test]
+async fn a_recheck_reports_a_change_in_a_contract_as_one_in_a_line() {
+    let view = View::with_deals("recheck_lots").await;
+    let mut row = view.app.selected_row().unwrap().clone();
+    let lot = crate::deals::Lot {
+        contract_id: 7,
+        price: 100.0,
+        title: None,
+        issuer_id: None,
+        expires: TAKEN + 86_400,
+        items: Vec::new(),
+        sale: 150.0,
+        profit: 50.0,
+        volume: 0.0,
+        viable: 0.0,
+        total_volume: 0.0,
+        flags: Default::default(),
+    };
+    row.deal.lots = vec![lot.clone()];
+    let options = view.app.results.as_ref().unwrap().options.clone();
+    let found = |lots: Vec<crate::deals::Lot>| crate::engine::Rechecked {
+        deal: Some(Deal {
+            lots,
+            ..row.deal.clone()
+        }),
+        problems: Vec::new(),
+        left_out: None,
+        replaced: true,
+        unreplaced: BTreeSet::new(),
+    };
+    let engine = &view.session.engine;
+    let same = row.rechecked(found(vec![lot.clone()]), &options, engine, TAKEN);
+    assert_eq!(same.checked.unwrap().state, State::Same);
+    let lower = crate::deals::Lot {
+        profit: 40.0,
+        ..lot.clone()
+    };
+    for lots in [vec![lower], Vec::new()] {
+        let after = row.rechecked(found(lots.clone()), &options, engine, TAKEN);
+        let checked = after.checked.as_ref().unwrap();
+        assert_eq!(checked.state, State::Changed, "{lots:?}");
+        assert!(checked.changes.is_empty());
+        assert_eq!(checked.lots.len(), 1);
+        assert_eq!(checked.lots[0].after.is_some(), !lots.is_empty());
+        let (said, problem) = said_of(&after, 2);
+        assert!(said.starts_with("Re-checked, 1 contract changed"), "{said}");
+        assert!(!problem);
+    }
 }
 
 #[tokio::test]
@@ -3293,4 +3841,151 @@ async fn presets_that_cannot_be_written_are_said_and_kept_in_memory() {
             .any(|line| line.contains("could not be saved"))
     );
     assert_eq!(view.app.presets.len(), 1, "it is in the view for now");
+}
+
+#[tokio::test]
+async fn a_recheck_of_a_deal_whose_contract_was_accepted_reports_it_and_drops_its_names() {
+    let mut view = View::new("contracts_recheck").await;
+    put_contract(&view, 7, "Cheap");
+    view.fill(Field::From, "S1");
+    view.fill(Field::To, "S4");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.app.form.as_mut().unwrap().focus = Field::Contracts;
+    view.type_text(" ");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert_eq!(view.app.selected_row().unwrap().deal.lots.len(), 1);
+    // The contract was accepted by someone else.
+    view.market
+        .change(|state| state.contracts.retain(|(_, it)| it["contract_id"] != 7));
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    let checked = row.checked.as_ref().unwrap();
+    assert_eq!(checked.state, State::Changed, "{:?}", checked.problems);
+    assert_eq!(checked.lots.len(), 1);
+    assert_eq!(checked.lots[0].contract_id, 7);
+    assert!(checked.lots[0].before.is_some() && checked.lots[0].after.is_none());
+    assert_eq!(checked.lot_names.get(&2).map(String::as_str), Some("T2"));
+    // The row now is the deal without it, and its names follow.
+    assert!(row.deal.lots.is_empty() && row.lot_items.is_empty());
+    assert!(
+        view.status().contains("1 contract changed"),
+        "{}",
+        view.status()
+    );
+}
+
+#[tokio::test]
+async fn a_recheck_names_the_items_of_a_contract_that_came_into_the_deal() {
+    let view = View::with_deals("recheck_new_lot").await;
+    let row = view.app.selected_row().unwrap().clone();
+    assert!(row.deal.lots.is_empty());
+    let item = crate::deals::LotItem {
+        type_id: 2,
+        units: 3,
+        carried: 3,
+        needed: 3,
+        sale: 30.0,
+        volume: Some(1.0),
+        blueprint_copy: false,
+        left: None,
+        assembled: 0,
+        bids: Vec::new(),
+        flags: Default::default(),
+    };
+    let lot = crate::deals::Lot {
+        contract_id: 9,
+        price: 10.0,
+        title: None,
+        issuer_id: None,
+        expires: TAKEN + 86_400,
+        items: vec![item],
+        sale: 30.0,
+        profit: 20.0,
+        volume: 3.0,
+        viable: 1.0,
+        total_volume: 3.0,
+        flags: Default::default(),
+    };
+    let found = crate::engine::Rechecked {
+        deal: Some(Deal {
+            lots: vec![lot],
+            ..row.deal.clone()
+        }),
+        problems: Vec::new(),
+        left_out: None,
+        replaced: true,
+        unreplaced: BTreeSet::new(),
+    };
+    let options = view.app.results.as_ref().unwrap().options.clone();
+    let after = row.rechecked(found, &options, &view.session.engine, TAKEN);
+    let checked = after.checked.as_ref().unwrap();
+    assert_eq!(checked.lots.len(), 1);
+    assert!(checked.lots[0].before.is_none() && checked.lots[0].after.is_some());
+    assert_eq!(checked.lot_names.get(&2).map(String::as_str), Some("T2"));
+    assert_eq!(after.lot_items, [["T2"]]);
+}
+
+#[tokio::test]
+async fn a_recheck_of_a_deal_of_only_a_contract_counts_the_items_it_carries() {
+    use crate::deals::{Lot, LotItem};
+    let mut view = View::with_deals("recheck_contract_items").await;
+    let mut row = view.app.selected_row().unwrap().clone();
+    let item = |type_id, carried| LotItem {
+        type_id,
+        units: carried,
+        carried,
+        needed: 0,
+        sale: 10.0,
+        volume: Some(1.0),
+        blueprint_copy: false,
+        left: None,
+        assembled: 0,
+        bids: Vec::new(),
+        flags: Default::default(),
+    };
+    // The two items of the deal are in one contract, a third is left behind in it.
+    let lot = Lot {
+        contract_id: 7,
+        price: 100.0,
+        title: None,
+        issuer_id: None,
+        expires: TAKEN + 86_400,
+        items: vec![item(1, 5), item(2, 5), item(3, 0)],
+        sale: 150.0,
+        profit: 50.0,
+        volume: 10.0,
+        viable: 10.0,
+        total_volume: 11.0,
+        flags: Default::default(),
+    };
+    row.deal.lots = vec![lot];
+    row.deal.lines.clear();
+    row.items.clear();
+    row.lot_items = vec![["One", "Two", "Three"].map(str::to_string).to_vec()];
+    let at = view.app.selected;
+    view.app.results.as_mut().unwrap().rows[at] = row;
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 100);
+        state.older.push("type_id=2&");
+    });
+    view.press(KeyCode::Char('r'));
+    // Two items are carried, so two are re-checked, with a request for each side.
+    let title = view.status();
+    assert!(
+        title.starts_with("Re-checking 2 items with 4 requests, about 8 tokens"),
+        "{title}"
+    );
+    view.idle().await;
+    let checked = view.app.selected_row().unwrap().checked.clone().unwrap();
+    // The one listing that could not be replaced is for an item of the contract.
+    assert_eq!(checked.items, (1, 2));
+    let said = view.status();
+    assert!(said.starts_with("Re-checked 1 of 2 items"), "{said}");
+    assert!(
+        said.ends_with("listings could not be replaced, see the details"),
+        "{said}"
+    );
 }

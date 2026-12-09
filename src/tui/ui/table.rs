@@ -27,7 +27,7 @@ pub(super) fn figures(row: &Row, now: i64) -> [String; 9] {
         short(deal.profit),
         short(deal.per_jump()),
         roi,
-        deal.flags.letters(),
+        deal.letters(),
         deal.as_of
             .map_or("?".to_string(), |at| age(now.saturating_sub(at))),
     ]
@@ -123,6 +123,8 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App, results: &Results, 
             Some(State::Gone) => Style::new().dark_gray().crossed_out(),
             Some(State::Filtered) => Style::new().yellow().crossed_out(),
             Some(State::BelowMinimum) => Style::new().red(),
+            // Purple where no other colour says something (ADR 0030).
+            _ if !row.deal.lots.is_empty() => Style::new().magenta(),
             _ => Style::new(),
         };
         // In the favorites, one that a search found gone, and one it did not cover (ADR 0031).

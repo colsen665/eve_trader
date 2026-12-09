@@ -2,9 +2,10 @@
 //! Native only: the page fetches the file that `examples/extract_static_data.rs` writes.
 
 use super::StaticDataError;
-use super::file::{DataFile, TypeRow, VERSION};
+use super::file::{DataFile, ItemKind, TypeRow, VERSION};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Cursor, Read};
 use std::time::Duration;
 
@@ -49,7 +50,15 @@ const SYSTEMS: &str = "mapSolarSystems.jsonl";
 const STARGATES: &str = "mapStargates.jsonl";
 const STATIONS: &str = "npcStations.jsonl";
 const CORPORATIONS: &str = "npcCorporations.jsonl";
+const GROUPS: &str = "groups.jsonl";
 const TYPES: &str = "types.jsonl";
+
+/// The category Ship, and the group of the T3 cruisers.
+const SHIP_CATEGORY: i32 = 6;
+const STRATEGIC_CRUISER: &str = "Strategic Cruiser";
+/// The category Module, whose groups named "Rig ..." are the rigs.
+const MODULE_CATEGORY: i32 = 7;
+const RIG_PREFIX: &str = "Rig ";
 
 #[derive(Deserialize)]
 struct Name {
@@ -119,10 +128,35 @@ struct TradeRow {
     amount: f64,
 }
 
+/// A group of types. Its record is read leniently: a group that lacks a field is `Other`.
+#[derive(Deserialize)]
+struct Group {
+    #[serde(rename = "_key")]
+    id: i32,
+    #[serde(rename = "categoryID", default)]
+    category: i32,
+    name: Option<Name>,
+}
+
+impl Group {
+    /// The kind of its types (ADR 0030).
+    fn kind(&self) -> ItemKind {
+        let name = self.name.as_ref().map_or("", |name| name.en.as_str());
+        match self.category {
+            SHIP_CATEGORY if name == STRATEGIC_CRUISER => ItemKind::StrategicCruiser,
+            SHIP_CATEGORY => ItemKind::Ship,
+            MODULE_CATEGORY if name.starts_with(RIG_PREFIX) => ItemKind::Rig,
+            _ => ItemKind::Other,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Type {
     #[serde(rename = "_key")]
     id: i32,
+    #[serde(rename = "groupID")]
+    group: Option<i32>,
     name: Name,
     #[serde(default)]
     published: bool,
@@ -225,6 +259,16 @@ fn extract_within(archive: &[u8], limits: &Limits) -> Result<DataFile, StaticDat
             }
         },
     )?;
+    // Only the groups that are not `Other` are kept, to give each type its kind.
+    let mut kinds: HashMap<i32, ItemKind> = HashMap::new();
+    records(&mut archive, limits, GROUPS, |group: Group| {
+        match group.kind() {
+            ItemKind::Other => {}
+            kind => {
+                kinds.insert(group.id, kind);
+            }
+        }
+    })?;
     // The packaged volume is the one that is hauled: a Rifter is 27,289 m³ assembled and 2,500 m³
     // packaged. The export leaves the volume out when it is 0, as it is for some crates. Types
     // without a market group are kept, since some of them have orders (ADR 0018).
@@ -234,6 +278,11 @@ fn extract_within(archive: &[u8], limits: &Limits) -> Result<DataFile, StaticDat
                 id: item.id,
                 name: item.name.en,
                 volume: item.packaged_volume.or(item.volume).unwrap_or(0.0).max(0.0),
+                kind: item
+                    .group
+                    .and_then(|group| kinds.get(&group))
+                    .copied()
+                    .unwrap_or_default(),
             });
         }
     })?;
@@ -322,6 +371,14 @@ pub(super) mod tests {
 {"_key":1000004,"corporationTrades":[{"_key":3587,"_value":0.25}]}
 {"_key":1000005}"#;
 
+    /// Four groups: frigates and T3 cruisers, of the category Ship, a rig group and one whose name
+    /// only begins like it, of the category Module. Not longer than the corporations' lines, as the
+    /// test of a file's size needs, and under 250 bytes.
+    const GROUP_LINES: &str = r#"{"_key":25,"categoryID":6,"name":{"en":"Frigate"}}
+{"_key":963,"categoryID":6,"name":{"en":"Strategic Cruiser"}}
+{"_key":77,"categoryID":7,"name":{"en":"Rig Hull"}}
+{"_key":5,"categoryID":7,"name":{"en":"Rigid"}}"#;
+
     /// An archive in the export's layout, with the fields and shapes it had on 2026-11-30. The
     /// owners and the corporations' trades are in the shape P10-2 saw on 2026-12-08.
     pub(crate) fn archive(types: &str) -> Vec<u8> {
@@ -349,6 +406,7 @@ pub(super) mod tests {
 {"_key":60003762,"solarSystemID":30000142}"#,
             ),
             (CORPORATIONS, CORPORATION_LINES),
+            (GROUPS, GROUP_LINES),
             (TYPES, types),
         ];
         for (name, text) in files {
@@ -407,6 +465,62 @@ pub(super) mod tests {
                 (1000004, vec![3587], vec![])
             ]
         );
+    }
+
+    const KINDS: &str = r#"{"_key":587,"groupID":25,"name":{"en":"Rifter"},"published":true,"volume":1.0}
+{"_key":29984,"groupID":963,"name":{"en":"Tengu"},"published":true,"volume":1.0}
+{"_key":26082,"groupID":77,"name":{"en":"Small Hull Rig"},"published":true,"volume":1.0}
+{"_key":2,"groupID":5,"name":{"en":"Rigid Thing"},"published":true,"volume":1.0}
+{"_key":3,"groupID":99,"name":{"en":"Of an unknown group"},"published":true,"volume":1.0}
+{"_key":4,"name":{"en":"Without a group"},"published":true,"volume":1.0}"#;
+
+    #[test]
+    fn a_types_group_gives_its_kind_and_the_file_keeps_it_only_where_it_is_not_other() {
+        let data = extract(&archive(KINDS)).unwrap();
+        let kinds: Vec<(i32, ItemKind)> = data.types.iter().map(|t| (t.id, t.kind)).collect();
+        assert_eq!(
+            kinds,
+            [
+                (587, ItemKind::Ship),
+                (29984, ItemKind::StrategicCruiser),
+                (26082, ItemKind::Rig),
+                (2, ItemKind::Other),
+                (3, ItemKind::Other),
+                (4, ItemKind::Other),
+            ]
+        );
+        let text = serde_json::to_string(&data.types).unwrap();
+        assert_eq!(text.matches("kind").count(), 3, "{text}");
+        assert!(text.contains(r#""kind":"strategic_cruiser""#), "{text}");
+    }
+
+    #[test]
+    fn a_group_is_a_ship_by_its_category_and_a_rig_by_its_category_and_name() {
+        let kind = |line: &str| serde_json::from_str::<Group>(line).unwrap().kind();
+        let group = |category: i32, name: &str| {
+            kind(&format!(
+                r#"{{"_key":1,"categoryID":{category},"name":{{"en":"{name}"}}}}"#
+            ))
+        };
+        assert_eq!(group(6, "Battleship"), ItemKind::Ship);
+        assert_eq!(group(6, "Strategic Cruiser"), ItemKind::StrategicCruiser);
+        assert_eq!(
+            group(6, "strategic cruiser"),
+            ItemKind::Ship,
+            "the name as given"
+        );
+        assert_eq!(group(7, "Rig Shield"), ItemKind::Rig);
+        assert_eq!(group(7, "Rig"), ItemKind::Other, "the prefix has its space");
+        assert_eq!(group(7, "Shield Rig"), ItemKind::Other);
+        assert_eq!(group(7, "Strategic Cruiser"), ItemKind::Other);
+        assert_eq!(
+            group(9, "Rig Blueprint"),
+            ItemKind::Other,
+            "a blueprint of a rig"
+        );
+        assert_eq!(group(0, "Rig Shield"), ItemKind::Other);
+        // A record with neither field is read, and is `Other`.
+        assert_eq!(kind(r#"{"_key":1}"#), ItemKind::Other);
     }
 
     #[test]

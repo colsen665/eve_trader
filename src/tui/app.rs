@@ -30,6 +30,9 @@ pub enum Action {
     Search,
     /// Fetch the selected deal's items again.
     Recheck,
+    /// Add the contracts the fetch between scans found to the scan's data, and search again in
+    /// memory (ADR 0030).
+    AddFound,
     /// Fetch the items of interest again, and search.
     Interest,
     /// Stop what is running.
@@ -126,6 +129,8 @@ pub struct Scan {
     pub pages: (u64, u64),
     /// Books with pages from an older snapshot, as a line each.
     pub again: Vec<Progress>,
+    /// Contracts whose items were asked for, and how many are (ADR 0030).
+    pub contracts: Option<(usize, usize)>,
     pub step: Option<Step>,
 }
 
@@ -139,6 +144,7 @@ impl Scan {
             }
             Step::Scan(Progress::Fetching { done, total }) => self.pages = (*done, *total),
             Step::Scan(again @ Progress::Again { .. }) => self.again.push(again.clone()),
+            Step::Contracts { done, total } => self.contracts = Some((*done, *total)),
             Step::Averages | Step::Grouping => {}
         }
         self.step = Some(step);
@@ -177,6 +183,9 @@ pub struct App {
     pub layout: Layout,
     /// What to say in the footer, and whether it is a problem.
     pub status: Option<(String, bool)>,
+    /// How the fetch of contracts' items between scans stands, while it runs or has stopped (ADR
+    /// 0030). It is shown above the table, so that what the last job said stays in the footer.
+    pub background: Option<String>,
     /// The text last searched for.
     pub find: String,
     pub log: VecDeque<String>,
@@ -188,6 +197,12 @@ pub struct App {
     /// Whether the view offers presets: Ctrl-S and Ctrl-O in the filters form, and their footer
     /// and help. The page does not (ADR 0033), and sets this off.
     pub offers_presets: bool,
+    /// How many contracts the fetch between scans has found since the scan on screen, which `a`
+    /// adds (ADR 0030). The session keeps it.
+    pub found: usize,
+    /// Whether the view takes `a`, which adds them. The page has no fetch between scans (ADR
+    /// 0030) and sets this off.
+    pub offers_found: bool,
     /// Which list the table shows. `selected` and `detail_scroll` are those of that list.
     pub listing: Listing,
     /// Where the other list was left: its position and the scroll of its details.
@@ -205,6 +220,7 @@ impl App {
         Self {
             form: Some(Form::new(FormKind::Filters, &settings)),
             offers_presets: true,
+            offers_found: true,
             settings,
             ..Self::default()
         }
@@ -732,7 +748,9 @@ impl App {
     fn favorites_key(&mut self, code: KeyCode) -> Option<Action> {
         match code {
             KeyCode::Char('M') => self.switch(Listing::Deals),
-            KeyCode::Char('f' | 'v' | 'u' | 's' | 'S' | 'F' | 'b' | 'i') => {
+            KeyCode::Char('f' | 'v' | 'u' | 's' | 'S' | 'F' | 'b' | 'i' | 'a')
+                if self.takes(code) =>
+            {
                 self.switch(Listing::Deals);
                 return None;
             }
@@ -856,6 +874,13 @@ impl App {
             KeyCode::Char('s' | 'F') if self.is_fetching() => {
                 self.complain(self.busy());
             }
+            // A search in memory is replaced, as `s` does; a scan or a fetch is not.
+            KeyCode::Char('a')
+                if self.offers_found && self.job.is_some_and(|job| job != Job::Search) =>
+            {
+                self.complain(self.busy());
+            }
+            KeyCode::Char('a') if self.offers_found => return Action::AddFound,
             KeyCode::Char('f') => self.open_form(FormKind::Filters),
             KeyCode::Char('v') => self.open_form(FormKind::Display),
             KeyCode::Char('u') => return Action::Scan,
@@ -887,6 +912,11 @@ impl App {
             _ => self.move_key(code),
         }
         Action::None
+    }
+
+    /// Whether the view takes the key `code`: all but `a` on the page (ADR 0030).
+    fn takes(&self, code: KeyCode) -> bool {
+        code != KeyCode::Char('a') || self.offers_found
     }
 
     /// Whether a job that fetches runs with the list on screen.
