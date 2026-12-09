@@ -953,6 +953,18 @@ phase waits on it. Tasks follow `docs/orchestration.md`.
       a refresh when the access token has expired, a refused refresh asking to log in again, the
       refresh token file written readable by the user alone and deleted by `--logout`; the README
       and `--help` tests; the Quick CI row.
+      Drive: the command line, no client ID file; `--login`; it says where the client ID is looked
+      for and how to add it, exits with an error, and writes nothing to the data directory.
+      Drive: the command line, a made-up client ID and port in the file the task names; `--login`,
+      then a request to the callback with a wrong `state` (`curl --noproxy '*'`); the authorize URL
+      it prints or opens carries the client ID, the scope `esi-ui.write_waypoint.v1`, the callback
+      port and a `code_challenge`; it listens on 127.0.0.1 only (`ss -ltnp` for its PID); it
+      refuses the callback with a message, the listener ends, and no token file is written.
+      Drive: as above, the callback with the `state` from the URL and a made-up code; the token
+      exchange fails at the unreachable proxy, is said, and no token file is written.
+      Drive: the command line, a refresh token file put in the scratch data directory; `--logout`,
+      then `--logout` again; the first deletes the file and says so, the second says there was no
+      login.
       Marks: full CI, security review, needs the client ID and the callback's port from the user
       (kept in a local, gitignored file, chosen by the user on 2026-12-08; where the program looks
       for it, and what it says when it is missing, is plan).
@@ -970,6 +982,15 @@ phase waits on it. Tasks follow `docs/orchestration.md`.
       with a repeat of the one before left out; that a refused or failed request is said and stops
       the rest; that without a login the key says how to log in; that the keys are listed in the
       help and the footer; the Quick CI row.
+      Drive: 80x24 and 120x40, the user's order data, no login, one favorite; a search, the
+      waypoint key (proposed `g`) on a deal, then `M` and the key on the favorite; each time the view
+      says how to log in (`--login`) on lines that fit at 80x24, and nothing else changes.
+      Drive: 80x24 and 120x40, the user's order data; `?`, then the footers of the list and of the
+      favorites list; the waypoint key is listed in the help and in both footers, and the footers
+      are cut no more than before the task.
+      Drive: 120x40, the user's order data, a refresh token file put in the scratch data directory
+      and a made-up client ID; the waypoint key on a deal, then `w`; the failed refresh is said and
+      asks to log in again, and the log shows no waypoint request.
       Marks: full CI. Decision: none (0032).
       Keys chosen from those free and reported (`w` is taken by the log; proposed: `g` in the list
       and in the favorites list).
@@ -978,6 +999,13 @@ phase waits on it. Tasks follow `docs/orchestration.md`.
       `README.md` (*The page*). Model: Opus/high.
       Acceptance: browser tests compiled as the Quick CI row does; a test of the redirect's
       `state` and verifier kept across the page load; the Quick CI row; the page built with `trunk`.
+      Drive: the page, the user's: the task's commit served on 127.0.0.1; a scan (live ESI, asked
+      first), then the waypoint key on a deal without a login, and `?`; the page says how to log
+      in, and the help lists the login and waypoint keys.
+      Drive: the page, the user's: the login key; the browser goes to EVE's login page for the
+      application, with the scope `esi-ui.write_waypoint.v1`; the user stops there and reports
+      what it shows (the login itself is P13-4).
+      Drive: the command line, P13-1's scenarios again, since `src/sso.rs` changes.
       Marks: full CI, security review, needs a callback for the page's address from the user.
       Decision: may need one, 0032 updated.
       Whether the SSO's token endpoint and the waypoint route answer a page across origins is
@@ -985,6 +1013,7 @@ phase waits on it. Tasks follow `docs/orchestration.md`.
 - [ ] P13-4 Login and waypoints in the game (0032)
       Depends on: P13-3. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
       Acceptance: what was seen, recorded here and under both *To verify* lists.
+      Drive: none; the task is the user's run in game, as its marks say.
       Marks: exit; user-run, a login in the terminal and in the page, a deal's route and the
       favorites' route set in game, a waypoint set with the character not in game, and `--logout`.
       Decision: none.
