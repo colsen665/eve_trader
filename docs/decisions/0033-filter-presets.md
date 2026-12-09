@@ -3,8 +3,8 @@
 - Status: Accepted
 - Date: 2026-12-08
 - Chosen by: user on 2026-12-08 for presets of the filters form's fields, saved and loaded with
-  Ctrl-S and Ctrl-O in that form, a question before one is overwritten, and `--preset`; plan for
-  the rest
+  Ctrl-S and Ctrl-O in that form, a question before one is overwritten, and `--preset`; on
+  2026-12-09 for marking the fields an older preset lacks when it is loaded; plan for the rest
 
 ## Context
 The filters form (`f`) has 18 fields: the places, the three securities, the cargo, the budget, the
@@ -60,6 +60,19 @@ time.
 - A name is text the user types; it is shown cleaned of control characters, as other names are.
 - A preset made before a field is added to the form lacks it; the field then keeps its value (plan).
   Tested for the contract count (P11-10) and the least return of each unit (P11-13).
+- Loading such a preset in the filters form marks the fields it lacks: their labels in red, and a
+  note under the form naming them as kept as they were, with Ctrl-S to save them into it (P14-3).
+  They are not mistakes: the form applies as before. A field's mark goes when it is typed in or
+  toggled; all go when the form is applied without mistakes (they stay where nothing runs), when a preset is saved, and when another is loaded,
+  which marks its own. Chosen by the user on 2026-12-09, after loading a preset from before
+  P11-13; the note's wording and how a marked field and a mistake are told apart: plan.
+  Settled in P14-3: the note reads "Not in the preset, kept as they were: Min item ROI %, Contract
+  count. Ctrl-S saves them into it.", in red like the form's other notes, wrapped at the form's
+  width (two rows at 80 columns, below the eighteen fields, where it is not cut). A marked field
+  has its label alone in red (bold while focused); a mistake reddens the label
+  and the text beside the field, not the value, and wins where a field has both. The page offers no presets and
+  needs nothing. The marks are cleared in `apply` after the form is accepted and before the run
+  starts; a refusal, a mistake or an unusable plan, keeps them. The bids form is never marked, since a preset holds none of its fields.
 - Ctrl-S reaches the program in a terminal in raw mode, where flow control is off: seen in P14-2
   in the terminal it was tried in; not checked in every terminal.
 

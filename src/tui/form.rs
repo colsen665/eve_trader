@@ -35,6 +35,8 @@ pub struct Form {
     pub focus: Field,
     typed: Settings,
     mistakes: Vec<Mistake>,
+    /// The fields the loaded preset lacks, kept as they were (ADR 0033).
+    unsaved: Vec<Field>,
     /// Something that belongs to no field: a note, or why nothing can be found.
     pub note: Option<String>,
 }
@@ -50,6 +52,7 @@ impl Form {
             focus: kind.fields()[0],
             typed,
             mistakes: Vec::new(),
+            unsaved: Vec::new(),
             note: None,
         }
     }
@@ -77,10 +80,15 @@ impl Form {
     }
 
     /// Types in the fields of `preset`, as they were when it was made. A field it lacks keeps what
-    /// it holds, and so does every field of the other form. What was wrong with the fields is
-    /// forgotten: the values are checked when the form is applied.
+    /// it holds, and so does every field of the other form; the fields of a preset it lacks are
+    /// marked, and the marks of an earlier load go. What was wrong with the fields is forgotten:
+    /// the values are checked when the form is applied.
     pub fn load(&mut self, preset: &Preset) {
+        self.unsaved.clear();
         for &field in self.kind.fields() {
+            if preset.value(field).is_none() && FIELDS.contains(&field) {
+                self.unsaved.push(field);
+            }
             match preset.value(field) {
                 Some(Value::Text(text)) => self.typed.set(field, Some(text)),
                 Some(Value::Flag(on)) => self.typed.set_flag(field, *on),
@@ -89,6 +97,21 @@ impl Form {
         }
         self.mistakes.clear();
         self.note = None;
+    }
+
+    /// Whether `field` is one the loaded preset lacks, and not typed in since.
+    pub fn is_unsaved(&self, field: Field) -> bool {
+        self.unsaved.contains(&field)
+    }
+
+    /// The marked fields, in the form's order.
+    pub fn unsaved(&self) -> &[Field] {
+        &self.unsaved
+    }
+
+    /// Takes every mark off: the form was applied or a preset was saved.
+    pub fn forget_unsaved(&mut self) {
+        self.unsaved.clear();
     }
 
     pub fn text(&self, field: Field) -> &str {
@@ -146,6 +169,7 @@ impl Form {
 
     fn edited(&mut self) {
         let focus = self.focus;
+        self.unsaved.retain(|field| *field != focus);
         self.mistakes.retain(|mistake| mistake.field != focus);
         self.note = None;
     }
@@ -535,6 +559,58 @@ mod tests {
         let before = display.clone();
         display.load(&preset);
         assert_eq!(display, before);
+    }
+
+    #[test]
+    fn the_fields_a_preset_lacks_are_marked_until_typed_in_or_forgotten() {
+        let mut form = Form::new(FormKind::Filters, &Settings::default());
+        let older = Preset::new(
+            "old",
+            FIELDS
+                .iter()
+                .filter(|field| !matches!(field, Field::MinItemRoi | Field::ContractScanCount))
+                .map(|&field| match field.is_flag() {
+                    true => (field, Value::Flag(false)),
+                    false => (field, Value::Text("1".into())),
+                }),
+        );
+        form.load(&older);
+        assert_eq!(
+            form.unsaved(),
+            [Field::MinItemRoi, Field::ContractScanCount]
+        );
+        // A mark is not a mistake: the value is as before and no mistake is shown.
+        assert_eq!(form.mistake(Field::MinItemRoi), None);
+        assert_eq!(form.text(Field::MinItemRoi), "");
+        // Typing in a field takes its mark, and the other stays.
+        form.focus = Field::MinItemRoi;
+        form.type_char('5');
+        assert_eq!(form.unsaved(), [Field::ContractScanCount]);
+        // A toggle does the same.
+        let flag = FIELDS
+            .iter()
+            .copied()
+            .find(|field| field.is_flag())
+            .unwrap();
+        let mut flags = Form::new(FormKind::Filters, &Settings::default());
+        flags.load(&Preset::new("none", []));
+        assert!(flags.is_unsaved(flag));
+        flags.focus = flag;
+        flags.type_char(' ');
+        assert!(!flags.is_unsaved(flag));
+        // Another load sets its own marks, and a preset with every field marks none.
+        form.load(&Preset::new("none", []));
+        assert_eq!(form.unsaved().len(), FIELDS.len());
+        let whole = form.preset("whole");
+        form.load(&whole);
+        assert!(form.unsaved().is_empty());
+        form.load(&older);
+        form.forget_unsaved();
+        assert!(form.unsaved().is_empty());
+        // The bids form has no preset's fields, and so no marks.
+        let mut display = Form::new(FormKind::Display, &Settings::default());
+        display.load(&older);
+        assert!(display.unsaved().is_empty());
     }
 
     #[test]

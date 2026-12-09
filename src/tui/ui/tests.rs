@@ -2496,6 +2496,133 @@ fn the_name_prompt_shows_what_is_typed_over_the_form() {
     }
 }
 
+/// The filters form after loading a preset that lacks the least return of a unit and the contract
+/// count.
+fn with_two_fields_marked() -> App {
+    let mut view = with_presets(&[]);
+    let values = crate::presets::FIELDS
+        .iter()
+        .filter(|field| !matches!(field, Field::MinItemRoi | Field::ContractScanCount))
+        .map(|&field| match field.is_flag() {
+            true => (field, crate::presets::Value::Flag(false)),
+            false => (field, crate::presets::Value::Text("1".into())),
+        });
+    view.presets.put(Preset::new("Old", values));
+    view.on_key(control('o'));
+    view.on_key(key(KeyCode::Enter));
+    view
+}
+
+/// The colour of the first cell of the first row that holds `part`.
+fn colour_of(app: &App, width: u16, height: u16, part: &str) -> ratatui::style::Color {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    let statics = world(&[(1, 0.9, 1)], &[]);
+    let stats = stats();
+    let info = Info {
+        statics: &statics,
+        stats: &stats,
+        orders_budget: None,
+        orders_error_limit: ErrorLimit::Left {
+            errors: 98,
+            resets_in: 41,
+        },
+        now: NOW,
+        page: false,
+    };
+    terminal.draw(|frame| _ = draw(frame, app, &info)).unwrap();
+    let buffer = terminal.backend().buffer();
+    for y in 0..height {
+        let row: String = (0..width).map(|x| buffer[(x, y)].symbol()).collect();
+        if let Some(at) = row.find(part) {
+            return buffer[(row[..at].chars().count() as u16, y)].fg;
+        }
+    }
+    panic!("no row of {part}");
+}
+
+#[test]
+fn the_fields_a_preset_lacks_have_red_labels_and_a_note_at_80_by_24_and_120_by_40() {
+    for (width, height) in [(80, 24), (120, 40)] {
+        let view = with_two_fields_marked();
+        let (rows, _) = screen(&view, width, height);
+        let note = "Not in the preset, kept as they were: Min item ROI %, Contract count. \
+                    Ctrl-S saves them into it.";
+        assert!(flat(&rows.join("\n")).contains(note), "{rows:#?}");
+        let at = |part: &str| rows.iter().position(|row| row.contains(part));
+        assert_eq!(at("From "), Some(1));
+        assert_eq!(at("Contract count"), Some(18), "{rows:#?}");
+        if height == 24 {
+            // The note wraps to the two rows below the form and is not cut.
+            assert_eq!(at("Not in the preset"), Some(19), "{rows:#?}");
+            assert_eq!(at("saves them into it."), Some(20), "{rows:#?}");
+            assert!(rows[21].starts_with('└'), "{rows:#?}");
+        }
+        for (label, red) in [
+            ("Min item ROI %", true),
+            ("Contract count", true),
+            ("Min ROI %", false),
+            ("Structures", false),
+        ] {
+            let colour = colour_of(&view, width, height, label);
+            assert_eq!(
+                colour == ratatui::style::Color::Red,
+                red,
+                "{label} at {width}x{height}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_preset_with_every_field_shows_no_note_and_a_typed_field_loses_its_mark() {
+    let mut view = with_presets(&[]);
+    view.on_key(control('s'));
+    for it in "Whole".chars() {
+        view.on_key(letter(it));
+    }
+    view.on_key(key(KeyCode::Enter));
+    view.on_key(control('o'));
+    view.on_key(key(KeyCode::Enter));
+    assert!(view.form.as_ref().unwrap().unsaved().is_empty());
+    has_not(&text(&view, 80, 24), "Not in the preset");
+    let mut view = with_two_fields_marked();
+    view.form.as_mut().unwrap().focus = Field::MinItemRoi;
+    view.on_key(letter('5'));
+    let shown = text(&view, 80, 24);
+    has(&shown, "kept as they were: Contract count. Ctrl-S");
+    assert_ne!(
+        colour_of(&view, 80, 24, "Min item ROI %"),
+        ratatui::style::Color::Red
+    );
+}
+
+#[test]
+fn a_mistake_still_reads_as_one_beside_a_marked_field() {
+    let statics = world(&[(1, 0.9, 1)], &[]);
+    let mut view = with_two_fields_marked();
+    let form = view.form.as_mut().unwrap();
+    let typed = form_with(form, Field::MinItemRoi, "x");
+    // Typing took the mark; mark the fields again, then show a mistake beside one of them.
+    form.load(&Preset::new("none", []));
+    form.set_mistakes(Options::parse(&typed, &statics, true).unwrap_err());
+    assert!(form.is_unsaved(Field::MinItemRoi));
+    assert!(form.mistake(Field::MinItemRoi).is_some());
+    assert_eq!(
+        colour_of(&view, 120, 40, "Min item ROI %"),
+        ratatui::style::Color::Red
+    );
+    assert_eq!(
+        colour_of(&view, 120, 40, "'x' is not"),
+        ratatui::style::Color::Red
+    );
+    has(&text(&view, 120, 40), "'x' is not a percentage above zero");
+    // A marked field without a mistake has its label red and its hint grey.
+    assert_eq!(
+        colour_of(&view, 120, 40, "Contract count"),
+        ratatui::style::Color::Red
+    );
+}
+
 #[test]
 fn the_overwrite_question_names_the_preset() {
     let mut view = with_presets(&["Hauler"]);

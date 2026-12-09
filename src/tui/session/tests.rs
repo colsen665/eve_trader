@@ -3893,6 +3893,46 @@ async fn a_loaded_value_that_does_not_hold_is_the_forms_mistake() {
 }
 
 #[tokio::test]
+async fn the_marks_of_a_loaded_preset_stay_through_a_refusal_and_go_when_run_or_saved() {
+    let mut view = View::new("presets_marks").await;
+    let old = presets::Preset::new(
+        "Old",
+        [
+            (Field::From, presets::Value::Text("Nowhere".into())),
+            (Field::To, presets::Value::Text("S4".into())),
+            (Field::Cargo, presets::Value::Text("1000".into())),
+        ],
+    );
+    view.app.presets.put(old);
+    view.chord('o');
+    view.press(KeyCode::Enter);
+    let marked = view.app.form.as_ref().unwrap().unsaved().len();
+    assert_eq!(marked, presets::FIELDS.len() - 3, "the form's other fields");
+    // Applying finds a mistake: nothing runs and the marks stay.
+    view.press(KeyCode::Enter);
+    let form = view.app.form.as_ref().unwrap();
+    assert!(form.mistake(Field::From).is_some());
+    assert_eq!(form.unsaved().len(), marked);
+    // Once the mistake is mended, applying runs the form, which closes with its marks.
+    view.fill(Field::From, "S1");
+    view.press(KeyCode::Enter);
+    assert!(view.app.form.is_none(), "{:?}", view.app.form);
+    // Saving a preset takes the marks off, in a view of its own.
+    let mut view = View::new("presets_marks_saved").await;
+    view.app.presets.put(presets::Preset::new("Old", []));
+    view.chord('o');
+    view.press(KeyCode::Enter);
+    assert_eq!(
+        view.app.form.as_ref().unwrap().unsaved().len(),
+        presets::FIELDS.len()
+    );
+    view.chord('s');
+    view.type_text("New");
+    view.press(KeyCode::Enter);
+    assert!(view.app.form.as_ref().unwrap().unsaved().is_empty());
+}
+
+#[tokio::test]
 async fn presets_that_cannot_be_written_are_said_and_kept_in_memory() {
     let mut view = View::new("presets_unwritable").await;
     std::fs::create_dir_all(view.dir.join("config").join("presets.json")).unwrap();

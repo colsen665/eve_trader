@@ -548,6 +548,8 @@ impl Session {
                 return;
             }
         };
+        // Nothing was refused: the marks of a loaded preset go, where a refusal keeps them.
+        form.forget_unsaved();
         // Only the filters form scans.
         let scan = (form.kind == FormKind::Filters).then_some(Freshness::Cached);
         let both = self.both.clone();

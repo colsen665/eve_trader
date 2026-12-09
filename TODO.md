@@ -1886,6 +1886,10 @@ and the details show every item, with the volume that pays and the total (0030).
       chosen: at 80 columns the settings line is cut and can lose "min item ROI" with budget,
       collateral and min ROI set, as other long settings are cut. Not seen in a running terminal or
       page: the user-run mark is open.
+      User-run, 2026-12-09, in the terminal, on the release build of 6370f5d: the user reported
+      that presets work with the new fields (P11-10's contract count and the minimum per unit).
+      What was saved and loaded was not reported in detail. Not yet seen: the form at the
+      terminal's size with a note and a mistake.
       Closed by the user on 2026-12-09: the user reported the live checks of P11-11 to P11-14
       done, each issue seen being either fixed or a user error; the steps were not reported one by
       one, so what is above as not seen stays unobserved by the orchestrator.
@@ -2283,6 +2287,55 @@ instead of typed (0033). Tasks follow `docs/orchestration.md`.
       list with the arrows and `j`/`k`, `d`, `--preset`, and `--min-profit` over the preset's
       value, as expected. The presets after a restart are inferred from `--preset`, which starts a
       new run that read the saved file; a restart of the view was not reported on its own.
+- [x] P14-3 The fields an older preset lacks marked on loading (0033)
+      Depends on: P14-2, P11-13. Areas: `src/tui/form.rs` (`Form::load`, the marks, what clears
+      them), `src/tui/ui/forms.rs` (the labels, the note), `src/tui/app.rs` or the session where
+      the form is applied and a preset saved, `README.md` (presets), ADR 0033.
+      Model: Sonnet/medium.
+      Acceptance: tests that loading a preset without some of the filters form's fields marks
+      exactly those, their labels red, with a note naming them by label as kept as they were and
+      Ctrl-S to save them; that a preset with every field marks none and shows no note; that a
+      marked field's mark goes when it is typed in or toggled, and every mark and the note go when
+      the form is applied (also where it has mistakes), when a preset is saved, and when another
+      preset is loaded, which marks its own; that a marked field is not a mistake and the form
+      applies with it; that a mistake still reads as one beside a marked field; the filters form at
+      80x24 and 120x40 with two fields marked; the Quick CI row.
+      Marks: full CI; user-run, in the terminal: loading a preset saved before P11-13 shows the
+      marks and the note, and saving it again clears them. Decision: none (0033 updated).
+      Chosen by the user on 2026-12-09, after loading presets saved before P11-10 and P11-13: the
+      fields a preset lacks shown in red on loading, with a note; the marks go on typing in the
+      field, on applying the form, on saving a preset, and on loading another. Plan: the note's
+      wording (proposed: "Not in the preset, kept as they were: Min item ROI %, Contract count.
+      Ctrl-S saves them into it."), how a marked label and a mistake are told apart (a mistake
+      also reddens the value and the text beside the field), and whether the page, which offers
+      no presets, needs anything; the agent proposes them. `--preset` on the command line is left
+      as it is.
+      Done 2026-12-09 (15cb2ae, the agent's 67e67c5 put after the P15-2 plan). `Form.unsaved` in
+      `src/tui/form.rs`: `load` marks each field of `FIELDS` the preset lacks; typing in a field or
+      toggling it takes its mark off; `apply` in `src/tui/session.rs` takes all off once
+      `prepare` accepts the form, and `save_preset` does too. A marked label is red; a mistake
+      reddens the label and the text beside the field and wins where a field has both. The note,
+      after the form's own note: "Not in the preset, kept as they were: Min item ROI %, Contract
+      count. Ctrl-S saves them into it." Chosen by the user on 2026-12-09: the marks stay when
+      applying is refused, after `/code-review low` found that the first version, which followed
+      the plan's "also where it has mistakes", took them off then; the agent's proposals (the
+      wording, the label alone red, nothing in the page, which offers no presets) accepted with
+      the landing. Observed in the render tests: at 80x24 the 18 fields take rows 1 to 18 and the
+      note rows 19 and 20, the empty row left out; at 120x40 the note is one line after an empty
+      row, and only the two marked labels are red. Inferred, not rendered: a third note row at
+      80x24 would be cut (P15-2 addresses the layout). Correction to the brief: a mistake does not
+      redden the field's value, which is drawn plain. Not covered by a test: a successful apply
+      closes the form, so marks left after it could not be seen; a mutation that never clears on
+      success is not caught. Mutations, by hand: 6, 5 caught. Quick CI row on 15cb2ae, run by the
+      orchestrator with `pipefail`: 962 library tests, 5 more than at P11-14, 1 ignored, plus 4 of
+      the example. No page code changed; trunk was not run. Reviews: `/code-review low`, the
+      finding above, acted on; `/simplify` was not run. Not seen in a running terminal: the
+      user-run mark is open. The note says "Ctrl-S saves them into it", while Ctrl-S asks for a
+      name and saving into the loaded preset means typing its name and confirming the overwrite.
+      User-run, 2026-12-09, in the terminal, on the release build of a5a562f (with P15-2), by the
+      steps given for it (an older preset loaded, the red labels and the note, a mark taken off by
+      typing, a refused apply keeping the marks, an accepted one, and the preset saved again under
+      its name): the user reported that it works as expected, with no step differing.
 
 ### Phase 15: Footer legibility
 

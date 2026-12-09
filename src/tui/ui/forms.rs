@@ -59,6 +59,12 @@ fn line(form: &Form, field: Field, width: usize) -> Line<'static> {
         (true, _) => Style::new().yellow().bold(),
         _ => Style::new(),
     };
+    // A field the preset lacks has its label alone in red; a mistake reddens the value's side too.
+    let label_style = match (form.is_unsaved(field), mistake.is_some(), focused) {
+        (true, false, true) => Style::new().red().bold(),
+        (true, false, false) => Style::new().red(),
+        _ => style,
+    };
     let side = mistake.unwrap_or_else(|| hint(field).to_string());
     let room = beside(width);
     let side_style = match style == Style::new().red() {
@@ -66,7 +72,7 @@ fn line(form: &Form, field: Field, width: usize) -> Line<'static> {
         false => Style::new().dark_gray(),
     };
     Line::from(vec![
-        ratatui::text::Span::styled(format!("{mark} {:<LABEL$}", label(field)), style),
+        ratatui::text::Span::styled(format!("{mark} {:<LABEL$}", label(field)), label_style),
         ratatui::text::Span::raw(format!("{value:<VALUE$} ")),
         ratatui::text::Span::styled(cut(&side, room), side_style),
     ])
@@ -84,6 +90,16 @@ fn notes(form: &Form, width: usize) -> Vec<Styled> {
     };
     if let Some(note) = &form.note {
         add(note, red);
+    }
+    if !form.unsaved().is_empty() {
+        let names: Vec<&str> = form.unsaved().iter().map(|&field| label(field)).collect();
+        add(
+            &format!(
+                "Not in the preset, kept as they were: {}. Ctrl-S saves them into it.",
+                names.join(", ")
+            ),
+            red,
+        );
     }
     let (side, style) = match form.mistake(form.focus) {
         Some(mistake) => (mistake, red),

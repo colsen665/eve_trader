@@ -628,10 +628,11 @@ impl App {
     /// Keeps the open form's fields under `name`, and closes what asked for it.
     fn save_preset(&mut self, name: &str) -> Action {
         self.overlay = Overlay::None;
-        let Some(form) = &self.form else {
+        let Some(form) = &mut self.form else {
             return Action::None;
         };
         let preset = form.preset(name);
+        form.forget_unsaved();
         let shown = preset.shown();
         let said = match self.presets.put(preset) {
             Put::Added => format!("Saved the preset '{shown}'"),

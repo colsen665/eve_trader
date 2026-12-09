@@ -305,7 +305,12 @@ old one. An overwritten preset stays in its place. `Ctrl-O` lists the presets in
 saved: `Up`, `Down`, `j`, `k`, `PgUp`, `PgDn`, `Home`, and `End` move, `Enter` types the selected
 one into the form, `d` deletes it at once, and `Esc` closes the list. A loaded preset is run as the
 form is, with `Enter`, and a value in it that does not hold, such as a place that is not known, is
-then shown at its field as a mistake is. The presets are in `presets.json` (see *Files*), and
+then shown at its field as a mistake is. A preset saved before a field was added lacks it, and the
+field keeps what it held; loading such a preset shows the label of each field it lacks in red, with
+a note under the form that names them as kept as they were and says `Ctrl-S` saves them into it.
+They are not mistakes, and the form is run as before. A field's mark goes when it is typed in or
+toggled, and all of them and the note go when the form is run without mistakes (they stay when
+it finds some), when a preset is saved, and when another is loaded, which marks its own. The presets are in `presets.json` (see *Files*), and
 `--preset NAME` starts with one. To fit 80 columns, the form's footer line has `Tab` for `Tab, Up,
 Down`, and the first form's `Esc` for `Esc or Ctrl-C`, which still quits. The page has no presets,
 and `Ctrl-S` and `Ctrl-O` are the browser's there. `Ctrl-S` reached the program in the terminal it
