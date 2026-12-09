@@ -20,16 +20,18 @@ fn text(preset: &Preset, field: Field) -> Option<&str> {
 }
 
 #[test]
-fn a_preset_has_the_forms_seventeen_fields_and_no_others() {
-    assert_eq!(FIELDS.len(), 17);
+fn a_preset_has_the_forms_eighteen_fields_and_no_others() {
+    assert_eq!(FIELDS.len(), 18);
     // The count of contracts is the last, after the contracts flag (ADR 0030).
-    assert_eq!(FIELDS[16], Field::ContractScanCount);
-    assert_eq!(FIELDS[15], Field::Contracts);
+    assert_eq!(FIELDS[17], Field::ContractScanCount);
+    assert_eq!(FIELDS[16], Field::Contracts);
     // The extra costs follow the collateral (ADR 0034).
     let at = |field| FIELDS.iter().position(|it| *it == field);
     let collateral = at(Field::Collateral).unwrap();
     assert_eq!(at(Field::ExtraCost), Some(collateral + 1));
     assert_eq!(at(Field::ExtraCostPerJump), Some(collateral + 2));
+    // The least return of each unit follows the minimum return of a deal (ADR 0035).
+    assert_eq!(at(Field::MinItemRoi), Some(at(Field::MinRoi).unwrap() + 1));
     let bids = [Field::SkipBids, Field::MinBids, Field::Depth, Field::Sort];
     let mut values: Vec<(Field, Value)> = bids
         .into_iter()
@@ -113,6 +115,45 @@ fn the_contract_scan_count_round_trips_in_a_preset_and_an_older_preset_without_i
     assert_eq!(new.over(&saved).get(Field::ContractScanCount), Some("1234"));
     let blank = presets.named("blank").unwrap();
     assert_eq!(blank.over(&saved).get(Field::ContractScanCount), None);
+}
+
+#[test]
+fn the_least_return_of_a_unit_round_trips_in_a_preset_and_an_older_preset_without_it_keeps_the_forms()
+ {
+    let store = MemoryTextStore::default();
+    let mut presets = Presets::default();
+    let values = [
+        (Field::Cargo, Value::Text("60k".into())),
+        (Field::MinItemRoi, Value::Text("0.3".into())),
+    ];
+    presets.put(Preset::new("new", values));
+    save_to(&store, &presets).unwrap();
+    let file = store.get("presets.json").unwrap().unwrap();
+    assert!(file.contains("\"min-item-roi\": \"0.3\""), "{file}");
+    let read = load_from(&store);
+    assert_eq!((&read.presets, &read.note), (&presets, &None));
+    let new = read.presets.named("new").unwrap();
+    assert_eq!(text(new, Field::MinItemRoi), Some("0.3"));
+    // Read as the option is: 0.3% as a share.
+    let statics = world(&[(1, 0.9, 1)], &[]);
+    let options = Options::parse(&new.over(&Settings::default()), &statics, true).unwrap();
+    assert_eq!(options.params.min_item_roi, 0.003);
+    // A file from before the field has no such key: the preset lacks it, with no note, and the
+    // saved settings under it keep theirs.
+    store
+        .set(
+            "presets.json",
+            r#"{"presets": [{"name": "old", "fields": {"cargo": "60k", "min-roi": "5"}}]}"#,
+        )
+        .unwrap();
+    let read = load_from(&store);
+    assert_eq!(read.note, None);
+    let old = read.presets.named("old").unwrap();
+    assert_eq!(old.value(Field::MinItemRoi), None);
+    let mut saved = Settings::default();
+    saved.set(Field::MinItemRoi, Some("2"));
+    assert_eq!(old.over(&saved).get(Field::MinItemRoi), Some("2"));
+    assert_eq!(new.over(&saved).get(Field::MinItemRoi), Some("0.3"));
 }
 
 #[test]

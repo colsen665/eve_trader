@@ -946,6 +946,74 @@ async fn the_extra_costs_search_in_memory_and_are_saved() {
     }
 }
 
+/// The types of a deal's market lines, in order of type.
+fn line_types(deal: &Deal) -> Vec<i32> {
+    let mut types: Vec<i32> = deal.lines.iter().map(|line| line.type_id).collect();
+    types.sort_unstable();
+    types
+}
+
+#[tokio::test]
+async fn the_least_return_of_a_unit_searches_in_memory_and_is_saved() {
+    // After the tax of 7.5%, type 1 bought at 10 and sold at 20 returns 85% a unit, and type 2
+    // sold at 15 returns 38.75%.
+    let mut view = View::with_deals("least return").await;
+    let before = view.requests();
+    let first = view.app.selected_row().unwrap().deal.clone();
+    assert_eq!(line_types(&first), [1, 2]);
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::MinItemRoi, "50");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Search), "no scan");
+    view.idle().await;
+    assert_eq!(view.requests(), before);
+    let deal = &view.app.selected_row().unwrap().deal;
+    assert_eq!((deal.from, deal.to), (first.from, first.to));
+    assert_eq!(line_types(deal), [1], "type 2 is left out");
+    let kept = first.lines.iter().find(|line| line.type_id == 1).unwrap();
+    assert_eq!(deal.lines[0], *kept, "type 1 is carried as it was");
+    assert_eq!(view.saved().get(Field::MinItemRoi), Some("50"));
+    assert_eq!(
+        view.app
+            .results
+            .as_ref()
+            .unwrap()
+            .options
+            .params
+            .min_item_roi,
+        0.5
+    );
+    // Blank again, type 2 is back, still without a scan.
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::MinItemRoi, "");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Search));
+    view.idle().await;
+    assert_eq!(view.requests(), before);
+    assert_eq!(line_types(&view.app.selected_row().unwrap().deal), [1, 2]);
+}
+
+#[tokio::test]
+async fn a_recheck_keeps_the_least_return_of_a_unit() {
+    let mut view = View::with_deals("recheck least return").await;
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::MinItemRoi, "50");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert_eq!(line_types(&view.app.selected_row().unwrap().deal), [1]);
+    // Type 1 now costs 11, so the haul changes; type 2 still returns too little to be carried,
+    // though the re-check lifts the minimums of a deal (ADR 0016, 0035).
+    view.market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders[0].1.price = 11.0;
+    });
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    assert_eq!(row.checked.as_ref().unwrap().state, State::Changed);
+    assert_eq!(line_types(&row.deal), [1]);
+}
+
 fn places(view: &View) -> (Option<&str>, Option<&str>) {
     let settings = &view.app.settings;
     (settings.get(Field::From), settings.get(Field::To))

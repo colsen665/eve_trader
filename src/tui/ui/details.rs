@@ -4,7 +4,7 @@ use super::*;
 use crate::deals::change::{Change, Figures, LotChange, LotFigures, LotItemFigures};
 use crate::deals::{LotItem, LotUse};
 use crate::favorites::Favorite;
-use crate::report::{lot_head, lot_item_entry, lot_item_label};
+use crate::report::{lot_head, lot_item_entry, lot_item_label, raised_text};
 use crate::tui::row::Checked;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,7 +20,12 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App, now: i64) -> (usize
         None => Vec::new(),
     };
     if let Some(row) = app.selected_row() {
-        lines.extend(self::lines(row, width, now));
+        // The least return per unit that the search that made the rows asked for (ADR 0035).
+        let least = app
+            .results
+            .as_ref()
+            .map_or(0.0, |results| results.options.params.min_item_roi);
+        lines.extend(self::lines(row, width, now, least));
     }
     let visible = usize::from(area.height).saturating_sub(1);
     let rows = lines.len();
@@ -66,8 +71,10 @@ fn favorite_lines(app: &App, favorite: &Favorite, width: usize) -> Vec<Styled> {
     lines
 }
 
-/// Every row of the details. Nothing in them is cut.
-pub(super) fn lines(row: &Row, width: usize, now: i64) -> Vec<Styled> {
+/// Every row of the details. Nothing in them is cut. `least` is the least return per unit that
+/// was asked for, 0 for none. Where there is one, or the deal was filled again under one to meet
+/// the minimum return, a contract's volume that pays covers it besides the minimum profit.
+pub(super) fn lines(row: &Row, width: usize, now: i64, least: f64) -> Vec<Styled> {
     if !row.has_deal() {
         return figures_lines(row, width, now);
     }
@@ -130,6 +137,9 @@ pub(super) fn lines(row: &Row, width: usize, now: i64) -> Vec<Styled> {
         );
         add(text, 2, plain);
     }
+    if let Some(raised) = raised_text(deal, least) {
+        add(sentence(&raised), 2, plain);
+    }
     if let Some(tax) = &deal.own_tax {
         add(sentence(&tax.text()), 2, Style::new().yellow());
     }
@@ -141,7 +151,12 @@ pub(super) fn lines(row: &Row, width: usize, now: i64) -> Vec<Styled> {
         add(String::new(), 0, plain);
         lines.extend(items(row, width));
     }
-    lines.extend(lots(row, width, now));
+    lines.extend(lots(
+        row,
+        width,
+        now,
+        least > 0.0 || deal.min_item_roi > 0.0,
+    ));
     lines.extend(route(row, width));
     if !row.others.is_empty() {
         lines.push((String::new(), plain));
@@ -348,7 +363,7 @@ fn lot_style(item: &LotItem) -> Style {
 
 /// The contracts of the deal, each after an empty row: what it is, its two volumes, and every item
 /// in order of sale value per m3. Text of the contract that ESI gives is made printable.
-fn lots(row: &Row, width: usize, now: i64) -> Vec<Styled> {
+fn lots(row: &Row, width: usize, now: i64, least: bool) -> Vec<Styled> {
     let (plain, bold) = (Style::new(), Style::new().bold());
     let mut lines: Vec<Styled> = Vec::new();
     let add = |lines: &mut Vec<Styled>, text: String, style: Style| {
@@ -358,8 +373,9 @@ fn lots(row: &Row, width: usize, now: i64) -> Vec<Styled> {
     for (lot, names) in row.deal.lots.iter().zip(&row.lot_items) {
         lines.push((String::new(), plain));
         add(&mut lines, lot_head(lot, now), bold);
+        let minimums = if least { "minimums" } else { "minimum profit" };
         let text = format!(
-            "{} m3 pays its price and the minimum profit, {} m3 in all",
+            "{} m3 pays its price and the {minimums}, {} m3 in all",
             format_number(lot.viable, 1),
             format_number(lot.total_volume, 1)
         );

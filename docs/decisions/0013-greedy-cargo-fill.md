@@ -23,6 +23,11 @@ Filling a hold under several limits with whole units is a knapsack problem.
   Each kept contract has to pay its price and the minimum profit from its own sales, and the budget
   of the fill is less the prices. A contract is kept only while the deal meets every minimum, down
   to the market goods alone, as ADR 0030 says.
+- The fill takes the most profit, and the minimums are checked on its result. A deal that falls
+  short of `--min-roi` and meets the minimum profit is filled again under a higher least return of
+  each unit, from `--min-item-roi` up to `--min-roi`, at most 10 fills for a place in all, and the
+  lowest found that meets both is kept (ADR 0035, P11-14). The fill itself is unchanged: it is
+  given fewer units, and each fill makes its own choice of contracts.
 
 ## Consequences
 - The fill is not guaranteed to be the best mix. The help and README say so.

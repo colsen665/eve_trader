@@ -76,6 +76,7 @@ pub(crate) fn row(number: usize) -> Row {
             sale: profit * 5.0,
             profit,
             extra: Extra::default(),
+            min_item_roi: 0.0,
             volume: 1234.0,
             lines,
             lots: Vec::new(),

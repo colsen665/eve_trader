@@ -36,7 +36,7 @@ use text::{cut, distinct, pad_end, tail, width_of, wrap, wrap_parts};
 
 pub(super) const MIN_WIDTH: u16 = 80;
 
-/// The seventeen filters need this much, with room for a mistake under them.
+/// The eighteen filters need this much, with room for a note and a mistake under them.
 pub(super) const MIN_HEIGHT: u16 = 24;
 
 /// What is drawn and is not part of the state.
@@ -194,7 +194,7 @@ fn limits(settings: &Settings) -> String {
         text.map_or(String::new(), |text| format!(", {name} {text}"))
     };
     format!(
-        "{} m3{}{}{}{}, min profit {}{}, accounting {}",
+        "{} m3{}{}{}{}, min profit {}{}{}, accounting {}",
         get(Field::Cargo, "?"),
         limit(Field::Budget, "budget"),
         limit(Field::Collateral, "collateral"),
@@ -202,6 +202,7 @@ fn limits(settings: &Settings) -> String {
         limit(Field::ExtraCostPerJump, "extra/jump"),
         get(Field::MinProfit, "1M"),
         limit(Field::MinRoi, "min ROI"),
+        limit(Field::MinItemRoi, "min item ROI"),
         get(Field::Accounting, "0"),
     )
 }

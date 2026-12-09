@@ -38,6 +38,7 @@ pub enum Field {
     ExtraCostPerJump,
     MinProfit,
     MinRoi,
+    MinItemRoi,
     Sort,
     Accounting,
     MinVolume,
@@ -56,7 +57,7 @@ pub enum Field {
 
 impl Field {
     /// In the order mistakes are reported.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::From,
         Self::To,
         Self::FromSecurity,
@@ -69,6 +70,7 @@ impl Field {
         Self::ExtraCostPerJump,
         Self::MinProfit,
         Self::MinRoi,
+        Self::MinItemRoi,
         Self::Sort,
         Self::Accounting,
         Self::MinVolume,
@@ -100,6 +102,7 @@ impl Field {
             Self::ExtraCostPerJump => "--extra-cost-per-jump",
             Self::MinProfit => "--min-profit",
             Self::MinRoi => "--min-roi",
+            Self::MinItemRoi => "--min-item-roi",
             Self::Sort => "--sort",
             Self::Accounting => "--accounting",
             Self::MinVolume => "--min-volume",
@@ -299,6 +302,7 @@ impl Options {
                 tax: sales_tax(0),
                 min_profit: DEFAULT_MIN_PROFIT,
                 min_roi: 0.0,
+                min_item_roi: 0.0,
                 sort: SortKey::default(),
                 depth: DEFAULT_DEPTH,
                 hide_flagged: false,
@@ -341,8 +345,8 @@ impl Options {
             Field::ExtraCost => amount_or_none(text).map(|isk| params.extra.fixed = isk),
             Field::ExtraCostPerJump => amount_or_none(text).map(|isk| params.extra.per_jump = isk),
             Field::MinProfit => amount_or_none(text).map(|isk| params.min_profit = isk),
-            Field::MinRoi => parse_amount(text.trim_end_matches('%'))
-                .map(|percent| params.min_roi = percent / 100.0),
+            Field::MinRoi => least_return(text).map(|share| params.min_roi = share),
+            Field::MinItemRoi => least_return(text).map(|share| params.min_item_roi = share),
             Field::Sort => SortKey::parse(text).map(|key| params.sort = key),
             Field::Accounting => match text.trim().parse::<u8>() {
                 Ok(level) if level <= 5 => {
@@ -409,6 +413,21 @@ fn contract_scan_count(text: &str) -> Result<usize, Problem> {
             "a whole number from 1 to {}, not '{text}'",
             format_number(MOST_PER_SCAN as f64, 0)
         ))),
+    }
+}
+
+/// Reads a least return given in percent, with or without its sign, as a share: 5 is 0.05. The
+/// minimum return of a deal and that of each unit carried are read alike (ADR 0035).
+fn least_return(text: &str) -> Result<f64, String> {
+    let plain = text.trim_end_matches('%');
+    let sized = plain
+        .trim()
+        .ends_with(|letter: char| letter.is_ascii_alphabetic());
+    match parse_amount(plain) {
+        Ok(percent) if !sized => Ok(percent / 100.0),
+        _ => Err(format!(
+            "'{text}' is not a percentage above zero, such as 5 or 2.5"
+        )),
     }
 }
 
@@ -636,6 +655,84 @@ mod tests {
                 );
                 assert_eq!(errors, [expected], "{bad}");
             }
+        }
+    }
+
+    #[test]
+    fn a_bad_min_roi_or_min_item_roi_is_called_a_percentage_not_an_amount() {
+        for option in ["--min-roi", "--min-item-roi"] {
+            let errors = read(&["--cargo", "1", option, "1X"]).unwrap_err();
+            let expected =
+                format!("{option}: '1X' is not a percentage above zero, such as 5 or 2.5");
+            assert_eq!(errors, [expected]);
+            for sized in ["5k", "1.5M", "2b", "1t", "5k%"] {
+                let errors = read(&["--cargo", "1", option, sized]).unwrap_err();
+                assert_eq!(errors.len(), 1, "{sized}");
+                assert!(
+                    errors[0].contains("is not a percentage above zero"),
+                    "{sized}"
+                );
+            }
+        }
+        for (text, share) in [("5", 0.05), ("2.5", 0.025), ("5%", 0.05), ("1,000", 10.0)] {
+            assert_eq!(least_return(text), Ok(share), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_least_return_of_a_unit_is_read_as_the_min_roi_is_and_none_by_default() {
+        let plain = read(&["--cargo", "1"]).unwrap();
+        assert_eq!(
+            plain.params.min_item_roi, 0.0,
+            "none: every unit the fill takes earns"
+        );
+        assert!(!Field::MinItemRoi.is_flag());
+        assert_eq!(Field::MinItemRoi.option(), "--min-item-roi");
+        assert_eq!(Field::MinItemRoi.key(), "min-item-roi");
+        let statics = world(&[(1, 0.9, 1)], &[]);
+        let by_field = |field: Field, text: &str| {
+            let mut settings = Settings::default();
+            settings.set(Field::Cargo, Some("1"));
+            settings.set_typed(field, Some(text));
+            Options::parse(&settings, &statics, true)
+        };
+        for (text, share) in [("1", 0.01), ("0.3", 0.003), ("5%", 0.05), (" 2.5 ", 0.025)] {
+            let by_flag = read(&["--cargo", "1", "--min-item-roi", text]).unwrap();
+            assert_eq!(by_flag.params.min_item_roi, share, "{text}");
+            assert_eq!(
+                by_field(Field::MinItemRoi, text).unwrap(),
+                by_flag,
+                "{text}"
+            );
+            // The same text means the same share to --min-roi.
+            let roi = read(&["--cargo", "1", "--min-roi", text]).unwrap();
+            assert_eq!(roi.params.min_roi, by_flag.params.min_item_roi, "{text}");
+            // It changes nothing else, and no query (ADR 0021).
+            let params = Params {
+                min_item_roi: 0.0,
+                ..by_flag.params
+            };
+            assert_eq!((by_flag.query, params), (plain.query.clone(), plain.params));
+        }
+        for bad in ["0", "-1", "x", "", "%", "nan", "1e2"] {
+            let roi = read(&["--cargo", "1", "--min-roi", bad]).unwrap_err();
+            let item = read(&["--cargo", "1", "--min-item-roi", bad]).unwrap_err();
+            assert_eq!(
+                item,
+                [roi[0].replace("--min-roi", "--min-item-roi")],
+                "{bad}"
+            );
+            let (roi, item) = (
+                by_field(Field::MinRoi, bad),
+                by_field(Field::MinItemRoi, bad),
+            );
+            let message = |said: Result<Options, Vec<Mistake>>| said.unwrap_err()[0].message();
+            if bad.trim().is_empty() {
+                // Blank in the form is none.
+                assert_eq!(item.unwrap().params.min_item_roi, 0.0);
+                continue;
+            }
+            assert_eq!(message(item), message(roi), "{bad}");
         }
     }
 

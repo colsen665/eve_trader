@@ -28,6 +28,7 @@ pub struct Report<'a> {
 impl Report<'_> {
     pub fn text(&self) -> String {
         let mut text = self.bids_note();
+        text.push_str(&self.least_return_note());
         for (index, deal) in self.found.deals.iter().enumerate() {
             self.deal(&mut text, index + 1, deal);
         }
@@ -77,6 +78,19 @@ impl Report<'_> {
         )
     }
 
+    /// The least return of each unit carried, when one is set (ADR 0035).
+    fn least_return_note(&self) -> String {
+        let least = self.options.params.min_item_roi;
+        if least <= 0.0 {
+            return String::new();
+        }
+        format!(
+            "Each unit carried returns at least {}% after tax, and each contract as a \
+             whole.\n\n",
+            share_percent(least)
+        )
+    }
+
     fn deal(&self, text: &mut String, rank: usize, deal: &Deal) {
         let place = |spot: crate::deals::Spot| {
             printable(&self.names.label(spot.location, spot.system, self.statics))
@@ -121,6 +135,9 @@ impl Report<'_> {
         if let Some(tax) = &deal.own_tax {
             let _ = writeln!(text, "   {}", tax.text());
         }
+        if let Some(raised) = raised_text(deal, self.options.params.min_item_roi) {
+            let _ = writeln!(text, "   {raised}");
+        }
         let _ = writeln!(
             text,
             "   {} of {} m3",
@@ -151,8 +168,10 @@ impl Report<'_> {
                 short(profit)
             );
         }
+        // A deal filled again under a least return has its contracts held to it too.
+        let least = self.options.params.min_item_roi > 0.0 || deal.min_item_roi > 0.0;
         for lot in &deal.lots {
-            self.lot(text, lot);
+            self.lot(text, lot, least);
         }
         for other in deal.others.iter().take(3) {
             let _ = writeln!(
@@ -170,12 +189,14 @@ impl Report<'_> {
     }
 
     /// A contract bought whole: what it is, its two volumes, and its items in order of sale value
-    /// per m3, the first [`ITEMS`] of them.
-    fn lot(&self, text: &mut String, lot: &Lot) {
+    /// per m3, the first [`ITEMS`] of them. `least` is whether a least return of each unit was
+    /// asked for, which its volume that pays then covers besides the minimum profit.
+    fn lot(&self, text: &mut String, lot: &Lot, least: bool) {
         let _ = writeln!(text, "   {}", lot_head(lot, self.now));
+        let minimums = if least { "minimums" } else { "minimum profit" };
         let _ = writeln!(
             text,
-            "   {} m3 pay its price and the minimum profit, {} m3 in all; carries {} m3 that sell \
+            "   {} m3 pay its price and the {minimums}, {} m3 in all; carries {} m3 that sell \
              for {}, profit {}",
             format_number(lot.viable, 1),
             format_number(lot.total_volume, 1),
@@ -244,6 +265,23 @@ impl Report<'_> {
             .route(from, to, self.options.query.route_security)?;
         self.graph.lowest_security(&route)
     }
+}
+
+/// A share as a percentage, rounded so that 0.3% read as a share is not shown as
+/// 0.30000000000000004%.
+pub(crate) fn share_percent(share: f64) -> String {
+    format!("{}", (share * 100.0 * 1e9).round() / 1e9)
+}
+
+/// What the details and the report say of a deal filled again under a higher least return of
+/// each unit than `least`, the option's, to meet the minimum return (ADR 0035), when it was.
+pub(crate) fn raised_text(deal: &Deal, least: f64) -> Option<String> {
+    (deal.min_item_roi > least).then(|| {
+        format!(
+            "min item ROI raised to {}% to meet min ROI",
+            share_percent(deal.min_item_roi)
+        )
+    })
 }
 
 /// An item's name, with what makes it another entry of the same type.

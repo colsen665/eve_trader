@@ -7,17 +7,18 @@
   the rest
 
 ## Context
-The filters form (`f`) has 17 fields: the places, the three securities, the cargo, the budget, the
+The filters form (`f`) has 18 fields: the places, the three securities, the cargo, the budget, the
 collateral, the extra cost and the extra cost per jump, the maximum jumps, the minimum profit and
-ROI, the accounting, the structures, the contracts, and the contract count. It had 13 when this was
-decided; ADR 0034 added the two extra costs on 2026-12-08, ADR 0030's `--contracts` made it 16, and
-its `--contract-scan-count` (P11-10) made it 17. The view keeps
+ROI, the least return of each unit, the accounting, the structures, the contracts, and the contract
+count. It had 13 when this was decided; ADR 0034 added the two extra costs on 2026-12-08, ADR
+0030's `--contracts` made it 16, its `--contract-scan-count` (P11-10) made it 17, and ADR 0035's
+`--min-item-roi` (P11-13) made it 18. The view keeps
 the last values used (`settings.json`), but going between a few searches the user runs often, such
 as one ship's hold and budget from one hub and another's from another, means typing them again each
 time.
 
 ## Decision
-- A preset is a name and the values of the filters form's 17 fields as typed, an empty field
+- A preset is a name and the values of the filters form's 18 fields as typed, an empty field
   included, so that loading it gives the same form. The bids form (`v`) is not part of it and keeps
   its values when a preset is loaded. Chosen by the user.
 - In the filters form, Ctrl-S asks for a name and saves the fields as they are typed; Ctrl-O opens
@@ -40,8 +41,9 @@ time.
   in the order saved (plan). A damaged file is not used and is said, as for the favorites (plan).
   Settled in P14-1: `{"presets": [{"name": ..., "fields": {...}}]}`, each field under its option's
   name without the dashes, a text field as the typed string and the flags, `structures` and
-  `contracts`, as booleans (the contract count is text, under `contract-scan-count`). An entry without a name or repeating one is left out, and a value of
-  the wrong type is left out of its preset, each said.
+  `contracts`, as booleans (the contract count is text, under `contract-scan-count`, and the least
+  return of each unit under `min-item-roi`). An entry without a name or repeating one is left
+  out, and a value of the wrong type is left out of its preset, each said.
 - `--preset` takes the saved settings, puts the preset's fields over them (an empty field or a
   flag that is off is the default, not the saved value), and puts the options given over that.
   `--report` has no saved settings, so the preset is over the defaults. With `--scan-stats`,
@@ -57,6 +59,7 @@ time.
   `Esc or Ctrl-C`, which still quits. Settled in P14-1.
 - A name is text the user types; it is shown cleaned of control characters, as other names are.
 - A preset made before a field is added to the form lacks it; the field then keeps its value (plan).
+  Tested for the contract count (P11-10) and the least return of each unit (P11-13).
 - Ctrl-S reaches the program in a terminal in raw mode, where flow control is off: seen in P14-2
   in the terminal it was tried in; not checked in every terminal.
 

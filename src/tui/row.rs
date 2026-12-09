@@ -184,6 +184,7 @@ fn figures_deal(favorite: &Favorite) -> Deal {
         sale: 0.0,
         profit: figures.profit,
         extra: Extra::default(),
+        min_item_roi: 0.0,
         volume: figures.volume,
         lines: Vec::new(),
         lots: Vec::new(),

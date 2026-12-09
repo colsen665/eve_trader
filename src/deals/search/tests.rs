@@ -113,6 +113,7 @@ fn params() -> Params {
         tax: 0.0,
         min_profit: 0.0,
         min_roi: 0.0,
+        min_item_roi: 0.0,
         sort: SortKey::ProfitPerJump,
         depth: 10,
         hide_flagged: false,
@@ -517,66 +518,66 @@ fn every_deal(setup: &Setup, query: &Query, params: &Params) -> Vec<Deal> {
                 })
                 .collect();
             let tax = setup.tax(params.tax, to);
-            let Some(filled) = fill(&candidates, &params.limits, tax) else {
-                continue;
-            };
-            let mut lines: Vec<Line> = filled
-                .shares
-                .iter()
-                .zip(1..)
-                .filter(|(share, _)| share.units > 0)
-                .map(|(share, type_id)| Line {
-                    type_id,
-                    units: share.units,
-                    cost: share.cost,
-                    sale: share.sale,
-                    profit: share.sale * (1.0 - tax) - share.cost,
-                    volume: 0.0,
-                    highest_ask: 0.0,
-                    lowest_bid: 0.0,
-                    bids: share.bids.clone(),
+            // The minimums are met as the search meets them, filled again under a higher least
+            // return of each unit where the return falls short (ADR 0035).
+            let at = |least: f64| {
+                let filled = fill(&candidates, &params.limits, tax, least)?;
+                let mut lines: Vec<Line> = filled
+                    .shares
+                    .iter()
+                    .zip(1..)
+                    .filter(|(share, _)| share.units > 0)
+                    .map(|(share, type_id)| Line {
+                        type_id,
+                        units: share.units,
+                        cost: share.cost,
+                        sale: share.sale,
+                        profit: share.sale * (1.0 - tax) - share.cost,
+                        volume: 0.0,
+                        highest_ask: 0.0,
+                        lowest_bid: 0.0,
+                        bids: share.bids.clone(),
+                        flags: Flags::default(),
+                    })
+                    .collect();
+                // Added up in the order of the search, so that hauls that score the same are in the same
+                // order.
+                lines.sort_by(|a, b| b.profit.total_cmp(&a.profit));
+                let total = |of: fn(&Line) -> f64| lines.iter().map(of).sum::<f64>();
+                let (cost, sale) = (total(|line| line.cost), total(|line| line.sale));
+                // The extra cost of the haul's own jumps is taken from the profit and added to the cost
+                // that the return is of (ADR 0034).
+                let extra = params.extra.fixed + params.extra.per_jump * f64::from(distances[b]);
+                let profit = total(|line| line.profit) - extra;
+                Some(Deal {
+                    from: Spot {
+                        system: from_system,
+                        location: from,
+                    },
+                    to: Spot {
+                        system: to_system,
+                        location: to,
+                    },
+                    jumps: distances[b],
+                    cost,
+                    sale,
+                    profit,
+                    extra: params.extra,
+                    min_item_roi: least,
+                    volume: filled.shares.iter().map(|share| share.units as f64).sum(),
+                    lines,
+                    lots: Vec::new(),
+                    as_of: None,
+                    own_tax: (tax != params.tax).then_some(OwnTax {
+                        rate: tax,
+                        usual: params.tax,
+                        end: 0,
+                    }),
                     flags: Flags::default(),
+                    others: Vec::new(),
                 })
-                .collect();
-            // Added up in the order of the search, so that hauls that score the same are in the same
-            // order.
-            lines.sort_by(|a, b| b.profit.total_cmp(&a.profit));
-            let total = |of: fn(&Line) -> f64| lines.iter().map(of).sum::<f64>();
-            let (cost, sale) = (total(|line| line.cost), total(|line| line.sale));
-            // The extra cost of the haul's own jumps is taken from the profit and added to the cost
-            // that the return is of (ADR 0034).
-            let extra = params.extra.fixed + params.extra.per_jump * f64::from(distances[b]);
-            let profit = total(|line| line.profit) - extra;
-            if profit < params.min_profit || profit / (cost + extra) < params.min_roi {
-                continue;
-            }
-            let deal = Deal {
-                from: Spot {
-                    system: from_system,
-                    location: from,
-                },
-                to: Spot {
-                    system: to_system,
-                    location: to,
-                },
-                jumps: distances[b],
-                cost,
-                sale,
-                profit,
-                extra: params.extra,
-                volume: filled.shares.iter().map(|share| share.units as f64).sum(),
-                lines,
-                lots: Vec::new(),
-                as_of: None,
-                own_tax: (tax != params.tax).then_some(OwnTax {
-                    rate: tax,
-                    usual: params.tax,
-                    end: 0,
-                }),
-                flags: Flags::default(),
-                others: Vec::new(),
             };
-            deals.push(deal);
+            deals.extend(retried(params, at));
         }
     }
     merged(deals, params)
@@ -1202,6 +1203,7 @@ fn the_pruned_search_finds_what_evaluating_every_pair_finds() {
             tax: 0.05,
             min_profit: [0.0, 30.0][rng.gen_range(0..2)],
             min_roi: [0.0, 0.3][rng.gen_range(0..2)],
+            min_item_roi: random_least(round),
             sort: SortKey::ALL[round % SortKey::ALL.len()],
             depth: rng.gen_range(1..8),
             hide_flagged: false,
@@ -1211,9 +1213,20 @@ fn the_pruned_search_finds_what_evaluating_every_pair_finds() {
         let expected = every_deal(&setup, &query, &params);
         found_any += usize::from(!expected.is_empty());
         compare(&setup, &query, &params, &expected, &mut tested, round);
+        if params.min_item_roi > 0.0 {
+            let without = Params {
+                min_item_roi: 0.0,
+                ..params
+            };
+            tested.held_back += usize::from(every_deal(&setup, &query, &without) != expected);
+        }
     }
     println!("{found_any} of 600 rounds found deals, {tested:?}");
     assert!(found_any > 300, "the cases are too easy: {found_any}");
+    assert!(
+        tested.with_least > 500 && tested.held_back > 50,
+        "{tested:?}"
+    );
     assert!(tested.stood > 100 && tested.distinct > 100, "{tested:?}");
     assert!(tested.pruned[..3].iter().all(|&rounds| rounds > 100));
 }
@@ -1277,6 +1290,59 @@ fn a_pair_filled_by_itself_is_the_deal_the_search_found() {
         deals > 500 && filtered > 100,
         "too easy: {deals} {filtered}"
     );
+}
+
+#[test]
+fn a_unit_below_the_least_return_is_not_carried_and_the_items_better_units_are() {
+    // Worked by hand: a bid of 54,030,000 after a tax of 3.375% leaves 52,206,487.50. On an ask of
+    // 52,000,000 that is 206,487.50 a unit, 0.397%; on one of 50,000,000 it is 2,206,487.50, 4.41%.
+    let sells = vec![
+        order(1, 1, 1, 50_000_000.0, 1),
+        order(2, 1, 1, 52_000_000.0, 2),
+        order(3, 2, 1, 52_000_000.0, 1),
+    ];
+    let buys = vec![
+        order(4, 1, 4, 54_030_000.0, 3),
+        order(5, 2, 4, 54_030_000.0, 1),
+    ];
+    let setup = Setup::new(line(), sells, buys);
+    let lines = |least: f64| {
+        let params = Params {
+            tax: crate::deals::sales_tax(5),
+            min_item_roi: least,
+            ..params()
+        };
+        let found = setup.search(&Query::default(), &params);
+        assert_eq!(found.deals.len(), 1, "{least}");
+        let deal = found.deals[0].clone();
+        let lines: Vec<(i32, u64)> = deal.lines.iter().map(|l| (l.type_id, l.units)).collect();
+        (lines, deal.profit, deal.cost)
+    };
+    let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    // At 1%, only the unit bought at 50M goes, and the item of thin units alone is left out.
+    let (kept, profit, cost) = lines(0.01);
+    assert_eq!(kept, [(1, 1)]);
+    assert!(close(profit, 2_206_487.5), "{profit}");
+    assert_eq!(cost, 50_000_000.0);
+    // At 0.3% every unit goes.
+    let (kept, profit, cost) = lines(0.003);
+    assert_eq!(kept, [(1, 3), (2, 1)]);
+    assert!(close(profit, 2_206_487.5 + 3.0 * 206_487.5), "{profit}");
+    assert_eq!(cost, 206_000_000.0);
+    assert_eq!(lines(0.0), lines(0.003), "none is the search as it was");
+    // Above every unit's return, there is no deal, and the pair is not even filled: its bound
+    // counts no offer whose cheapest unit returns less (4.41% here).
+    let pairs = |least: f64| {
+        let params = Params {
+            tax: crate::deals::sales_tax(5),
+            min_item_roi: least,
+            ..params()
+        };
+        let found = setup.search(&Query::default(), &params);
+        (found.deals.len(), found.pairs)
+    };
+    assert_eq!(pairs(0.044), (1, 1));
+    assert_eq!(pairs(0.045), (0, 0));
 }
 
 #[test]
@@ -1688,7 +1754,15 @@ fn random_extra(round: usize) -> Extra {
     }
 }
 
-/// With taxes that make a difference to what is profitable, and an extra cost of `random_extra`.
+/// A least return of each unit carried (ADR 0035) in a third of the rounds, from a generator of its own
+/// so that the rest of a round is as it was without one.
+fn random_least(round: usize) -> f64 {
+    let rng = &mut StdRng::seed_from_u64(round as u64 ^ 0x5eed);
+    [0.0, 0.0, 0.0, 0.0, 0.1, 0.5][rng.gen_range(0..6)]
+}
+
+/// With taxes that make a difference to what is profitable, an extra cost of `random_extra`, and
+/// a least return of each unit of `random_least`.
 fn random_params(rng: &mut StdRng, round: usize) -> Params {
     let maybe = |rng: &mut StdRng, high: f64| match rng.gen_bool(0.5) {
         true => f64::INFINITY,
@@ -1704,6 +1778,7 @@ fn random_params(rng: &mut StdRng, round: usize) -> Params {
         tax: [0.05, 0.2, 0.4][rng.gen_range(0..3)],
         min_profit: [0.0, 30.0][rng.gen_range(0..2)],
         min_roi: [0.0, 0.3][rng.gen_range(0..2)],
+        min_item_roi: random_least(round),
         sort: SortKey::ALL[round % SortKey::ALL.len()],
         depth: rng.gen_range(1..8),
         hide_flagged: false,
@@ -1788,6 +1863,12 @@ struct Tested {
     /// Rows with a loss at the usual tax.
     rescued: usize,
     others: usize,
+    /// Rows found with a least return of each unit.
+    with_least: usize,
+    /// Rounds whose rows the least return of each unit changed, found the slow way.
+    held_back: usize,
+    /// Rows filled again under a higher least return of each unit to meet the minimum return.
+    raised: usize,
     pruned: [usize; SIZES.len()],
 }
 
@@ -1857,6 +1938,20 @@ fn compare(
                 .chain([deal.to])
                 .filter(|&to| stands_for_the_first(setup, params, deal.from.location, to))
                 .count();
+            // Each market line's last unit, its dearest ask sold into its lowest bid, returns the
+            // least return of a unit (ADR 0035), and so does every unit before it. A deal filled
+            // again to meet the minimum return was under a higher one, and only then.
+            for line in &deal.lines {
+                let ask = line.highest_ask;
+                let earns = (line.lowest_bid * (1.0 - tax) - ask) / ask;
+                assert!(earns >= params.min_item_roi, "{line:?} {}", context());
+                assert!(earns >= deal.min_item_roi - 1e-12, "{line:?} {}", context());
+            }
+            assert!(deal.min_item_roi >= params.min_item_roi, "{}", context());
+            let raised = deal.min_item_roi > params.min_item_roi;
+            assert!(!raised || params.min_roi > 0.0, "{}", context());
+            tested.raised += usize::from(raised);
+            tested.with_least += usize::from(params.min_item_roi > 0.0);
             tested.rows += 1;
             tested.own += usize::from(deal.own_tax.is_some());
             tested.rescued += usize::from(deal.sale * (1.0 - params.tax) < deal.cost);
@@ -1877,6 +1972,7 @@ fn with_taxes_by_station_the_pruned_search_finds_what_evaluating_every_pair_find
     }
     println!("{tested:?}");
     assert!(tested.own > 1000 && tested.rescued > 200 && tested.others > 500);
+    assert!(tested.with_least > 500, "{tested:?}");
     assert!(tested.stood > 300 && tested.distinct > 1000);
     assert!(tested.pruned[..3].iter().all(|&rounds| rounds > 100));
 }
@@ -2949,3 +3045,4 @@ fn an_extra_cost_changes_no_goods_only_the_figures() {
 }
 
 mod contracts;
+mod retry;

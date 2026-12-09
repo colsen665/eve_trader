@@ -3,7 +3,7 @@
 //! The fill is greedy. It is not guaranteed to be the best mix, and is never worse than the best
 //! single item.
 
-use super::Limits;
+use super::{Limits, returns};
 
 /// A sell order at the source.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -128,8 +128,11 @@ impl Room {
     }
 }
 
-/// The profitable pairs of asks and bids, best first. `usable` says which bids take part.
-fn segments(candidate: &Candidate, usable: &[bool], keep: f64) -> Vec<Segment> {
+/// The profitable pairs of asks and bids, best first. `usable` says which bids take part. A unit
+/// that returns less than `least` on its ask is left out (ADR 0035): the asks come cheapest first
+/// and the bids highest first, so each unit returns no more than the one before it, and the walk
+/// ends at the first that falls short.
+fn segments(candidate: &Candidate, usable: &[bool], keep: f64, least: f64) -> Vec<Segment> {
     let mut found = Vec::new();
     let mut bids = (0..candidate.bids.len()).filter(|&index| usable[index]);
     let mut asks = candidate.asks.iter().enumerate();
@@ -138,7 +141,7 @@ fn segments(candidate: &Candidate, usable: &[bool], keep: f64) -> Vec<Segment> {
     let mut ask_left = ask.map_or(0, |(_, ask)| ask.units);
     while let (Some(index), Some((ask_index, offer))) = (bid, ask) {
         let price = candidate.bids[index].price;
-        if price * keep <= offer.price {
+        if price * keep <= offer.price || !returns(price * keep, offer.price, least) {
             break;
         }
         let units = bid_left.min(ask_left);
@@ -273,8 +276,9 @@ fn weightings(limits: &Limits) -> Vec<Weights> {
     all
 }
 
-/// Fills the hold with the candidates. `None` when nothing is profitable or fits.
-pub fn fill(candidates: &[Candidate], limits: &Limits, tax: f64) -> Option<Fill> {
+/// Fills the hold with the candidates, of whose units only those that return at least `least` on
+/// their ask, as a share, are given to it (ADR 0035). `None` when nothing is profitable or fits.
+pub fn fill(candidates: &[Candidate], limits: &Limits, tax: f64, least: f64) -> Option<Fill> {
     let keep = 1.0 - tax;
     let mut usable: Vec<Vec<bool>> = candidates
         .iter()
@@ -284,7 +288,7 @@ pub fn fill(candidates: &[Candidate], limits: &Limits, tax: f64) -> Option<Fill>
         let segments: Vec<Vec<Segment>> = candidates
             .iter()
             .zip(&usable)
-            .map(|(candidate, usable)| segments(candidate, usable, keep))
+            .map(|(candidate, usable)| segments(candidate, usable, keep, least))
             .collect();
         let units = best_units(candidates, &segments, limits, keep)?;
         // A bid is refused a sale below its minimum. It is left out and everything is tried again,
@@ -467,7 +471,7 @@ pub(crate) mod tests {
             &[(10.0, 5), (12.0, 5), (19.0, 9)],
             &[(20.0, 7, 1), (18.0, 9, 1)],
         );
-        let fill = fill(&[one], &OPEN, 0.0).unwrap();
+        let fill = fill(&[one], &OPEN, 0.0, 0.0).unwrap();
         // 5 at 10 to 20, 2 at 12 to 20, 3 at 12 to 18. 19 to 18 loses.
         assert_eq!(fill.shares[0].units, 10);
         assert_eq!(fill.profit, 50.0 + 16.0 + 18.0);
@@ -482,7 +486,7 @@ pub(crate) mod tests {
     fn the_parts_say_which_ask_sold_into_which_bid() {
         // An ask at no cost, as a contract's units are, before a sell order (ADR 0030).
         let one = item(1.0, &[(0.0, 3), (10.0, 5)], &[(20.0, 4, 1), (12.0, 9, 1)]);
-        let fill = fill(&[one], &OPEN, 0.0).unwrap();
+        let fill = fill(&[one], &OPEN, 0.0, 0.0).unwrap();
         let parts: Vec<(usize, i64, u64)> = fill.shares[0]
             .parts
             .iter()
@@ -497,19 +501,23 @@ pub(crate) mod tests {
     fn tax_is_taken_from_the_sale() {
         let one = item(1.0, &[(90.0, 1)], &[(100.0, 1, 1)]);
         assert_eq!(
-            fill(std::slice::from_ref(&one), &OPEN, 0.05)
+            fill(std::slice::from_ref(&one), &OPEN, 0.05, 0.0)
                 .unwrap()
                 .profit,
             5.0
         );
-        assert_eq!(fill(&[one], &OPEN, 0.1), None, "no profit is not a deal");
+        assert_eq!(
+            fill(&[one], &OPEN, 0.1, 0.0),
+            None,
+            "no profit is not a deal"
+        );
     }
 
     #[test]
     fn the_hold_goes_to_what_earns_most_per_m3() {
         let dense = item(1.0, &[(10.0, 6)], &[(20.0, 6, 1)]);
         let bulky = item(5.0, &[(10.0, 9)], &[(40.0, 9, 1)]);
-        let fill = fill(&[bulky, dense], &cargo(16.0), 0.0).unwrap();
+        let fill = fill(&[bulky, dense], &cargo(16.0), 0.0, 0.0).unwrap();
         assert_eq!((fill.shares[0].units, fill.shares[1].units), (2, 6));
     }
 
@@ -518,7 +526,7 @@ pub(crate) mod tests {
         // By m³ the small one is better, and taking it leaves too little room for the large one.
         let small = item(1.0, &[(1.0, 1)], &[(12.0, 1, 1)]);
         let large = item(10.0, &[(1.0, 1)], &[(101.0, 1, 1)]);
-        let fill = fill(&[small, large], &cargo(10.0), 0.0).unwrap();
+        let fill = fill(&[small, large], &cargo(10.0), 0.0, 0.0).unwrap();
         assert_eq!(fill.profit, 100.0);
     }
 
@@ -526,7 +534,7 @@ pub(crate) mod tests {
     fn the_budget_and_the_collateral_limit_the_units() {
         let one = item(1.0, &[(10.0, 100)], &[(30.0, 100, 1)]);
         let of = |limits| {
-            fill(std::slice::from_ref(&one), &limits, 0.0)
+            fill(std::slice::from_ref(&one), &limits, 0.0, 0.0)
                 .unwrap()
                 .shares[0]
                 .units
@@ -552,42 +560,48 @@ pub(crate) mod tests {
     fn items_of_no_volume_are_limited_by_depth_and_isk_only() {
         let free = item(0.0, &[(10.0, 50)], &[(30.0, 40, 1)]);
         let heavy = item(1.0, &[(10.0, 5)], &[(30.0, 5, 1)]);
-        let filled = fill(&[free.clone(), heavy], &cargo(5.0), 0.0).unwrap();
+        let filled = fill(&[free.clone(), heavy], &cargo(5.0), 0.0, 0.0).unwrap();
         assert_eq!((filled.shares[0].units, filled.shares[1].units), (40, 5));
         let limits = Limits {
             budget: 100.0,
             ..cargo(5.0)
         };
-        assert_eq!(fill(&[free], &limits, 0.0).unwrap().shares[0].units, 10);
+        assert_eq!(
+            fill(&[free], &limits, 0.0, 0.0).unwrap().shares[0].units,
+            10
+        );
     }
 
     #[test]
     fn a_fraction_that_rounds_badly_still_fits() {
         let one = item(0.1, &[(1.0, 9)], &[(2.0, 9, 1)]);
-        assert_eq!(fill(&[one], &cargo(0.3), 0.0).unwrap().shares[0].units, 3);
+        assert_eq!(
+            fill(&[one], &cargo(0.3), 0.0, 0.0).unwrap().shares[0].units,
+            3
+        );
     }
 
     #[test]
     fn a_bid_whose_minimum_cannot_be_met_is_left_out() {
         // 100 is bid for no fewer than 50, and the hold takes 10.
         let one = item(1.0, &[(10.0, 100)], &[(100.0, 80, 50), (20.0, 80, 1)]);
-        let filled = fill(std::slice::from_ref(&one), &cargo(10.0), 0.0).unwrap();
+        let filled = fill(std::slice::from_ref(&one), &cargo(10.0), 0.0, 0.0).unwrap();
         assert_eq!(sold(&filled.shares[0]), [(1, 10)]);
-        let filled = fill(&[one], &cargo(60.0), 0.0).unwrap();
+        let filled = fill(&[one], &cargo(60.0), 0.0, 0.0).unwrap();
         assert_eq!(sold(&filled.shares[0]), [(0, 60)]);
     }
 
     #[test]
     fn the_last_units_of_an_order_are_taken_below_its_minimum() {
         let one = item(1.0, &[(10.0, 100)], &[(20.0, 5, 50)]);
-        assert_eq!(fill(&[one], &OPEN, 0.0).unwrap().shares[0].units, 5);
+        assert_eq!(fill(&[one], &OPEN, 0.0, 0.0).unwrap().shares[0].units, 5);
     }
 
     #[test]
     fn what_a_refused_bid_frees_goes_to_other_items() {
         let picky = item(1.0, &[(10.0, 100)], &[(100.0, 80, 50)]);
         let plain = item(1.0, &[(10.0, 100)], &[(15.0, 80, 1)]);
-        let fill = fill(&[picky, plain], &cargo(10.0), 0.0).unwrap();
+        let fill = fill(&[picky, plain], &cargo(10.0), 0.0, 0.0).unwrap();
         assert_eq!((fill.shares[0].units, fill.shares[1].units), (0, 10));
     }
 
@@ -601,16 +615,53 @@ pub(crate) mod tests {
             budget: 100.0,
             ..cargo(1000.0)
         };
-        let fill = fill(&[dear, cheap.clone(), cheap], &limits, 0.0).unwrap();
+        let fill = fill(&[dear, cheap.clone(), cheap], &limits, 0.0, 0.0).unwrap();
         assert_eq!(fill.profit, 50.0);
         assert_eq!(fill.shares[0].units, 0);
     }
 
     #[test]
+    fn a_unit_that_returns_less_than_the_least_is_not_carried_and_the_better_ones_are() {
+        // Worked by hand: 54,030,000 x (1 - 0.03375) = 52,206,487.50. Less 52,000,000 that is
+        // 206,487.50 a unit, 0.397% of the ask; less 50,000,000 it is 2,206,487.50, 4.41%.
+        let tax = crate::deals::sales_tax(5);
+        let one = item(
+            1.0,
+            &[(50_000_000.0, 1), (52_000_000.0, 2)],
+            &[(54_030_000.0, 3, 1)],
+        );
+        let carried = |least: f64| {
+            let fill = fill(std::slice::from_ref(&one), &OPEN, tax, least).unwrap();
+            (fill.shares[0].units, fill.profit)
+        };
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        let (units, profit) = carried(0.01);
+        assert_eq!(units, 1, "the thin units are left out at 1%");
+        assert!(close(profit, 2_206_487.5), "{profit}");
+        let (units, profit) = carried(0.003);
+        assert_eq!(units, 3, "and kept at 0.3%");
+        assert!(close(profit, 2_206_487.5 + 2.0 * 206_487.5), "{profit}");
+        assert_eq!(carried(0.0), carried(0.003), "none is the fill as it was");
+        assert_eq!(carried(0.00397).0, 3);
+        assert_eq!(carried(0.00398).0, 1);
+        // Above every unit's return, nothing is carried.
+        assert_eq!(fill(&[one], &OPEN, tax, 0.05), None);
+        // A unit that returns exactly the least is kept: 10 less 8 is a quarter of 8.
+        let exact = item(1.0, &[(8.0, 2), (9.0, 1)], &[(10.0, 3, 1)]);
+        let units = |least| fill(std::slice::from_ref(&exact), &OPEN, 0.0, least).unwrap();
+        assert_eq!(units(0.25).shares[0].units, 2);
+        assert_eq!(units(0.0).shares[0].units, 3);
+        // An ask at no cost, as a contract's units are, returns anything (ADR 0035).
+        let given = item(1.0, &[(0.0, 2), (9.0, 1)], &[(10.0, 3, 1)]);
+        let filled = fill(&[given], &OPEN, 0.0, 5.0).unwrap();
+        assert_eq!((filled.shares[0].units, filled.profit), (2, 20.0));
+    }
+
+    #[test]
     fn nothing_to_carry_is_none() {
-        assert_eq!(fill(&[], &OPEN, 0.0), None);
+        assert_eq!(fill(&[], &OPEN, 0.0, 0.0), None);
         let too_big = item(10.0, &[(1.0, 1)], &[(9.0, 1, 1)]);
-        assert_eq!(fill(&[too_big], &cargo(5.0), 0.0), None);
+        assert_eq!(fill(&[too_big], &cargo(5.0), 0.0, 0.0), None);
     }
 
     fn random_case(rng: &mut StdRng) -> (Vec<Candidate>, Limits) {
@@ -651,10 +702,11 @@ pub(crate) mod tests {
         (candidates, limits)
     }
 
-    /// The most profit any number of each item makes, with every bid taken whatever its minimum. It
-    /// is the best possible only without minimums: under a collateral limit, leaving out a high bid
-    /// can make room for more units at a lower one.
-    fn exhaustive(candidates: &[Candidate], limits: &Limits, keep: f64) -> f64 {
+    /// The most profit any number of each item makes, with every bid taken whatever its minimum,
+    /// of the units that return at least `least` on their ask, worked out here by division and not
+    /// by the fill's test. It is the best possible only without minimums: under a collateral limit,
+    /// leaving out a high bid can make room for more units at a lower one.
+    fn exhaustive(candidates: &[Candidate], limits: &Limits, keep: f64, least: f64) -> f64 {
         let free: Vec<Vec<bool>> = candidates
             .iter()
             .map(|c| vec![true; c.bids.len()])
@@ -662,7 +714,11 @@ pub(crate) mod tests {
         let all: Vec<Vec<Segment>> = candidates
             .iter()
             .zip(&free)
-            .map(|(c, usable)| segments(c, usable, keep))
+            .map(|(c, usable)| {
+                let mut all = segments(c, usable, keep, 0.0);
+                all.retain(|it| (it.bid * keep - it.ask) / it.ask >= least);
+                all
+            })
             .collect();
         fn walk(
             item: usize,
@@ -695,11 +751,15 @@ pub(crate) mod tests {
     fn random_fills_keep_every_limit_and_are_compared_with_exhaustive_search() {
         let mut rng = StdRng::seed_from_u64(1);
         let (mut sum, mut best_sum, mut worst, mut exact, mut cases) = (0.0, 0.0, 1.0f64, 0, 0);
+        let mut held_back = 0;
         for _ in 0..4000 {
             let (candidates, limits) = random_case(&mut rng);
             let keep = 0.95;
-            let most = exhaustive(&candidates, &limits, keep);
-            let Some(fill) = fill(&candidates, &limits, 1.0 - keep) else {
+            // A least return per unit in half the cases (ADR 0035).
+            let least = [0.0, 0.0, 0.0, 0.1, 0.5, 1.0][rng.gen_range(0..6)];
+            let most = exhaustive(&candidates, &limits, keep, least);
+            held_back += usize::from(most < exhaustive(&candidates, &limits, keep, 0.0));
+            let Some(fill) = fill(&candidates, &limits, 1.0 - keep, least) else {
                 let minimums = candidates
                     .iter()
                     .flat_map(|c| &c.bids)
@@ -740,6 +800,12 @@ pub(crate) mod tests {
                         .unwrap();
                     assert!((bid.least()..=bid.units).contains(count), "{bid:?} {count}");
                 }
+                // Every unit carried returns at least the least on its own ask.
+                for part in &share.parts {
+                    let ask = candidate.asks[part.ask].price;
+                    let earns = (part.sold.price * keep - ask) / ask;
+                    assert!(earns >= least, "{earns} below {least} in {candidate:?}");
+                }
             }
             if candidates
                 .iter()
@@ -748,7 +814,7 @@ pub(crate) mod tests {
             {
                 assert!(fill.profit <= most + 1e-6, "better than possible");
                 let single = (0..candidates.len())
-                    .map(|index| exhaustive(&candidates[index..=index], &limits, keep))
+                    .map(|index| exhaustive(&candidates[index..=index], &limits, keep, least))
                     .fold(0.0, f64::max);
                 assert!(fill.profit >= single - 1e-6, "below the best single item");
                 cases += 1;
@@ -759,9 +825,11 @@ pub(crate) mod tests {
             }
         }
         println!(
-            "{cases} cases: {exact} exact, {:.4} of the best profit overall, {worst:.3} at worst",
+            "{cases} cases: {exact} exact, {:.4} of the best profit overall, {worst:.3} at worst, \
+             {held_back} where the least return held units back",
             sum / best_sum
         );
+        assert!(held_back > 300, "the least return is too easy: {held_back}");
         assert!(
             sum / best_sum > 0.95,
             "the gap has grown: {}",

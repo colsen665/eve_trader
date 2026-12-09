@@ -22,15 +22,25 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App) {
         .iter()
         .map(|&field| line(form, field, width))
         .collect();
-    lines.push(Line::default());
+    let notes = notes(form, width);
+    // An empty row sets the notes apart where it pushes none of them out: at 80x24 the eighteen
+    // filters leave room for a note and a mistake alone (ADR 0035).
+    if notes.len() < usize::from(inner.height).saturating_sub(lines.len()) {
+        lines.push(Line::default());
+    }
     let room = usize::from(inner.height).saturating_sub(lines.len());
     lines.extend(
-        notes(form, width)
+        notes
             .into_iter()
             .take(room)
             .map(|(text, style)| Line::styled(text, style)),
     );
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// How many columns are left beside a field for its hint or mistake.
+fn beside(width: usize) -> usize {
+    width.saturating_sub(2 + LABEL + VALUE + 1)
 }
 
 fn line(form: &Form, field: Field, width: usize) -> Line<'static> {
@@ -50,7 +60,7 @@ fn line(form: &Form, field: Field, width: usize) -> Line<'static> {
         _ => Style::new(),
     };
     let side = mistake.unwrap_or_else(|| hint(field).to_string());
-    let room = width.saturating_sub(2 + LABEL + VALUE + 1);
+    let room = beside(width);
     let side_style = match style == Style::new().red() {
         true => style,
         false => Style::new().dark_gray(),
@@ -62,8 +72,8 @@ fn line(form: &Form, field: Field, width: usize) -> Line<'static> {
     ])
 }
 
-/// What does not fit beside a field: the focused field's mistake in full, what belongs to no
-/// field, and how the form works.
+/// What does not fit beside a field: what belongs to no field, the focused field's mistake or hint
+/// in full where it is cut beside the field, and how the form works.
 fn notes(form: &Form, width: usize) -> Vec<Styled> {
     let red = Style::new().red();
     let grey = Style::new().dark_gray();
@@ -75,13 +85,12 @@ fn notes(form: &Form, width: usize) -> Vec<Styled> {
     if let Some(note) = &form.note {
         add(note, red);
     }
-    if let Some(mistake) = form.mistake(form.focus) {
-        add(&format!("{}: {mistake}", label(form.focus)), red);
-    } else {
-        add(
-            &format!("{}: {}", label(form.focus), hint(form.focus)),
-            grey,
-        );
+    let (side, style) = match form.mistake(form.focus) {
+        Some(mistake) => (mistake, red),
+        None => (hint(form.focus).to_string(), grey),
+    };
+    if width_of(&side) > beside(width) {
+        add(&format!("{}: {side}", label(form.focus)), style);
     }
     if form.kind == FormKind::Display {
         add("", grey);

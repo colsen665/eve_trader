@@ -99,7 +99,7 @@ fn first_row(app: &mut App) -> &mut Row {
 /// Every row of the details, joined.
 fn all_details(row: &Row, width: usize) -> String {
     use unicode_width::UnicodeWidthStr;
-    let lines = details::lines(row, width, NOW);
+    let lines = details::lines(row, width, NOW, 0.0);
     for (text, _) in &lines {
         assert!(text.width() <= width, "wider than {width}: {text}");
     }
@@ -183,6 +183,22 @@ fn the_settings_on_screen_are_those_of_the_deals() {
     has(
         &text(&app, 120, 40),
         "spread at most 20%, imbalance at least -50%",
+    );
+    has_not(&text(&app, 120, 40), "item ROI");
+    // The least return of each unit is named after the minimum return when it is set (ADR 0035).
+    let results = app.results.as_mut().unwrap();
+    results.settings.set(Field::MinItemRoi, Some("0.3"));
+    has(
+        &text(&app, 120, 40),
+        "60k m3, budget 2B, collateral 3B, min profit 5M, min ROI 7, min item ROI 0.3, accounting 4",
+    );
+    // At 80 columns the line is cut where it is longer, as it is for the others; alone it fits.
+    for field in [Field::Budget, Field::Collateral, Field::MinRoi] {
+        app.results.as_mut().unwrap().settings.set(field, None);
+    }
+    has(
+        &text(&app, 80, 24),
+        "60k m3, min profit 5M, min item ROI 0.3, accounting 4",
     );
 }
 
@@ -533,7 +549,7 @@ fn a_tax_that_is_not_the_usual_one_is_said() {
         let mut view = row(0);
         has_not(&all_details(&view, width), "ales tax");
         view.deal.own_tax = Some(OWN_TAX);
-        let lines: Vec<String> = details::lines(&view, width, NOW)
+        let lines: Vec<String> = details::lines(&view, width, NOW, 0.0)
             .into_iter()
             .map(|(text, _)| text)
             .collect();
@@ -748,7 +764,7 @@ fn the_details_say_how_many_items_were_rechecked_when_not_all() {
         let text = all_details(&view, 80);
         has(&text, partly);
         has(&text, "! T2: the buy orders in R2 are older");
-        let lines = details::lines(&view, 80, NOW);
+        let lines = details::lines(&view, 80, NOW, 0.0);
         let line = lines
             .iter()
             .find(|(text, _)| text.starts_with("1 of 2"))
@@ -870,10 +886,14 @@ fn the_filters_fit_with_their_hints_and_a_mistake() {
     form.set_mistakes(Options::parse(&form_settings, &statics, true).unwrap_err());
     for (width, height) in SIZES {
         let shown = text(&app, width, height);
-        has(
-            &shown,
-            "To: there is no region or system 'A Place That Is Not There At All'",
-        );
+        // In full: under the form where it is cut beside the field, at 80 columns, and beside the
+        // field alone where it fits there, at 120.
+        let said = "there is no region or system 'A Place That Is Not There At All'";
+        has(&shown, said);
+        match width {
+            80 => has(&shown, &format!("To: {said}")),
+            _ => has_not(&shown, &format!("To: {said}")),
+        }
         has(&shown, "… Is Not There At All_");
     }
     app.form.as_mut().unwrap().note = Some("The saved settings are not used".to_string());
@@ -1591,7 +1611,7 @@ fn the_answers_have_the_colours_of_what_they_found() {
     let style = |state, start: &str| {
         let mut view = row(0);
         view.checked = Some(failed_after(state));
-        let lines = details::lines(&view, 120, NOW);
+        let lines = details::lines(&view, 120, NOW, 0.0);
         let found = lines.into_iter().find(|it| it.0.starts_with(start));
         found.unwrap().1
     };
@@ -1607,7 +1627,7 @@ fn the_answers_have_the_colours_of_what_they_found() {
 #[test]
 fn a_failed_recheck_of_a_deal_that_was_not_gone_looks_as_ever() {
     let mut view = row(0);
-    let before = details::lines(&view, 80, NOW);
+    let before = details::lines(&view, 80, NOW, 0.0);
     view.checked = Some(Checked {
         problems: vec!["Wheat: refused".to_string()],
         ..checked(State::Failed)
@@ -1622,7 +1642,7 @@ fn a_failed_recheck_of_a_deal_that_was_not_gone_looks_as_ever() {
         (String::new(), Style::new()),
     ];
     expected.extend(before);
-    assert_eq!(details::lines(&view, 80, NOW), expected);
+    assert_eq!(details::lines(&view, 80, NOW, 0.0), expected);
 }
 
 /// The first deal as it is listed, with the style of each of its cells.
@@ -2458,7 +2478,7 @@ fn the_name_prompt_shows_what_is_typed_over_the_form() {
         has(&shown, "Name: _");
         has(
             &shown,
-            "Saves the 17 fields of the filters as they are typed",
+            "Saves the 18 fields of the filters as they are typed",
         );
         has(&shown, "Filters: what is fetched and carried");
         for it in "Jita run".chars() {
@@ -2686,7 +2706,7 @@ fn the_extra_costs_on_screen_are_those_of_the_deals() {
 }
 
 #[test]
-fn the_seventeen_filters_fit_at_80_by_24_with_a_note_and_a_mistake() {
+fn the_eighteen_filters_fit_at_80_by_24_with_a_note_and_a_mistake() {
     let statics = world(&[(1, 0.9, 1)], &[]);
     let mut app = App::new(settings("60k"));
     let form = app.form.as_mut().unwrap();
@@ -2695,23 +2715,62 @@ fn the_seventeen_filters_fit_at_80_by_24_with_a_note_and_a_mistake() {
     form.note = Some("The saved settings are not used".to_string());
     let (rows, _) = screen(&app, 80, 24);
     let at = |part: &str| rows.iter().position(|row| row.contains(part));
-    // A border, the fields, an empty row, the note and the mistake in full, the border, the footer.
+    // A border, the fields, the note and the mistake in full with no empty row before them, the
+    // border, the footer (ADR 0035).
     let first = at("From ").unwrap();
     let last = at("Contract count").unwrap();
-    assert_eq!((first, last), (1, 17), "{rows:#?}");
-    assert_eq!(at("Structures"), Some(15));
-    assert_eq!(at("Contracts"), Some(16));
+    assert_eq!((first, last), (1, 18), "{rows:#?}");
+    assert_eq!(at("Min item ROI %"), Some(at("Min ROI %").unwrap() + 1));
+    assert_eq!(at("Structures"), Some(16));
+    assert_eq!(at("Contracts"), Some(17));
     assert_eq!(at("Extra cost"), Some(at("Collateral").unwrap() + 1));
     assert_eq!(at("Extra per jump"), Some(at("Collateral").unwrap() + 2));
     assert_eq!(at("The saved settings are not used"), Some(19));
-    assert_eq!(at("To: there is no region"), Some(20));
-    // Observed: the note and the mistake use the last two rows inside the border, so none is left
-    // under them; a third row of notes would be cut.
+    let said = "To: there is no region or system 'A Place That Is Not There At All'";
+    assert_eq!(at(said), Some(20), "{rows:#?}");
+    // The note and the mistake use the last two rows inside the border; a third row of notes would
+    // be cut.
     assert!(rows[21].starts_with('└'), "{rows:#?}");
     assert!(
-        rows[20..22].iter().all(|row| !row.contains("Tab")),
+        rows[19..22].iter().all(|row| !row.contains("Tab")),
         "{rows:#?}"
     );
+}
+
+#[test]
+fn a_refused_least_return_of_a_unit_is_shown_in_full_at_80_by_24_with_a_note() {
+    let statics = world(&[(1, 0.9, 1)], &[]);
+    for typed in ["0", "x", "-1", "1e3"] {
+        let mut app = App::new(settings("60k"));
+        let form = app.form.as_mut().unwrap();
+        let typed_settings = form_with(form, Field::MinItemRoi, typed);
+        form.set_mistakes(Options::parse(&typed_settings, &statics, true).unwrap_err());
+        form.note = Some("The saved settings are not used".to_string());
+        let (rows, _) = screen(&app, 80, 24);
+        let at = |part: &str| rows.iter().position(|row| row.contains(part));
+        assert_eq!(at("> Min item ROI %"), Some(14), "{rows:#?}");
+        assert_eq!(at("The saved settings are not used"), Some(19));
+        let said =
+            format!("Min item ROI %: '{typed}' is not a percentage above zero, such as 5 or 2.5");
+        assert_eq!(at(&said), Some(20), "{rows:#?}");
+        assert!(rows[21].starts_with('└'), "{rows:#?}");
+    }
+}
+
+#[test]
+fn the_hint_of_the_focused_field_is_not_said_twice_where_it_fits_beside_it() {
+    let mut app = App::new(settings("60k"));
+    let form = app.form.as_mut().unwrap();
+    form.focus = Field::MinItemRoi;
+    for (width, height) in SIZES {
+        let shown = text(&app, width, height);
+        has(&shown, "of each unit carried. Blank: none");
+        has_not(&shown, "Min item ROI %: of each unit carried");
+        // With room below the fields, an empty row sets the notes apart, as before (ADR 0035).
+        let (rows, _) = screen(&app, width, height);
+        let last = rows.iter().position(|row| row.contains("Contract count"));
+        assert!(rows[last.unwrap() + 1].trim_matches(['│', ' ']).is_empty());
+    }
 }
 
 #[test]
@@ -2725,7 +2784,7 @@ fn a_refused_contract_count_is_shown_in_full_at_80_by_24_with_a_note() {
         form.note = Some("The saved settings are not used".to_string());
         let (rows, _) = screen(&app, 80, 24);
         let at = |part: &str| rows.iter().position(|row| row.contains(part));
-        assert_eq!(at("Contract count"), Some(17), "{rows:#?}");
+        assert_eq!(at("Contract count"), Some(18), "{rows:#?}");
         assert_eq!(at("The saved settings are not used"), Some(19));
         let said = "Contract count: takes a whole number from 1 to 50,000, not '";
         assert_eq!(at(said), Some(20), "{rows:#?}");
@@ -2790,6 +2849,73 @@ fn a_contract_is_named_in_the_details_with_its_figures_and_its_two_volumes() {
 }
 
 #[test]
+fn a_contracts_volume_that_pays_names_the_minimums_when_a_least_return_is_set() {
+    let row = with_contract();
+    let (old, new) = (
+        "120.0 m3 pays its price and the minimum profit, 2,500.0 m3 in all",
+        "120.0 m3 pays its price and the minimums, 2,500.0 m3 in all",
+    );
+    for least in [false, true] {
+        let lines = details::lines(&row, 80, NOW, if least { 0.003 } else { 0.0 });
+        let text: Vec<String> = lines.into_iter().map(|(text, _)| text).collect();
+        let text = text.join("\n");
+        has(&text, if least { new } else { old });
+        has_not(&text, if least { old } else { new });
+    }
+    // The view takes it from the options that the rows were searched with.
+    for share in [0.0, 0.3] {
+        let mut view = app(1);
+        *first_row(&mut view) = with_contract();
+        view.results.as_mut().unwrap().options.params.min_item_roi = share;
+        let (screen, _) = screen(&view, 120, 70);
+        let screen = screen.join("\n");
+        let (shown, hidden) = match share > 0.0 {
+            true => (
+                "pays its price and the minimums,",
+                "and the minimum profit,",
+            ),
+            false => (
+                "pays its price and the minimum profit,",
+                "and the minimums,",
+            ),
+        };
+        has(&screen, shown);
+        has_not(&screen, hidden);
+    }
+    // A deal filled again under a least return to meet the minimum return holds its contracts to
+    // it, though none was asked for (ADR 0035).
+    let mut raised = with_contract();
+    raised.deal.min_item_roi = 0.0451;
+    let lines = details::lines(&raised, 80, NOW, 0.0);
+    let text: Vec<String> = lines.into_iter().map(|(text, _)| text).collect();
+    has(&text.join("\n"), new);
+}
+
+#[test]
+fn a_deal_filled_again_says_the_least_return_it_was_found_with() {
+    let said = "Min item ROI raised to 4.51% to meet min ROI";
+    let text = |found_with: f64, least: f64| {
+        let mut row = with_contract();
+        row.deal.min_item_roi = found_with;
+        let lines = details::lines(&row, 80, NOW, least);
+        let rows: Vec<String> = lines.into_iter().map(|(text, _)| text).collect();
+        rows.join("\n")
+    };
+    has(&text(0.0451, 0.0), said);
+    has(&text(0.0451, 0.04), said);
+    // Found with the option's own, or with none, it says nothing of it.
+    has_not(&text(0.0451, 0.0451), "raised");
+    has_not(&text(0.0, 0.0), "raised");
+    has_not(&text(0.04, 0.04), "raised");
+    // On the screen, from the options the rows were searched with.
+    let mut view = app(1);
+    first_row(&mut view).deal.min_item_roi = 0.0451;
+    view.results.as_mut().unwrap().options.params.min_item_roi = 0.04;
+    let (screen, _) = screen(&view, 120, 40);
+    has(&screen.join("\n"), said);
+}
+
+#[test]
 fn a_contracts_items_are_listed_in_order_in_two_colours_and_dimmed() {
     use ratatui::style::Color;
     let row = with_contract();
@@ -2801,7 +2927,7 @@ fn a_contracts_items_are_listed_in_order_in_two_colours_and_dimmed() {
         "Alpha Blueprint (blueprint copy)",
     ];
     for width in [120, 40] {
-        let lines = details::lines(&row, width, NOW);
+        let lines = details::lines(&row, width, NOW, 0.0);
         let found = colours_of(&lines, &names);
         // In the order of the contract, whether with their figures or those on the row below.
         let places: Vec<usize> = found.iter().map(|(at, _)| *at).collect();
@@ -2901,7 +3027,7 @@ fn a_ship_and_a_rig_taken_as_fitted_say_so_in_the_terminal_the_page_and_at_80_co
 #[test]
 fn a_contracts_items_are_on_one_row_when_they_fit_exactly_and_under_their_names_when_not() {
     let row = with_contract();
-    let lines = details::lines(&row, 200, NOW);
+    let lines = details::lines(&row, 200, NOW, 0.0);
     let head = lines
         .iter()
         .find(|(text, _)| text.starts_with("item ") && text.contains("carried"));
@@ -2909,12 +3035,12 @@ fn a_contracts_items_are_on_one_row_when_they_fit_exactly_and_under_their_names_
     let fits = head.chars().count();
     // Exactly as wide as the table: every item is one row, and one column less puts each name on
     // rows of its own, with its figures below, indented under the title.
-    let together = details::lines(&row, fits, NOW);
+    let together = details::lines(&row, fits, NOW, 0.0);
     let alpha = together
         .iter()
         .find(|(text, _)| text.starts_with("Alpha Module"));
     assert!(alpha.is_some_and(|(text, _)| text.contains("needed")));
-    let apart = details::lines(&row, fits - 1, NOW);
+    let apart = details::lines(&row, fits - 1, NOW, 0.0);
     assert!(apart.iter().any(|(text, _)| text == "Alpha Module"));
     let title = apart
         .iter()
@@ -2924,7 +3050,7 @@ fn a_contracts_items_are_on_one_row_when_they_fit_exactly_and_under_their_names_
         "{apart:?}"
     );
     // A name longer than the width goes on over rows indented by 4.
-    let narrow = details::lines(&row, 24, NOW);
+    let narrow = details::lines(&row, 24, NOW, 0.0);
     let at = narrow
         .iter()
         .position(|(text, _)| text.starts_with("Alpha Blueprint"));
@@ -2989,7 +3115,7 @@ fn a_deal_of_contracts_alone_is_a_deal_with_its_items_found_by_their_names() {
 fn a_contracts_text_from_esi_is_made_printable_in_the_details() {
     let mut row = with_contract();
     row.deal.lots[0].title = Some("A\u{1b}[2Jb\nc".to_string());
-    let lines = details::lines(&row, 120, NOW);
+    let lines = details::lines(&row, 120, NOW, 0.0);
     for (text, _) in &lines {
         assert!(!text.chars().any(char::is_control), "{text:?}");
     }
@@ -3180,7 +3306,7 @@ fn a_contract_only_deal_has_one_empty_row_before_its_first_contract() {
     let mut row = with_contract();
     row.deal.lines.clear();
     row.items.clear();
-    let lines = details::lines(&row, 120, NOW);
+    let lines = details::lines(&row, 120, NOW, 0.0);
     let at = lines
         .iter()
         .position(|(text, _)| text.starts_with("Contract 7654321"))

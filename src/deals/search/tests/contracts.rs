@@ -115,6 +115,44 @@ fn sold(bids: &[Sold]) -> Vec<(i64, u64)> {
 }
 
 #[test]
+fn a_contract_is_held_to_the_least_return_as_a_whole_and_the_market_units_each() {
+    // The contract's 10 units sell for 200 and it costs 100: it returns 100% as a whole. The market
+    // units cost 15 and sell for 20: each returns 33%.
+    let buys = vec![order(1, 1, 4, 20.0, 20)];
+    let sells = vec![order(2, 1, 1, 15.0, 10)];
+    let lots = vec![contract(7, 1, 100.0, vec![given(1, 10)])];
+    let setup = with(world(&[]), sells, buys, lots);
+    let found = |least: f64| {
+        let params = Params {
+            min_item_roi: least,
+            ..params()
+        };
+        search(&setup, &params)
+    };
+    // Each row's market lines, as a type and its units, and the contracts it buys.
+    type Shown = (Vec<(i32, u64)>, Vec<i64>);
+    let shown = |deals: &[Deal]| -> Vec<Shown> {
+        let row = |deal: &Deal| {
+            let lines = deal.lines.iter().map(|l| (l.type_id, l.units)).collect();
+            (lines, deal.lots.iter().map(|lot| lot.contract_id).collect())
+        };
+        deals.iter().map(row).collect()
+    };
+    assert_eq!(shown(&found(0.0)), [(vec![(1, 10)], vec![7])]);
+    // At 50% the contract goes and the market units do not.
+    let half = found(0.5);
+    assert_eq!(shown(&half), [(vec![], vec![7])]);
+    // It pays 150 with 8 units: its price and the least return on it.
+    assert_eq!(carried(&half[0].lots[0]), [(1, 10, 8)]);
+    assert_eq!(half[0].lots[0].viable, 8.0);
+    // At exactly 100% it still goes, and above it nothing does.
+    assert_eq!(shown(&found(1.0)), [(vec![], vec![7])]);
+    assert!(found(1.01).is_empty());
+    // Without a least return, 5 units pay its price.
+    assert_eq!(carried(&found(0.0)[0].lots[0]), [(1, 10, 5)]);
+}
+
+#[test]
 fn a_contract_whose_items_sell_above_its_price_is_found_whole() {
     let buys = vec![order(1, 1, 4, 20.0, 10)];
     let found = |price| {
@@ -397,6 +435,7 @@ fn a_contract_and_another_place_with_the_same_bids_are_the_same_haul() {
         sale: 200.0,
         profit,
         extra: Extra::default(),
+        min_item_roi: 0.0,
         volume: 10.0,
         lines: Vec::new(),
         lots: vec![Lot {
@@ -956,6 +995,8 @@ fn rows(deals: &[Deal]) -> Vec<(Spot, Spot, u64, Vec<i64>)> {
 fn the_bound_of_every_pair_holds_with_contracts_and_pruning_changes_nothing() {
     let mut rng = StdRng::seed_from_u64(31);
     let (mut checked, mut with_lots, mut mixed, mut lost, mut repackaged) = (0, 0, 0, 0, 0);
+    // Contracts bought with a least return of a unit.
+    let mut held = 0;
     for round in 0..500 {
         let stations = rng.gen_range(1..=3);
         let (statics, systems) = random_world_of(&mut rng, stations);
@@ -999,6 +1040,12 @@ fn the_bound_of_every_pair_holds_with_contracts_and_pruning_changes_nothing() {
                     with_lots += usize::from(!deal.lots.is_empty());
                     mixed += usize::from(!deal.lots.is_empty() && !deal.lines.is_empty());
                     let items = || deal.lots.iter().flat_map(|lot| &lot.items);
+                    // Each contract returns the least return of a unit as a whole (ADR 0035).
+                    for lot in &deal.lots {
+                        let earns = lot.profit / lot.price;
+                        assert!(earns >= params.min_item_roi, "round {round}: {lot:?}");
+                        held += usize::from(params.min_item_roi > 0.0);
+                    }
                     lost += items().filter(|it| it.left == Some(Left::RigLost)).count();
                     repackaged += items().filter(|it| it.assembled > 0).count();
                     let bound = bounds.get(&(pair.source, pair.system));
@@ -1028,8 +1075,90 @@ fn the_bound_of_every_pair_holds_with_contracts_and_pruning_changes_nothing() {
             );
         }
     }
-    println!("{checked} deals, {with_lots} with contracts, {mixed} of them with market goods");
+    println!(
+        "{checked} deals, {with_lots} with contracts, {mixed} of them with market goods, {held} \
+         contracts with a least return of a unit"
+    );
     assert!(with_lots > 300 && mixed > 100, "{with_lots} {mixed}");
+    assert!(held > 100, "{held}");
     // The assembled ships and the rigs taken as fitted are among them.
     assert!(lost > 3 && repackaged > 100, "{lost} {repackaged}");
+}
+
+#[test]
+fn a_deal_with_contracts_that_fails_the_minimum_return_is_filled_again_with_their_choice_in_each_fill()
+ {
+    // At no tax: contract 7 costs 1,000 and its 10 units of type 1 sell for 1,200, 20% as a
+    // whole; contract 8 costs 1,000 and its 10 of type 4 sell for 1,044.80, 4.48%. On the market,
+    // 400 units of type 2 return 4.5% and 100 of type 3 6%.
+    let sells = vec![order(1, 2, 1, 100.0, 400), order(2, 3, 1, 100.0, 100)];
+    let buys = vec![
+        order(11, 1, 4, 120.0, 10),
+        order(12, 2, 4, 104.5, 400),
+        order(13, 3, 4, 106.0, 100),
+        order(14, 4, 4, 104.48, 10),
+    ];
+    let lots = vec![
+        contract(7, 1, 1000.0, vec![given(1, 10)]),
+        contract(8, 1, 1000.0, vec![given(4, 10)]),
+    ];
+    let setup = with(world(&[]), sells, buys, lots);
+    let params = Params {
+        min_profit: 40.0,
+        min_roi: 0.07,
+        min_item_roi: 0.04,
+        ..params()
+    };
+    let deals = search(&setup, &params);
+    assert_eq!(deals.len(), 1);
+    let deal = &deals[0];
+    // At 4.51%, the lowest hundredth of a percent above type 2's 4.5%: contract 7 and type 3, 800
+    // on 11,000, 7.27%. Contract 8 is held to it as a whole, and left out, though with it the deal
+    // would still meet the minimum return: 844.80 on 12,000, 7.04%.
+    let lines: Vec<(i32, u64)> = deal.lines.iter().map(|l| (l.type_id, l.units)).collect();
+    assert_eq!(lines, [(3, 100)]);
+    let ids: Vec<i64> = deal.lots.iter().map(|lot| lot.contract_id).collect();
+    assert_eq!(ids, [7]);
+    assert_eq!((deal.profit, deal.cost), (800.0, 11_000.0));
+    assert_eq!(deal.min_item_roi, 4.51 / 100.0);
+    // Below 4.48%, contract 8 goes too: 2,644.80 on 52,000 at 4%, 5.09%, and the deal falls
+    // short.
+    let lifted = |least: f64| Params {
+        min_item_roi: least,
+        min_profit: f64::NEG_INFINITY,
+        min_roi: f64::NEG_INFINITY,
+        ..params
+    };
+    let spot = |system: i32| Spot {
+        system,
+        location: 60_000_000 + i64::from(system),
+    };
+    let low = between(
+        &setup.market(),
+        &Query::default(),
+        &lifted(0.04),
+        spot(1),
+        spot(4),
+    );
+    let low = low.unwrap();
+    let mut ids: Vec<i64> = low.lots.iter().map(|lot| lot.contract_id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, [7, 8]);
+    assert!((low.profit - 2644.8).abs() < 1e-6, "{}", low.profit);
+    assert_eq!(low.cost, 52_000.0);
+    // The deal listed is the fill under the least return it was found with, with no minimum
+    // return. The minimum profit stays, since the volume of a contract that pays counts it.
+    let found_with = Params {
+        min_item_roi: 0.0451,
+        min_roi: f64::NEG_INFINITY,
+        ..params
+    };
+    let again = between(
+        &setup.market(),
+        &Query::default(),
+        &found_with,
+        spot(1),
+        spot(4),
+    );
+    assert_eq!(again.as_ref(), Some(deal));
 }

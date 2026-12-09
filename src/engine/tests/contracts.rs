@@ -397,6 +397,39 @@ async fn the_report_lists_each_contract_with_its_volumes_and_items_and_prints_it
         flat.contains("1.0 m3 pay its price and the minimum profit"),
         "{text}"
     );
+    // With a least return per unit set, the volume is said to pay the minimums (ADR 0035).
+    let mut asked = options.clone();
+    asked.params.min_item_roi = 0.3;
+    let asked_text = crate::report::Report {
+        found: &found,
+        options: &asked,
+        books: &loaded.books,
+        statics: &engine.statics,
+        graph: &engine.graph,
+        names: &names,
+        now,
+    }
+    .text();
+    let asked_flat = asked_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        asked_flat.contains("1.0 m3 pay its price and the minimums, 1.0 m3 in all"),
+        "{asked_text}"
+    );
+    assert!(
+        !asked_flat.contains("and the minimum profit, 1.0"),
+        "{asked_text}"
+    );
+    // So it is of a deal filled again under one to meet the minimum return, with none asked for.
+    let mut raised = found.clone();
+    raised.deals[0].min_item_roi = 0.05;
+    let raised_text = report(&raised);
+    let raised_flat = raised_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for said in [
+        "1.0 m3 pay its price and the minimums, 1.0 m3 in all",
+        "min item ROI raised to 5% to meet min ROI",
+    ] {
+        assert!(raised_flat.contains(said), "{raised_text}");
+    }
     assert!(
         flat.contains("units item carried sells for m3 use"),
         "{text}"

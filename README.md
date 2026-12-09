@@ -209,8 +209,12 @@ the program opens the view. It needs a terminal of at least 80 columns and 24 ro
 
 The view starts with the filter form: the places, the three securities, the hold, the budget, the
 collateral, the extra cost of a haul and of each of its jumps, the most jumps, the minimum profit and
-return, the Accounting level, whether player structures take part, whether public contracts do,
-and how many contracts a scan asks the items of. Enter scans, and the list of
+return, the least return of each unit carried, the Accounting level, whether player structures take
+part, whether public contracts do, and how many contracts a scan asks the items of. Beside each
+field is what it takes or, in red, what is wrong with it; under the form are a note that belongs to
+no field and the focused field's hint or mistake where it is cut beside the field. At 80x24 the 18
+fields leave two rows for these, so the empty row above them is left out where it would push one
+out. Enter scans, and the list of
 hauls follows. The settings are kept for the next run, and options given on the command line go over
 them. From and To each take one place or several separated by commas, as `--from` and `--to` do; a
 list in another order counts as the same places.
@@ -222,12 +226,16 @@ and the profit and the return are net of the extra costs (see `--extra-cost`). T
 list have each item with the price to buy up to, the route, the tax where it is not the usual one,
 and the other stations the same cargo can be delivered to, each with its profit net of the extra
 cost of its own jumps. With an extra cost set, the details give the goods, the fixed extra, and the
-per-jump extra on lines of their own.
+per-jump extra on lines of their own. A haul filled again to meet `--min-roi` says the least return
+of each unit it was found with, as "Min item ROI raised to 4.51% to meet min ROI"; the report says
+the same.
 
 A haul that buys a contract (`--contracts`, ADR 0030) lists it in the details after the market
 goods, with its number, its price, its title, its issuer, and when it expires, then two volumes:
 what pays, the smallest volume of its items, taken in order of sale value per m³, whose sale after
-tax pays the price and the minimum profit, and the total of all its items. Then follow its items in
+tax pays the price and the minimum profit, and the least return of `--min-item-roi` on the price
+where it is set, or the one the haul was filled again under (the line then says "the minimums"),
+and the total of all its items. Then follow its items in
 that order, with the units in the contract and the units carried, what the carried ones sell for,
 and their volume. An item needed for the volume that pays is green, one carried beyond it is cyan,
 and one left at the source, for lack of room or because no buy order takes it, is dimmed, such as an
@@ -289,7 +297,7 @@ and `Esc` closes the form, or quits from the first one. In the help, the warning
 window, `Up`, `Down`, `j`, `k`, `PgUp`, and `PgDn` scroll, `c` sends the lines of the order window,
 and any other key closes it.
 
-In the filter form, `Ctrl-S` and `Ctrl-O` keep and load presets: the form's 17 fields, as they are
+In the filter form, `Ctrl-S` and `Ctrl-O` keep and load presets: the form's 18 fields, as they are
 typed with the empty ones too, under a name. The display form's fields are not part of a preset, and
 loading one leaves them as they are. `Ctrl-S` asks for a name, up to 40 characters, and saves; if a
 preset of that name is saved, it asks whether to overwrite it, `y` does and `n` or `Esc` keeps the
@@ -452,7 +460,8 @@ unverified.
 | `--extra-cost ISK` | A fixed cost of each haul, such as `2M`, for fuel, time, or a courier's fee: taken from its profit and added to the cost its return is of, but not to the budget, which limits the goods alone. 0 by default |
 | `--extra-cost-per-jump ISK` | A cost of each jump of a haul, source to destination, as the route security and structures settings count them, counted as `--extra-cost` is. A haul within one system adds nothing, and each other delivery place of a row is charged its own jumps. 0 by default |
 | `--min-profit ISK` | The least profit of a haul. `1M` by default, and `0` for none |
-| `--min-roi PERCENT` | The least profit in percent of the cost. None by default |
+| `--min-roi PERCENT` | The least profit in percent of the cost. A haul that falls short of it, and meets the minimum profit, is filled again under a higher least return of each unit, from `--min-item-roi` up to this, and listed under the lowest found that meets both (see *How hauls are found*). None by default (ADR 0035) |
+| `--min-item-roi PERCENT` | The least return of each unit carried: its sale after tax less its price, in percent of its price, as `--min-roi` takes it. A unit below it is left out of the hold while the item's units that return more can still go, so a line of a few thin units leaves a haul. A contract, whose units have no price of their own, is held to it as a whole: what it carries, sold after tax, less its price, over its price. None by default (ADR 0035) |
 | `--accounting LEVEL` | The Accounting skill, 0 to 5, for the sales tax. 0 by default |
 | `--skip-bids N` | Price each item as if its N best bids did not exist |
 | `--min-bids N` | The least buy orders within 10% of an item's best bid |
@@ -541,6 +550,26 @@ used.
 - A haul is one source station, one delivery station, and the mix of items that fills the hold within
   the limits: the hold's m³, the budget, the collateral, and the minimum profit and return. Volumes
   are packaged volumes.
+- With `--min-item-roi`, or *Min item ROI %* in the filter form, a unit that returns less, its sale
+  after tax less its price over its price, is not offered to the fill (ADR 0035). The sell orders
+  are taken cheapest first and the buy orders highest first, so the units of an item return less
+  and less, and those that are left out are its last. A contract is held to it as a whole. A
+  change of it searches what is in memory, as `--min-roi` does. A re-check (`r`) keeps it, or the
+  higher one the haul was found with (below), though it lifts the minimum profit and return, so the
+  haul it shows holds what the list did; the items of interest are scored with it.
+- With `--min-roi`, a haul whose hold, filled for the most profit, falls short of the minimum return
+  while it meets the minimum profit is filled again under a higher least return of each unit (ADR
+  0035): units of a thin margin add profit and pull the return down. The least returns tried are
+  between `--min-item-roi` (none when unset) and `--min-roi`, in whole hundredths of a percent: the
+  range is halved up to 8 times, upwards where the haul still falls short of the return and
+  downwards where it meets it, and the haul is listed under the lowest tried that meets both
+  minimums. With every unit returning `--min-roi`, a haul falls short of it only through an extra
+  cost, and a higher least return would take out units that return more than the haul, so none
+  above it is tried. The lowest found is the lowest there is, to within the last range, where a
+  higher least return never lowers the return or raises the profit, which a greedy fill does not
+  promise; a randomized test compares it with filling at every hundredth of a percent. It applies
+  to each other delivery place of a row, and contracts are held to it as a whole in each fill. A
+  pair filled again takes up to 10 fills instead of one.
 - The extra costs, `--extra-cost` and `--extra-cost-per-jump` times the haul's jumps, are taken from
   the profit after the hold is filled: they are the same for any cargo between two places, so they
   change no choice of goods, only the figures and the order of the list. The minimum profit and
@@ -602,6 +631,15 @@ used.
   source, since the ship's position is not known.
 - Only one pickup and one delivery: collecting from several stations on a route, and round trips, are
   not found.
+- `--min-item-roi` holds each unit to the bid it is sold into now: a bid that falls before the sale
+  is not foreseen, and the bid filters (`v`) guard against one that leaves. A contract's units have
+  no price of their own, so a contract can carry items that return less than the least, paid for
+  by the others.
+- A haul that falls short of `--min-roi` is filled again under one least return of each unit for
+  all its items (ADR 0035): it can leave out units that another mix would keep, and a hold with a
+  limit that binds could meet the minimum return with a least return above `--min-roi`, which is not
+  tried. The least return found is the lowest only where a higher one never lowers the haul's
+  return or raises its profit.
 - The extra costs are the same for every haul of a given length. They are not the hauler's real
   costs, which the program does not know: fuel, time, and risk differ by ship and by route, and the
   per-jump cost is not charged for the way back.

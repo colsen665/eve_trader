@@ -105,6 +105,10 @@ pub struct Params {
     pub min_profit: f64,
     /// As a share, 0.05 for 5%.
     pub min_roi: f64,
+    /// The least return of each unit carried, as a share: its sale after tax less its price, over
+    /// its price. A contract is held to it as a whole (ADR 0035). 0 for none, since every unit the
+    /// fill takes earns something.
+    pub min_item_roi: f64,
     pub sort: SortKey,
     /// How many deals to find.
     pub depth: usize,
@@ -165,7 +169,8 @@ pub struct Lot {
     /// Of the carried items, in m³.
     pub volume: f64,
     /// What pays: the smallest volume, taking the carried units in order of sale value per m³,
-    /// whose sale after tax pays the price and the minimum profit.
+    /// whose sale after tax pays the price, the minimum profit, and the least return of a unit
+    /// (ADR 0035).
     pub viable: f64,
     /// Of every item, by the static data; ESI's figure for the contract where an item's volume is
     /// not known (ADR 0030).
@@ -303,6 +308,10 @@ pub struct Deal {
     pub profit: f64,
     /// What the extra cost was figured from.
     pub extra: Extra,
+    /// The least return of each unit carried that the deal was filled under, as a share (ADR
+    /// 0035): `--min-item-roi`, or a higher one where the deal was filled again to meet
+    /// `--min-roi`. A re-check fills under it, so that it holds the cargo the list found.
+    pub min_item_roi: f64,
     pub volume: f64,
     /// The most profitable item first.
     pub lines: Vec<Line>,
@@ -386,6 +395,12 @@ impl Deal {
             SortKey::ProfitPerM3 => self.per_m3(),
         }
     }
+}
+
+/// Whether `sale`, after tax, returns at least `least` on `cost`: (sale − cost) / cost, as a
+/// share. A cost of 0, as a contract's units have in the fill, returns anything (ADR 0035).
+pub fn returns(sale: f64, cost: f64, least: f64) -> bool {
+    sale - cost >= cost * least
 }
 
 /// A haul within one system counts as one jump.

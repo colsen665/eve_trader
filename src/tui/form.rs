@@ -188,6 +188,7 @@ pub fn label(field: Field) -> &'static str {
         Field::MaxJumps => "Max jumps",
         Field::MinProfit => "Min profit",
         Field::MinRoi => "Min ROI %",
+        Field::MinItemRoi => "Min item ROI %",
         Field::Accounting => "Accounting",
         Field::Structures => "Structures",
         Field::Contracts => "Contracts",
@@ -219,6 +220,7 @@ pub fn hint(field: Field) -> &'static str {
         Field::MaxJumps => "a whole number. Blank: no limit",
         Field::MinProfit => "of a deal, 0 for none. Blank: 1M",
         Field::MinRoi => "in percent of the cost. Blank: none",
+        Field::MinItemRoi => "of each unit carried. Blank: none",
         Field::Accounting => "the skill, 0 to 5. Blank: 0",
         Field::Structures => "space toggles. Docking is not checked",
         Field::Contracts => "space toggles. More requests per scan",
@@ -360,6 +362,62 @@ mod tests {
     }
 
     #[test]
+    fn the_least_return_of_a_unit_follows_min_roi_on_the_filters_form_and_is_in_a_preset() {
+        let fields = FormKind::Filters.fields();
+        let at = |field| fields.iter().position(|it| *it == field).unwrap();
+        assert_eq!(at(Field::MinItemRoi), at(Field::MinRoi) + 1);
+        assert!(!FormKind::Display.fields().contains(&Field::MinItemRoi));
+        assert_eq!(label(Field::MinItemRoi), "Min item ROI %");
+        let hint = hint(Field::MinItemRoi);
+        assert!(!hint.is_empty() && hint.len() < 80 - 2 - 16 - 22, "{hint}");
+        let mut form = Form::new(FormKind::Filters, &Settings::default());
+        assert_eq!(form.text(Field::MinItemRoi), "", "blank is none");
+        type_into(&mut form, Field::MinItemRoi, "0.3");
+        let settings = form.settings(&Settings::default());
+        assert_eq!(settings.get(Field::MinItemRoi), Some("0.3"));
+        assert_eq!(
+            Form::new(FormKind::Filters, &settings).text(Field::MinItemRoi),
+            "0.3"
+        );
+        let preset = form.preset("p");
+        assert_eq!(
+            preset.value(Field::MinItemRoi),
+            Some(&Value::Text("0.3".into()))
+        );
+        let mut other = Form::new(FormKind::Filters, &Settings::default());
+        other.load(&preset);
+        assert_eq!(other.text(Field::MinItemRoi), "0.3");
+        // A preset from before the field leaves what the form holds.
+        let older = Preset::new("old", [(Field::Cargo, Value::Text("1k".into()))]);
+        other.load(&older);
+        assert_eq!(other.text(Field::MinItemRoi), "0.3", "kept");
+        // A refused value shows at its field, worded as for --min-roi.
+        type_into(&mut other, Field::MinItemRoi, "0");
+        let statics = world(&[(1, 0.9, 1)], &[]);
+        let said = Options::parse(&other.settings(&Settings::default()), &statics, false);
+        other.set_mistakes(said.unwrap_err());
+        assert_eq!(other.focus, Field::MinItemRoi);
+        let mistake = other.mistake(Field::MinItemRoi).unwrap();
+        assert_eq!(
+            mistake,
+            "'0' is not a percentage above zero, such as 5 or 2.5"
+        );
+        for (field, typed) in [
+            (Field::MinRoi, "1X"),
+            (Field::MinRoi, "5k"),
+            (Field::MinItemRoi, "5k"),
+        ] {
+            type_into(&mut other, field, typed);
+            let said = Options::parse(&other.settings(&Settings::default()), &statics, false);
+            other.set_mistakes(said.unwrap_err());
+            assert_eq!(
+                other.mistake(field).unwrap(),
+                format!("'{typed}' is not a percentage above zero, such as 5 or 2.5")
+            );
+        }
+    }
+
+    #[test]
     fn the_npc_flag_is_on_the_display_form_and_space_toggles_it() {
         assert!(
             FormKind::Display
@@ -407,7 +465,7 @@ mod tests {
             .into_iter()
             .filter(|field| preset.value(*field).is_some())
             .collect();
-        assert_eq!(kept.len(), 17);
+        assert_eq!(kept.len(), 18);
         assert!(
             kept.iter()
                 .all(|field| FormKind::Filters.fields().contains(field))

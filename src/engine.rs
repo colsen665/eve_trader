@@ -520,9 +520,10 @@ impl Engine {
     }
 
     /// What each item earns alone in the hold, on its best pairs by profit per jump, in the books
-    /// that were fetched in full (ADR 0015). The minimums are not applied, since an item below them
-    /// can still be part of a cargo that meets them, but a pair that earns less than its extra cost
-    /// does not score (ADR 0034). Everything else is as `params` say.
+    /// that were fetched in full (ADR 0015). The minimums of a deal are not applied, since an item
+    /// below them can still be part of a cargo that meets them, but a pair that earns less than its
+    /// extra cost does not score (ADR 0034). The least return of each unit is, since a unit below
+    /// it is part of no cargo (ADR 0035). Everything else is as `params` say.
     pub fn score(&self, loaded: &Loaded, params: &Params, now: i64) -> Scored {
         let params = Params {
             sort: SortKey::ProfitPerJump,
@@ -981,7 +982,8 @@ impl Engine {
     }
 
     /// Fetches the items of `deal` again, replaces their orders in `loaded`, and fills the haul
-    /// between the same two places again. `on` gets how many listings are in.
+    /// between the same two places again, under the least return of each unit that `deal` was
+    /// found with. `on` gets how many listings are in.
     pub async fn recheck(
         self: &Arc<Self>,
         loaded: &Arc<RwLock<Loaded>>,
@@ -1007,7 +1009,14 @@ impl Engine {
         let (fetched, contracts) = watch.run(fetch).await?;
 
         let (engine, loaded) = (self.clone(), loaded.clone());
-        let (params, from, to) = (*params, deal.from, deal.to);
+        // Filled under the least return of each unit that the deal was found with, which can be
+        // above the option's where it was filled again to meet the minimum return (ADR 0035), so
+        // that the haul re-checked holds the cargo the list found.
+        let params = Params {
+            min_item_roi: deal.min_item_roi,
+            ..*params
+        };
+        let (from, to) = (deal.from, deal.to);
         let rechecked = blocking(move || {
             let mut problems = Vec::new();
             let mut replaced = false;
@@ -1086,8 +1095,11 @@ impl Engine {
     }
 }
 
-/// `params` with no minimums at all, so that a haul whose profit, net of its extra cost (ADR
-/// 0034), is below 0 is still found, and can be told as below the minimums rather than gone.
+/// `params` with no minimums of a deal, so that a haul whose profit, net of its extra cost (ADR
+/// 0034), is below 0 is still found, and can be told as below the minimums rather than gone. The
+/// least return of each unit stays (ADR 0035): it decides what is carried, as the bid filters do,
+/// so the haul re-checked holds what the list would. Without a minimum return, the deal is not
+/// filled again under a higher one: a re-check sets it to the deal's own beforehand.
 fn without_minimums(params: Params) -> Params {
     Params {
         min_profit: f64::NEG_INFINITY,

@@ -119,6 +119,7 @@ mod tests {
             (Field::ExtraCostPerJump, "150k"),
             (Field::MinProfit, "0"),
             (Field::MinRoi, "5%"),
+            (Field::MinItemRoi, "0.3"),
             (Field::Sort, "roi"),
             (Field::Accounting, "5"),
             (Field::MinVolume, "100"),

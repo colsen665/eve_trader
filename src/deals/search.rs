@@ -6,7 +6,9 @@ use super::fill::{Ask, Bid, Candidate, Fill, Part, Share, Sold, fill};
 use super::flags::{Flags, NEW_SECONDS, is_far_above};
 use super::steady::{Asks, LOWEST_NEAR, steady};
 use super::tax::{StationTax, Taxes};
-use super::{Deal, Left, Limits, Line, Lot, LotItem, Other, Params, SortKey, Spot, per_jump};
+use super::{
+    Deal, Left, Limits, Line, Lot, LotItem, Other, Params, SortKey, Spot, per_jump, returns,
+};
 use crate::esi::contracts::ContractItem;
 use crate::esi::markets::{FIRST_STRUCTURE_ID, MarketOrder, Side};
 use crate::graph::{Graph, UNREACHABLE};
@@ -321,7 +323,7 @@ pub fn alone(
             for (source, offer) in offers {
                 let distances = &distances[&index.sources[source].number];
                 let mut sums: HashMap<usize, Sum> = HashMap::new();
-                index.add(&mut sums, offer, distances, &params.limits);
+                index.add(&mut sums, offer, distances, params);
                 pairs.extend(sums.into_iter().filter_map(|(system, sum)| {
                     bounded(sum, source, system, distances[system], params)
                 }));
@@ -751,7 +753,7 @@ impl<'a> Index<'a> {
                         .distances(&[source.number], query.route_security, limit);
                 let mut sums: HashMap<usize, Sum> = HashMap::new();
                 for offer in &source.offers {
-                    self.add(&mut sums, offer, &distances, &params.limits);
+                    self.add(&mut sums, offer, &distances, params);
                 }
                 self.add_lots(&mut sums, source, &distances, params);
                 sums.into_iter().filter_map(move |(system, sum)| {
@@ -761,14 +763,18 @@ impl<'a> Index<'a> {
             .collect()
     }
 
-    /// Adds what an offer can earn in each delivery system that it reaches to `sums`.
+    /// Adds what an offer can earn in each delivery system that it reaches to `sums`. A system
+    /// where its cheapest unit, sold at the best bid after the lowest tax there, returns less than
+    /// the least return of a unit adds nothing, since no unit of the offer can do better there
+    /// (ADR 0035).
     fn add(
         &self,
         sums: &mut HashMap<usize, Sum>,
         offer: &Offer,
         distances: &[u16],
-        limits: &Limits,
+        params: &Params,
     ) {
+        let limits = &params.limits;
         let kind = &self.kinds[offer.kind];
         for &Wanted {
             system,
@@ -778,7 +784,7 @@ impl<'a> Index<'a> {
         } in &kind.wanted
         {
             let margin = net - offer.ask;
-            if margin <= 0.0 {
+            if margin <= 0.0 || !returns(net, offer.ask, params.min_item_roi) {
                 break;
             }
             if distances[system] == UNREACHABLE {
@@ -983,15 +989,9 @@ impl<'a> Index<'a> {
             .filter(move |order| !hide || !order_flags(order, average, now).any())
     }
 
-    /// The deal at one place of a pair's delivery system.
-    ///
-    /// The hold is filled with market goods alone, and then with contracts (ADR 0030): each of
-    /// `lots` is tried by itself, and those that raise the profit are tried again in order of how
-    /// much, each taken when the profit with it and those already taken is higher still. A
-    /// contract's items are asks at no cost beside the market's, so they share the bids and the
-    /// hold with market goods of their type in one fill, and are sold first. Every contract taken
-    /// has to pay its price and the minimum profit from what is carried of it, and once the deal
-    /// meets the minimum profit and return, a contract that would take it below them is not taken.
+    /// The deal at one place of a pair's delivery system, when it meets the minimums: the fill
+    /// under the least return of each unit, and where that fails the minimum return alone, the fill
+    /// under the lowest higher one found that meets them all ([`retried`], ADR 0035).
     fn deal(
         &self,
         market: &Market,
@@ -1001,9 +1001,29 @@ impl<'a> Index<'a> {
         lots: &[usize],
         place: i64,
     ) -> Option<Deal> {
+        let books = self.books(market, params, pair, items, place);
+        let at = |least: f64| {
+            let params = Params {
+                min_item_roi: least,
+                ..*params
+            };
+            self.filled(market, &params, pair, &books, lots, place)
+        };
+        retried(params, at)
+    }
+
+    /// The orders of each item at both ends of a deal to `place`.
+    fn books<'b>(
+        &'b self,
+        market: &Market,
+        params: &Params,
+        pair: &Pair,
+        items: &'b [Item],
+        place: i64,
+    ) -> Vec<Book<'b>> {
         let to_region = market.graph.region(pair.system as usize);
         let tax = self.taxes.at(place);
-        let books: Vec<Book> = items
+        items
             .iter()
             .map(|item| {
                 let kind = &self.kinds[item.kind];
@@ -1023,14 +1043,36 @@ impl<'a> Index<'a> {
                     given: Vec::new(),
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    /// The deal at one place of a pair's delivery system from `books`, whether or not it meets the
+    /// minimums.
+    ///
+    /// The hold is filled with market goods alone, and then with contracts (ADR 0030): each of
+    /// `lots` is tried by itself, and those that raise the profit are tried again in order of how
+    /// much, each taken when the profit with it and those already taken is higher still. A
+    /// contract's items are asks at no cost beside the market's, so they share the bids and the
+    /// hold with market goods of their type in one fill, and are sold first. Every contract taken
+    /// has to pay its price, the minimum profit, and the least return of a unit (ADR 0035) from
+    /// what is carried of it, and once the deal meets the minimum profit and return, a contract
+    /// that would take it below them is not taken.
+    fn filled(
+        &self,
+        market: &Market,
+        params: &Params,
+        pair: &Pair,
+        books: &[Book],
+        lots: &[usize],
+        place: i64,
+    ) -> Option<Deal> {
+        let tax = self.taxes.at(place);
         let build = |held: Held| self.assemble(market, params, pair, place, held);
         let meets = |deal: &Option<Deal>| deal.as_ref().is_some_and(|it| it.meets_minimums(params));
+        let held = |chosen: &[usize]| self.hold(books.to_vec(), chosen, params, tax);
         if lots.is_empty() {
-            let deal = self.hold(books, &[], params, tax).and_then(build);
-            return deal.filter(|deal| deal.meets_minimums(params));
+            return held(&[]).and_then(build);
         }
-        let held = |chosen: &[usize]| self.hold(books.clone(), chosen, params, tax);
         let market_goods = held(&[]);
         let alone = market_goods.as_ref().map_or(0.0, |held| held.profit);
         let mut gains: Vec<(f64, usize)> = lots
@@ -1065,16 +1107,15 @@ impl<'a> Index<'a> {
         // Where the contracts taken by profit end below the minimums, those that keep them met are
         // taken instead, down to the market goods alone.
         let best = greedy(false);
-        let best = match meets(&best) {
+        match meets(&best) {
             true => best,
             false => greedy(true),
-        };
-        best.filter(|deal| deal.meets_minimums(params))
+        }
     }
 
     /// The hold filled from `books` with the contracts `chosen` bought. `None` when nothing pays,
-    /// when they cost more than the budget, or when one of them does not pay its price and the
-    /// minimum profit from what is carried of it.
+    /// when they cost more than the budget, or when one of them does not pay as [`pays`] has it
+    /// from what is carried of it.
     fn hold<'b>(
         &self,
         mut books: Vec<Book<'b>>,
@@ -1263,6 +1304,7 @@ impl<'a> Index<'a> {
             profit: total(|line| line.profit) + of_lots(|lot| lot.profit)
                 - params.extra.of(pair.jumps),
             extra: params.extra,
+            min_item_roi: params.min_item_roi,
             volume: total(|line| line.volume) + of_lots(|lot| lot.volume),
             as_of: lines_taken.chain(lots_taken).chain(listed).min(),
             flags: lines
@@ -1338,7 +1380,7 @@ impl<'a> Index<'a> {
                 .then(one.left.cmp(&other.left))
         });
         let mut items: Vec<LotItem> = items.into_iter().map(|(_, item)| item).collect();
-        let viable = needed(&mut items, lot.price + params.min_profit.max(0.0), keep);
+        let viable = needed(&mut items, least_sale(lot.price, params), keep);
         let sale: f64 = items.iter().map(|item| item.sale).sum();
         let volume = |item: &LotItem, units: u64| units as f64 * item.volume.unwrap_or(0.0);
         let known = items.iter().all(|item| item.volume.is_some());
@@ -1367,6 +1409,69 @@ impl<'a> Index<'a> {
             items,
         }
     }
+}
+
+/// The most times the range of least returns of each unit tried for a deal that fails the minimum
+/// return is halved (ADR 0035).
+const HALVINGS: usize = 8;
+
+/// The deal of `at`, the fill under a least return of each unit, that meets the minimums: the one
+/// under `--min-item-roi` where it does, and otherwise the one under the lowest higher least return
+/// found whose deal does (ADR 0035). `None` where none is found.
+///
+/// Only a deal that fails the minimum return and meets the minimum profit is filled again: a higher
+/// least return leaves fewer units, which raises the return and lowers the profit. So the lowest
+/// least return whose deal meets the minimum return is sought, between `--min-item-roi` and
+/// `--min-roi`, and its deal is kept where it meets the minimum profit too. At `--min-roi` every
+/// unit returns at least that, so the deal does unless an extra cost (ADR 0034) takes it below;
+/// then a higher one would only take out units that return more than the deal, which lowers its
+/// return again, and the pair has no deal. The range is halved, at most [`HALVINGS`] times,
+/// upwards where the deal falls short of the minimum return and downwards where it meets it or
+/// carries nothing. Of the deals filled, the one under the lowest least return that meets every
+/// minimum is kept. That is the lowest there is, to within the last range, where a higher least
+/// return never lowers the return or raises the profit; a greedy fill (ADR 0013) under a limit
+/// that the units left out made room in does not promise it.
+///
+/// The least returns tried are whole hundredths of a percent, `--min-roi` rounded up, so that the
+/// one a deal was found with is shown exactly and gives the same deal as `--min-item-roi`.
+fn retried(params: &Params, at: impl Fn(f64) -> Option<Deal>) -> Option<Deal> {
+    let first = at(params.min_item_roi)?;
+    if first.meets_minimums(params) {
+        return Some(first);
+    }
+    let returns = |deal: &Deal| deal.roi() >= params.min_roi;
+    if params.min_roi <= 0.0 || returns(&first) || first.profit < params.min_profit {
+        return None;
+    }
+    // In hundredths of a percent; the lower end need not be whole. The upper one is kept from
+    // rounding up past a whole one by a hair.
+    let mut low = params.min_item_roi * 1e4;
+    let mut high = (params.min_roi * 1e4 - 1e-6).ceil();
+    if high <= low {
+        return None;
+    }
+    let top = at(hundredths(high)).filter(returns)?;
+    let mut found = top.meets_minimums(params).then_some(top);
+    for _ in 0..HALVINGS {
+        let middle = ((low + high) / 2.0).floor();
+        if middle <= low {
+            break;
+        }
+        match at(hundredths(middle)) {
+            Some(deal) if !returns(&deal) => low = middle,
+            deal => {
+                high = middle;
+                found = deal.filter(|deal| deal.meets_minimums(params)).or(found);
+            }
+        }
+    }
+    found
+}
+
+/// A least return of `count` hundredths of a percent, as a share, read as `--min-item-roi` reads
+/// one: 547 is 5.47 / 100.
+fn hundredths(count: f64) -> f64 {
+    count / 100.0 / 100.0
 }
 
 /// The sum of amounts, which is 0 and not -0 for none: `Sum` for `f64` starts at -0.0, which
@@ -1526,7 +1631,7 @@ fn fill_books<'a>(
                 items.push((index, bids));
             }
         }
-        let filled = fill(&candidates, limits, tax)?;
+        let filled = fill(&candidates, limits, tax, params.min_item_roi)?;
         let mut changed = false;
         if params.bids.is_active() {
             for (share, (index, offered)) in filled.shares.iter().zip(&items) {
@@ -1575,9 +1680,17 @@ fn unusable(bids: &[&MarketOrder], offered: &[&MarketOrder], share: &Share) -> H
 }
 
 /// Whether a contract's items, selling for `sale` after tax, pay its price and the minimum profit,
-/// and earn something (ADR 0030).
+/// earn something (ADR 0030), and return the least return of a unit on its price, as a whole (ADR
+/// 0035).
 fn pays(sale: f64, price: f64, params: &Params) -> bool {
-    sale > price && sale >= price + params.min_profit.max(0.0)
+    sale > price
+        && sale >= price + params.min_profit.max(0.0)
+        && returns(sale, price, params.min_item_roi)
+}
+
+/// What a contract's items have to sell for after tax to pay it, as [`pays`] has it.
+fn least_sale(price: f64, params: &Params) -> f64 {
+    price + params.min_profit.max(0.0).max(price * params.min_item_roi)
 }
 
 /// Bids above this, before tax is paid on them, are looked at where goods cost `ask`. A bid filter

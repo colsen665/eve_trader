@@ -43,6 +43,7 @@ fn deal(from: Spot, to: Spot, profit: f64) -> Deal {
         sale: 100.0 + profit,
         profit,
         extra: Extra::default(),
+        min_item_roi: 0.0,
         volume: 50.0,
         lines: Vec::new(),
         lots: Vec::new(),

@@ -159,6 +159,7 @@ mod tests {
             sale: 2.0,
             profit: 1.0,
             extra: Extra::default(),
+            min_item_roi: 0.0,
             volume: 1.0,
             lines,
             lots: Vec::new(),

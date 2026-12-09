@@ -19,6 +19,7 @@ fn params() -> Params {
         tax: 0.0,
         min_profit: 0.0,
         min_roi: 0.0,
+        min_item_roi: 0.0,
         sort: SortKey::Profit,
         depth: 10,
         hide_flagged: false,
@@ -244,6 +245,37 @@ async fn a_haul_with_nothing_left_is_gone_and_one_below_the_minimum_is_not() {
     let found = engine.recheck(&data, &strict, &deal, |_| ()).await.unwrap();
     assert_eq!(found.deal, None);
     assert!(found.replaced);
+}
+
+#[tokio::test]
+async fn a_recheck_holds_the_cargo_of_a_deal_filled_again_to_meet_the_minimum_return() {
+    let market = TestMarket::start().await;
+    let (engine, data) = loaded(&market).await;
+    // Item 1 returns 100% and item 2 50%: both make 1,000 on 1,200, 83%. Item 1 alone makes 800
+    // on 800, so the deal is filled again under a least return of each unit above 50% (ADR 0035).
+    let strict = Params {
+        min_roi: 0.9,
+        ..params()
+    };
+    let deal = first(&engine, &data, &strict);
+    assert_eq!((deal.lines.len(), deal.profit), (1, 800.0));
+    assert!(deal.min_item_roi > 0.5 && deal.min_item_roi <= 1.0);
+    let found = engine.recheck(&data, &strict, &deal, |_| ()).await.unwrap();
+    assert_eq!(
+        found.deal,
+        Some(deal.clone()),
+        "not both items, 1,000 at 83%"
+    );
+    // Item 1 dearer: the haul re-checked is below the minimum return, and still item 1 alone.
+    market.change(|state| {
+        state.modified = Some(TAKEN + 300);
+        state.orders[0].1.price = 11.0;
+    });
+    let found = engine.recheck(&data, &strict, &deal, |_| ()).await.unwrap();
+    let now = found.deal.unwrap();
+    assert_eq!((now.lines.len(), now.min_item_roi), (1, deal.min_item_roi));
+    assert_eq!(now.profit, 80.0 * 9.0, "720 on 880, 82%");
+    assert!(!now.meets_minimums(&strict));
 }
 
 #[tokio::test]
@@ -1038,6 +1070,88 @@ async fn the_report_gives_the_cost_with_the_extra_and_each_part() {
 }
 
 #[tokio::test]
+async fn the_report_names_the_least_return_of_a_unit_when_it_is_set() {
+    let market = TestMarket::start().await;
+    let (engine, data) = half_tax(&market, &FOR_GOOD).await;
+    let held = data.read().unwrap();
+    let report = |least: f64| {
+        let params = Params {
+            min_item_roi: least,
+            ..taxed()
+        };
+        let found = engine.search(&held, &params, TAKEN);
+        let options = crate::options::Options {
+            query: held.query.clone(),
+            params,
+        };
+        let names = engine.names.lock().unwrap();
+        crate::report::Report {
+            found: &found,
+            options: &options,
+            books: &held.books,
+            statics: &engine.statics,
+            graph: &engine.graph,
+            names: &names,
+            now: TAKEN,
+        }
+        .text()
+    };
+    let plain = report(0.0);
+    assert!(!plain.contains("Each unit"), "{plain}");
+    let said =
+        "Each unit carried returns at least 0.3% after tax, and each contract as a whole.\n\n";
+    let set = report(0.003);
+    assert!(set.starts_with(said), "{set}");
+    // 0.051% read as a share, multiplied back, is 0.05099999999999999 before it is rounded.
+    let set = report(0.051 / 100.0);
+    assert!(
+        set.starts_with("Each unit carried returns at least 0.051% "),
+        "{set}"
+    );
+    assert!(report(0.5).starts_with("Each unit carried returns at least 50% after tax"));
+}
+
+#[tokio::test]
+async fn the_report_says_the_least_return_a_deal_was_filled_again_under() {
+    let market = TestMarket::start().await;
+    let (engine, data) = loaded(&market).await;
+    let held = data.read().unwrap();
+    let report = |min_roi: f64| {
+        let params = Params {
+            min_roi,
+            ..params()
+        };
+        let found = engine.search(&held, &params, TAKEN);
+        let options = crate::options::Options {
+            query: held.query.clone(),
+            params,
+        };
+        let names = engine.names.lock().unwrap();
+        let text = crate::report::Report {
+            found: &found,
+            options: &options,
+            books: &held.books,
+            statics: &engine.statics,
+            graph: &engine.graph,
+            names: &names,
+            now: TAKEN,
+        }
+        .text();
+        (text, found.deals[0].min_item_roi)
+    };
+    // Both items make 83%; item 1 alone 100%.
+    let (text, found_with) = report(0.9);
+    let said = format!(
+        "\n   min item ROI raised to {}% to meet min ROI\n",
+        crate::report::share_percent(found_with)
+    );
+    assert!(found_with > 0.5, "{found_with}");
+    assert!(text.contains(&said), "{text}");
+    let (text, _) = report(0.8);
+    assert!(!text.contains("raised"), "{text}");
+}
+
+#[tokio::test]
 async fn the_report_cleans_the_names_of_places_of_control_characters() {
     let market = TestMarket::start().await;
     let (engine, data) = half_tax(&market, &FOR_GOOD).await;
@@ -1200,6 +1314,29 @@ async fn an_item_is_scored_net_of_the_extra_costs() {
         score(70.0, 20.0),
         [(1, 1, 2, 670.0 / 3.0), (2, 1, 2, 70.0 / 3.0)]
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn an_item_is_scored_with_the_least_return_of_a_unit() {
+    let market = TestMarket::start().await;
+    let dir = scratch_dir("engine_score_least");
+    let (engine, data) = everything(&market, &dir).await;
+    let score = |least| {
+        let params = Params {
+            min_item_roi: least,
+            ..params()
+        };
+        per_jumps(&engine.score(&data.read().unwrap(), &params, TAKEN))
+    };
+    // Each unit bought at 10 returns 100% sold at 20 (item 1), 50% at 15 (item 2), and 40% at 14
+    // (item 3). An item whose units return less than the least is part of no cargo (ADR 0035).
+    assert_eq!(
+        score(0.45),
+        [(1, 1, 2, 800.0 / 3.0), (2, 1, 2, 200.0 / 3.0)]
+    );
+    assert_eq!(score(0.5), [(1, 1, 2, 800.0 / 3.0), (2, 1, 2, 200.0 / 3.0)]);
+    assert_eq!(score(0.6), [(1, 1, 2, 800.0 / 3.0)]);
     let _ = std::fs::remove_dir_all(dir);
 }
 

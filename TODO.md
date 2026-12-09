@@ -42,6 +42,7 @@ implements, in `docs/decisions/`.
 | [0032](docs/decisions/0032-eve-login-and-waypoints.md) | EVE login and waypoints | user on 2026-12-08 for the login, a deal as one entry, the favorites as waypoints, and the client ID in a local file; plan for the rest | Accepted |
 | [0033](docs/decisions/0033-filter-presets.md) | Filter presets | user on 2026-12-08 for presets of the filters form, Ctrl-S and Ctrl-O, a question before overwriting, and `--preset`; plan for the rest | Accepted |
 | [0034](docs/decisions/0034-extra-costs.md) | Extra costs of a haul | user on 2026-12-08 for `--extra-cost` and `--extra-cost-per-jump` on the filters form, in the profit and return but not the budget, over the haul's jumps, the cost column with the extra, and both in a preset; plan for the rest | Accepted |
+| [0035](docs/decisions/0035-minimum-return-per-unit.md) | A minimum return for each unit carried | user on 2026-12-09 for a minimum per unit, `--min-item-roi`, a contract held to it as a whole, the field on the filters form and in a preset, and the form's notes made shorter to fit 80x24; after P11-13, for a deal that fails the minimum return filled again under a minimum per unit searched between the two, with or without `--min-item-roi`; the rest by the agent's proposal in P11-13, accepted by the user | Accepted |
 
 ## To verify against ESI
 
@@ -1784,6 +1785,9 @@ and the details show every item, with the volume that pays and the total (0030).
       `/code-review low` found nothing; `/simplify` was not run; a broken doc comment in
       `src/engine.rs` fixed by the orchestrator. Not seen in a running terminal: the user-run
       mark, a view left open with `--contracts` between scans and its log, is open.
+      Closed by the user on 2026-12-09: the user reported the live checks of P11-11 to P11-14
+      done, each issue seen being either fixed or a user error; the steps were not reported one by
+      one, so what is above as not seen stays unobserved by the orchestrator.
 - [x] P11-12 Contracts found in the background added on a key (0030)
       Depends on: P11-11. Areas: `src/engine/background.rs`, `src/engine.rs` (adding to a
       `Loaded`'s snapshot), `src/tui/session.rs`, `src/tui/app.rs`, the keys and help in
@@ -1819,6 +1823,171 @@ and the details show every item, with the volume that pays and the total (0030).
       tests, 6 more than at P11-11, plus 4 of the example. `trunk build --release` passed, run by
       the agent before the line change, which touched no page code. Reviews: `/code-review low`
       found nothing; `/simplify` was not run. Not seen in a running terminal.
+      Closed by the user on 2026-12-09: the user reported the live checks of P11-11 to P11-14
+      done, each issue seen being either fixed or a user error; the steps were not reported one by
+      one, so what is above as not seen stays unobserved by the orchestrator.
+- [x] P11-13 A minimum return for each unit carried (0035, 0013, 0012, 0030, 0033)
+      Depends on: P11-12. Areas: `src/options.rs` and `src/cli.rs` (the option, its field, the
+      option table, `--help`), `src/presets.rs` (`FIELDS`, 18 fields), `src/tui/form.rs` and
+      `src/tui/ui/forms.rs` (the field, its hint, the notes made shorter), the page's filters form,
+      `src/deals/` (`Params`, the units given to the fill, a contract's check in `search.rs`, the
+      search's bounds), the items of interest's scoring if it fills apart, the re-check, the
+      settings line in `src/tui/ui/mod.rs` and `--report`, `README.md` (options, the form,
+      *Limitations*), ADR 0035, ADR 0033 (18 fields). Model: Opus/high.
+      Acceptance: tests that `--min-item-roi` and the form field take percent as `--min-roi` does
+      and refuse the same values, are none by default, are kept with the saved settings and in a
+      preset, and that an older preset without the field keeps the form's value (ADR 0033); that a
+      unit earning less than the minimum after tax is not carried while the item's better units
+      still are, with figures checked by hand (a 52M ask sold at 54.03M after a 3.375% tax earns
+      0.40% and is left out at 1%, kept at 0.3%); that a contract is held to it as a whole, what it
+      carries sold after tax less its price over its price, and is left out below it; that a change
+      of the field searches in memory with no scan; that the search's randomized oracle tests (ADR
+      0012, 0013) pass with a random minimum per unit, so the bounds stay bounds; that the settings
+      line names it when it is set; the filters form at 80x24 with a note and a mistake on the
+      focused field both shown in full; the option table against `--help` and the README; the
+      Quick CI row; the page built with `trunk`.
+      Marks: full CI; user-run, in the terminal: a search with and without the field set, a deal
+      whose thin lines leave, a preset with it, and the form at the terminal's size. Decision: one
+      needed, 0035, written with the plan.
+      Chosen by the user on 2026-12-09, after the Pith A-Type Shield Boost Amplifier line of a deal
+      from Irmalin VIII - Moon 13 to Jita (2 units, 104M, 423k): a minimum return for each unit,
+      `--min-item-roi`, named after `--min-roi` and the other `--min-` options; per unit rather
+      than per item line; a contract held to it as a whole; on the filters form, kept in a preset,
+      and the form's notes made shorter so that 80x24 still shows them. Placed in Phase 11 by the
+      user's choice, though it applies to every deal. Plan: how the notes are made shorter, the
+      field's label and hint, whether the re-check applies the minimum (it fills with no minimums,
+      ADR 0016), and how the items of interest see it; the agent proposes them. The figures in the
+      acceptance are worked by the orchestrator: 54,030,000 x 0.96625 = 52,206,487.50, less
+      52,000,000 is 206,487.50 a unit, 0.397% of the ask.
+      Done 2026-12-09 (c51d7c8). `Params.min_item_roi` and `returns` in `src/deals/mod.rs`; the
+      fill's walk of asks against bids stops at the first unit below the minimum, the same as
+      leaving each such unit out since a unit's return falls along the walk (checked by the
+      orchestrator in the code); `pays` holds a contract to it as a whole, and its volume that pays
+      covers the price and the larger of the minimum profit and the minimum return; the pair bound
+      leaves out an offer whose cheapest unit at the best bid falls short. `--min-roi` and the
+      option share one reading (`least_return`), so `0` is refused by both. The field is the 14th
+      of 18, "Min item ROI %", hint "of each unit carried. Blank: none". Chosen by the user on
+      2026-12-09, from the agent's proposals: the focused field's hint or mistake is repeated under
+      the form only where it is cut beside the field, and the empty row above the notes is left out
+      only where it would push a note out; the re-check keeps the minimum per unit, so a thin line
+      does not come back in it; the items of interest are scored with it. Observed in the render
+      tests: at 80x24 the fields take rows 1 to 18 and a note and a mistake rows 19 and 20 in full.
+      Observed in tests: the hand-worked figures above in the fill and the search (left out at 1%,
+      kept at 0.3%, a 50M unit at 4.41% still carried at 1%); the randomized oracles with a random
+      minimum (471 fill cases held units back; 72 search rounds changed rows); 861 contracts checked
+      as a whole; a preset round-trip and an older preset; no request after a change of the field.
+      Inferred, not proved: the bounds stay bounds. Mutations, by hand: 14, all caught, 2 after the
+      agent added tests (the contract check in the random test, and an assertion on the pairs the
+      bound leaves). Quick CI row on c51d7c8, run by the orchestrator with `pipefail`: 945 library
+      tests, 12 more than at P11-12, plus 4 of the example. `trunk build --release` passed, run by
+      the agent. Reviews: `/code-review low` found nothing; `/simplify` was not run. Corrections to
+      the plan: labels are at most 15 columns (the test is `len() < 16`), not 16; ADR 0035 said the
+      fill never sees a unit below the minimum, where the fill itself leaves it out. Open, not
+      chosen: at 80 columns the settings line is cut and can lose "min item ROI" with budget,
+      collateral and min ROI set, as other long settings are cut. Not seen in a running terminal or
+      page: the user-run mark is open.
+      Closed by the user on 2026-12-09: the user reported the live checks of P11-11 to P11-14
+      done, each issue seen being either fixed or a user error; the steps were not reported one by
+      one, so what is above as not seen stays unobserved by the orchestrator.
+      Follow-up, chosen by the user on 2026-12-09 (7b55f70): with `--min-item-roi` set, the details
+      pane and `--report` say a contract's volume "pays its price and the minimums", since it then
+      covers the minimum return too; unset, the text is as before. The pane reads the option from
+      the options the rows were searched with (`Results.options`). Observed in tests: both texts,
+      on the pane, the full screen and the report; 3 hand mutations, all caught. Quick CI row on
+      7b55f70, run by the orchestrator with `pipefail`: 946 library tests, plus 4 of the example.
+      No page code changed; trunk was not run.
+      Follow-up, chosen by the user on 2026-12-09 after a mistake seen in the form (64b940f): a bad
+      Min ROI % or Min item ROI % reads "'1X' is not a percentage above zero, such as 5 or 2.5"
+      (with the option's name on the command line), where it gave the ISK amounts' wording; and the
+      two percent options refuse a value ending in a letter, so `5k`, `1.5M`, `2b`, `1t` and `5k%`,
+      which `parse_amount` read as 5,000% and more, are mistakes. Plain numbers are read as before
+      (`5`, `2.5`, `5%`, `1,000`). Observed in tests, on the command line and in the form; 2 hand
+      mutations, both caught. Quick CI row on 64b940f, run by the orchestrator with `pipefail`: 969
+      library tests, 1 ignored, plus 4 of the example. No saved setting, preset test or README
+      example used a suffix for these fields (checked by the agent).
+- [x] P11-14 A deal that fails the minimum return filled again (0035, 0013, 0012, 0016, 0019)
+      Depends on: P11-13. Areas: `src/deals/search.rs` (`deal` and where a deal is checked against
+      the minimums), `src/deals/mod.rs` (`Deal`, if it keeps the minimum per unit it was found
+      with), `src/engine.rs` (the re-check, `without_minimums`; the items of interest's scoring),
+      `src/tui/ui/details.rs` and `src/report.rs` if the details say it, `README.md` (how hauls are
+      found, `--min-roi`, *Limitations*), ADR 0035, ADR 0013. Model: Opus/high.
+      Acceptance: tests that a pair whose fill fails `--min-roi` is filled again under minimums per
+      unit between `--min-item-roi` (0 when unset) and `--min-roi`, and is listed with the lowest
+      that meets every minimum found by the search; a case built after the user's deal (a fill at
+      the lower minimum above the minimum profit but below the minimum return, one at a middle
+      minimum meeting both, one at `--min-roi` below the minimum profit) listed at the middle one;
+      that a deal that meets the minimums at the first fill is unchanged, as is every search
+      without `--min-roi`; that the retry applies to each other place of a row (ADR 0019) and with
+      contracts (their greedy choice runs inside each fill); that the re-check (ADR 0016) holds the
+      cargo the list found, not the larger one of the original minimum per unit; that the
+      search's randomized oracle tests (ADR 0012, 0013) pass, with an oracle for the retry over a
+      fine grid of minimums, and say how often the search's choice falls short of the grid's best;
+      how much longer a search takes on a test market where many pairs fail `--min-roi`; the Quick
+      CI row.
+      Marks: full CI; user-run, in the terminal: the Jita to Amarr VIII search with min item ROI 4
+      and min ROI 7 lists a deal. Decision: none (0035 updated).
+      Chosen by the user on 2026-12-09, after P11-13's live use: lowering min item ROI from 5 to 4,
+      with min ROI 7 and min profit 100M, dropped a Jita to Amarr VIII deal, since the fill took
+      4-5% units and made 161M at 5.9%; with min ROI blank it was listed at 161M (both observed by
+      the user). The orchestrator's first inference, a single retry at `--min-roi`, was corrected
+      before the plan: it leaves out Life Support Backup Units at about 5.1% and Burned Logic
+      Circuits at about 5.9% after the 1.6875% tax at Amarr VIII, 31M of the 110M deal found at
+      5%, and could fall below the minimum profit (arithmetic from the user's paste, not run). The
+      user chose the search between the two minimums, and the retry with or without
+      `--min-item-roi`. Plan: the number of fills (about 6 by bisection was proposed) and whether
+      bisection or a grid, the upper end with extra costs, how the re-check keeps the cargo (for
+      instance a minimum per unit kept on the deal), and whether the details and `--report` say
+      the minimum per unit a deal was found with; the agent proposes them.
+      Done 2026-12-09 (e00dbf8). `Index::deal` fills once under `--min-item-roi`; where that deal
+      fails the minimum return and meets the minimum profit, `retried` in `src/deals/search.rs`
+      fills at `--min-roi` (rounded up to a hundredth of a percent) and, where that meets the
+      return, halves the range at most 8 times (`HALVINGS`), upwards where the return falls short
+      and downwards where it is met or nothing is carried, and keeps the deal under the lowest
+      minimum found that meets every minimum. `Deal.min_item_roi` keeps the minimum a deal was
+      found with; the re-check fills under it. Chosen by the user on 2026-12-09, from the agent's
+      proposals: the bisection steered by the return alone, since a deal at `--min-roi` can be
+      below the minimum profit, as in the user's case; minimums in whole hundredths of a percent,
+      so that the one shown typed as `--min-item-roi` gives the same deal (tested); 8 halvings; the
+      upper end at `--min-roi` with extra costs too; the re-check under the deal's minimum; and the
+      details and `--report` saying "Min item ROI raised to 4.51% to meet min ROI" where it was
+      raised. The items of interest are not filled again, since their scoring lifts the minimum
+      return (confirmed in the code by the agent). Observed in tests: a case built after the
+      user's deal (4%: 3,400 at 5.67%; 7%: 1,000, below the minimum profit) listed at 4.51%, 1,600
+      at 8%, and nothing with a minimum profit of 1,700; deals that meet the minimums at once, and
+      searches without `--min-roi`, unchanged; other places of a row filled again; a contract
+      returning 4.48% left out at 4.51%; the re-check holding the raised cargo. Observed by the
+      agent in a grid oracle of 300 rounds: 4,602 pairs filled again, 495 with a deal, the same
+      cargo as the best of a grid of minimums in all 495 with 8 halvings, and none needing a
+      minimum above `--min-roi`; with 6 halvings 5 of 495 differed, the worst 20.7% below in
+      profit. Inferred, with the randomized oracles passing: the bounds stay bounds, since a deal
+      filled again carries a subset of the units its pair's bound counts. Timings observed by the
+      agent, release, medians of 7, on a test market of 400 types and 24,000 orders with returns
+      near a 5% minimum: 121 ms before and 41 ms after for 50 rows (8 rows listed before, 50
+      after); 41 and 32 ms with a 2% minimum per unit; 121 and 483 ms with 10,000 rows asked (8
+      and 1,244 listed; 352 ms for the same search without `--min-roi`). Mutations, by hand: 13;
+      12 caught, 2 of them after the agent strengthened tests; 1 not caught, left as equivalent
+      unless a unit returns within it: the upper end one hundredth below `--min-roi`. Quick CI row on
+      e00dbf8, run by the orchestrator with `pipefail`: 957 library tests, 11 more than before,
+      1 ignored (the timing test), plus 4 of the example. `trunk build --release` passed, run by
+      the agent. Reviews: `/code-review low` found nothing; `/simplify` was not run. Corrections to
+      the plan: a bisection on "meets every minimum" cannot find the lowest that does, where the
+      deal at `--min-roi` is below the minimum profit; the proposed 6 fills fell short in about 1%
+      of the deals found; ADR 0035 left open a need to go above `--min-roi` with extra costs, which
+      by the agent's inference does not arise without a binding limit, and did not in the tests.
+      Noted, not changed: a re-check lifts the minimum profit, so a contract's volume that pays can
+      differ from the listed deal's (9 against 10 units in a test); whether that marks a row as
+      changed was not checked. Not seen in a running terminal: the user-run mark is open.
+      User-run, 2026-12-09, on the release build of 6370f5d (the same code as f42edc0), in the
+      terminal: with min profit 1M and min ROI 5%, a deal from Onnamon IV - State Protectorate
+      Logistic Support to Jita IV - Moon 4 (8.37M at 7.4% under a minimum per unit of 5%) stayed
+      listed when the minimum per unit was lowered from 4% to 1%; the user reported that it works.
+      Before, the user saw it leave the list at 1%; the user's inference is that the older build
+      was still installed, which the absence of a "raised" line in that paste is consistent with.
+      Not yet seen: the planned check, Jita to Amarr VIII with min item ROI 4, min ROI 7 and min
+      profit 100M, nor the "raised" line on a screen.
+      Closed by the user on 2026-12-09: the user reported the live checks of P11-11 to P11-14
+      done, each issue seen being either fixed or a user error; the steps were not reported one by
+      one, so what is above as not seen stays unobserved by the orchestrator.
 
 ### Phase 12: Favorites
 

@@ -107,7 +107,15 @@ const OPTIONS: &[Spec] = &[
     with(
         "--min-roi",
         "PERCENT",
-        "The least profit of a deal, in percent of its cost. None by default",
+        "The least profit of a deal, in percent of its cost. A deal below it is filled again \
+         under a higher least return of each unit, up to it. None by default",
+    ),
+    with(
+        "--min-item-roi",
+        "PERCENT",
+        "The least return of each unit carried, its sale after tax less its price, in percent of \
+         its price. A unit below it is left out; a contract is held to it as a whole. None by \
+         default",
     ),
     with(
         "--accounting",

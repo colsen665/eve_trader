@@ -1,6 +1,6 @@
 //! The filters form's fields kept under a name, to load again instead of typing them (ADR 0033).
 //!
-//! A [`Preset`] is a name and the text of each of the form's seventeen [`FIELDS`] as it was typed,
+//! A [`Preset`] is a name and the text of each of the form's eighteen [`FIELDS`] as it was typed,
 //! an empty field included, so that loading one gives the same form. The bids form is not part of
 //! it. The file is `presets.json`, read and written through a [`TextStore`] as `settings.json` is,
 //! by name and in the order saved. The page does not read it: it offers no presets.
@@ -14,7 +14,7 @@ use std::io;
 const FILE: &str = "presets.json";
 
 /// The fields of the filters form, in its order. A preset has these and no others.
-pub const FIELDS: [Field; 17] = [
+pub const FIELDS: [Field; 18] = [
     Field::From,
     Field::To,
     Field::FromSecurity,
@@ -28,6 +28,7 @@ pub const FIELDS: [Field; 17] = [
     Field::MaxJumps,
     Field::MinProfit,
     Field::MinRoi,
+    Field::MinItemRoi,
     Field::Accounting,
     Field::Structures,
     Field::Contracts,
