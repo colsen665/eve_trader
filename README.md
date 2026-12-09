@@ -47,10 +47,9 @@ cargo run --release --example extract_static_data -- <out-dir>
 It downloads the same export and writes only `static_data.json`, the file described under Files, as
 plain JSON into `<out-dir>`, then prints its path and size. The page (below) fetches that file and
 builds the static data from its text; compression is left to the server that serves it. The file
-grew when the owners and the trades were added, and its real size is not measured. On 2026-12-06 the
-file before was 2,565,585 bytes, and the 0.4 MB gzipped given for the page predates the addition.
-Counted from the export of 2026-12-07, the addition is estimated at about 150 KB, from 5,211 station
-owners and 17,874 trade entries: an estimate from counts, not a measured file.
+was 2,565,585 bytes on 2026-12-06. With the station owners and the trades it was 2,712,775 bytes on
+2026-12-08, 427,752 gzipped at level 9, and with the kinds of ships and rigs 2,738,388 bytes on
+2026-12-09.
 
 ### The page
 
@@ -100,13 +99,10 @@ allows `master` alone. The rule is what keeps a push to another branch from depl
 push can also change the workflow file, its `if:` on the deploy job, and its permissions. Both
 settings were set on 2026-12-06.
 
-The five actions are pinned by commit. On 2026-12-06 each pin was checked against the action's
-repository: those of `actions/checkout` v7.0.1, `Swatinem/rust-cache` v2.9.3,
-`actions/upload-pages-artifact` v5.0.0, and `actions/deploy-pages` v5.0.1 are the commits of those
-tags, and that of `dtolnay/rust-toolchain` is the head of its `stable` branch, a commit of
-2026-11-15. The binaryen version_131 tarball was downloaded once that day and matched the SHA-256 in
-the workflow. On 2026-12-06 the workflow built and deployed the page from `master`, and a run on
-another branch built it without deploying.
+The five actions are pinned by commit, each checked on 2026-12-06 against the tag it names, or for
+`dtolnay/rust-toolchain` the head of its `stable` branch (ADR 0027), and the binaryen tarball matched
+the workflow's SHA-256 that day. On 2026-12-06 the workflow built and deployed the page from
+`master`, and a run on another branch built it without deploying.
 
 A visit fetches `index.html`, the page's script and wasm (about 1.8 MB gzipped, as the text beside
 the view says), and `data/static_data.json` (about 0.4 MB gzipped). Scans then fetch ESI from the
@@ -151,9 +147,8 @@ with the panic's text and says that a reload starts it again; the text is also i
 `c`, `C`, and `c` in the order window give their text to the browser's clipboard, which by its
 specification allows it only while a key is pressed (not observed), and may refuse it. The window
 and the footer say "Sent ... to the clipboard; the browser may refuse it", and a refusal is said in
-the next frame. A page that is not a secure context has no clipboard, and says so. The user reported
-on 2026-12-06 that the page works and that a scan ran in it, at a local `trunk serve` in release
-mode; the checks the page still lacks are under *Unverified*.
+the next frame. A page that is not a secure context has no clipboard, and says so. What of the page
+has been checked in a browser, and what has not, is under *Unverified*.
 
 ### Checks
 
@@ -294,8 +289,9 @@ Keys of the list, which `?` also shows:
 | `?` | The help |
 | `q`, `Ctrl-C` | Quit |
 
-In a form, `Tab`, `Up`, and `Down` move between the fields, `Enter` runs, `Ctrl-U` clears a field,
-and `Esc` closes the form, or quits from the first one. In the help, the warnings, and the order
+In a form, `Tab`, `Shift-Tab`, `Up`, and `Down` move between the fields, space turns a flag such as
+*Structures* on or off, `Enter` runs, `Ctrl-U` clears a field, and `Esc` closes the form, or quits
+from the first one. In the help, the warnings, and the order
 window, `Up`, `Down`, `j`, `k`, `PgUp`, and `PgDn` scroll, `c` sends the lines of the order window,
 and any other key closes it.
 
@@ -332,8 +328,8 @@ The keys that act on a haul work on a favorite's row as on the list's: `Tab`, `e
 `/`, `n`, `N`, and the keys that move. `m` and `d` remove the selected favorite, its row going with
 it, and `K` and `J` move it up and down; each change is kept at once. `Enter` selects the favorite's
 haul in the list and goes back to it, where the list has one between the two stations, and
-otherwise says so. `f`, `v`, `u`, `s`, `S`, `F`, `b`, and `i` go back to the list and do there what
-they do. `Esc` stops a fetch, as in the list, and otherwise does nothing; `?`, `w`, and `q` are as
+otherwise says so. `f`, `v`, `u`, `s`, `S`, `F`, `b`, `i`, and `a` where the view offers it go back
+to the list and do there what they do. `Esc` stops a fetch, as in the list, and otherwise does nothing; `?`, `w`, and `q` are as
 in the list.
 
 A favorite the last search did not cover, such as Jita to Amarr after a search of The Forge to The
@@ -375,15 +371,14 @@ A scan with `--contracts` also logs what it did with them: the pages listed, the
 listed and kept by the rules, those whose items were known, those asked for with how many were gone
 or failed, and how many were left for later scans, and the scan screen shows the item requests as
 they are answered. Failed contract pages, and item requests that stopped because ESI did not
-answer, are among the warnings. Between scans the view fetches the items that are left (below), and
-says how that stands in a line above the list, `Contract items: ...`, and in the log: what it found
-when it read the listing, when it holds for ESI's error limit, when it has nothing left, and when it
-stops. The progress is the line, not the log, so that the log is not filled with each answer. The
-line also says how many contracts the fetch has found since the scan on screen, with items, not
-gone, and not in that scan's data, and offers `a` to add them, first, so that a narrow terminal
-cuts the counts after it: `Contract items: 12 found since the scan, a to add; 1,200 left, 40 asked
-for, 1 gone, 0 failed`. With none found the line leaves the count out. The list changes only when `a` is pressed, and a new scan starts the count again, since it
-includes what was known.
+answer, are among the warnings. Between scans the view fetches the items that are left (see *How
+hauls are found*) and shows how that stands in a line above the list; the log has a line only when
+the fetch reads the listing, holds for ESI's error limit, has nothing left, or stops. The line
+starts with how many contracts the fetch has found since the scan on screen, with items, not gone,
+and not in that scan's data, and offers `a` to add them, so that a narrow terminal cuts the counts
+after it: `Contract items: 12 found since the scan, a to add; 1,200 left, 40 asked for, 1 gone, 0
+failed`. With none found the line leaves the count out. The list changes only when `a` is pressed,
+and a new scan starts the count again, since it includes what was known.
 
 Flags in the list: `P` a bid above 3 times CCP's average price, `1` a single buy order in the region,
 `N` a buy order under an hour old, and `S` a player structure. Flags mark orders that may be bait;
@@ -625,7 +620,8 @@ used.
   listing's tens of thousands of contracts would be read and each looked up in the browser's
   cache again at every start of the fetch (an inference, not measured), so it asks for the items of
   a scan's count only. The number 20, the line, the page being left out, and the requests asked
-  twice at a stop were chosen by the user on 2026-12-09. Not yet seen in a running terminal.
+  twice at a stop were chosen by the user on 2026-12-09. The user reported the live checks of the
+  fetch done on 2026-12-09, without reporting the steps one by one.
 - The search bounds what each source station can earn in each delivery system, and fills pairs
   from the highest bound down until none can beat the last listed haul. A test compares it with filling every pair.
 - The sales tax is `0.075 x (1 - 0.11 x Accounting level)`. At Amarr VIII (Oris) - Emperor Family
@@ -678,6 +674,12 @@ These are assumptions the results depend on that have not been checked in the ga
 - That the page shows a contract's items in green, cyan, and dark gray as the terminal does: the
   colours are tested in the page's buffer and the page builds with `trunk`, but it was not opened
   in a browser, so how its renderer draws them is **unverified**.
+- The game rules the contract details rest on (ADR 0030): that an undamaged, unfitted assembled
+  ship can be repackaged at an NPC station; that repackaging destroys the rigs fitted to a ship and
+  not those of a T3 cruiser; that a rig fitted to a ship in a contract is listed as a record of
+  quantity 1 (a guess); whether an assembled item in a contract can be sold to a buy order without
+  repackaging; and where an assembled item that is not a ship takes more room than the static data
+  gives: **unverified**.
 - The sales tax at Accounting levels other than 5. Level 5 was checked in game. The others are from
   sources dated 2025, and are **unverified**.
 - That an immediate sale in Exordium pays no "Safety tax". It is not modelled, and is **unverified**.
@@ -761,28 +763,20 @@ The program reads the public, unauthenticated market routes of ESI, CCP's API fo
   page. A listing that failed, comes from mixed snapshots, is older than what is in memory, or has no
   age replaces nothing.
 - **Contracts, with `--contracts`.** A scan with it reads the public contracts of each source
-  region, `GET /contracts/public/{region_id}/`, in pages, and the items of at most 500 contracts by default (`--contract-scan-count`),
-  `GET /contracts/public/items/{contract_id}/`, as a source (ADR 0030). Between scans the view asks
-  for the items of the others, one request per contract, and reads the listing again every 30
-  minutes by the pages' expiry, as the scan-count bullet of *How hauls are found* says; its
-  requests are those of a scan, which cost no tokens by the program's count (P11-2), and ESI's
-  error limit is what it watches. A contract's
-  items are kept in the cache until the contract expires, at most 90 days, and not asked for
-  again before, even with `--expire`; items that do not read are not kept so. A 204, 403, or 404
-  for them is taken as the contract gone, and a 204 is kept the same way. So is a contract whose
-  pages stop partway, a later page a 204, 403, 404, or empty where more were announced; none of
-  its pages is kept then. Measured by the user on
-  2026-12-08 with `examples/count_contracts.rs` (P11-2 in `TODO.md`): neither route sent
-  `X-Ratelimit-*` headers, on 154 contract pages of 114 regions and 20 item requests, so the
-  program counts 0 tokens for them; whether ESI counts them elsewhere is not known. The contract
-  pages were cached for 30 minutes and the items for 1 hour by their `Expires`. There were 48,505
-  public contracts, 33,570 of them in The Forge; the page size of 1,000 is inferred from those
-  counts, not given by ESI. How long a scan with contracts takes has not been measured. These are
-  **unverified** (ADR 0030): that an assembled item in a contract can be sold to a buy order
-  without repackaging; that an assembled ship can be repackaged at an NPC station; that repackaging
-  destroys the rigs fitted to a ship and not those of a T3 cruiser; that a rig fitted to
-  a ship in a contract is listed as a record of quantity 1 (a guess); and the names the static data's kinds are read
-  by (the groups file, a ship's category, the group Strategic Cruiser, a rig group's name).
+  region, `GET /contracts/public/{region_id}/`, in pages, and the items of at most 500 contracts by
+  default (`--contract-scan-count`), `GET /contracts/public/items/{contract_id}/`, one request per
+  contract, as a source (ADR 0030); between scans the view asks for the others (see *How hauls are
+  found*). A contract's items are kept in the cache until the contract expires, at most 90 days,
+  and not asked for again before, even with `--expire`; items that do not read are not kept so. A
+  204, 403, or 404 for them is taken as the contract gone, and a 204 is kept the same way. So is a
+  contract whose pages stop partway, a later page a 204, 403, 404, or empty where more were
+  announced; none of its pages is kept then. Measured by the user on 2026-12-08 with
+  `examples/count_contracts.rs` (P11-2 in `TODO.md`): neither route sent `X-Ratelimit-*` headers,
+  on 154 contract pages of 114 regions and 20 item requests, so the program counts 0 tokens for
+  them; whether ESI counts them elsewhere is not known. The contract pages were cached for 30
+  minutes and the items for 1 hour by their `Expires`. There were 48,505 public contracts, 33,570
+  of them in The Forge; the page size of 1,000 is inferred from those counts, not given by ESI.
+  How long a scan with contracts takes has not been measured.
 - **Other requests.** CCP's average prices, `GET /markets/prices/`, one request for all items, for the
   flags; and station names, `POST /universe/names/`, which are kept on disk for good.
 - **Token budget.** ESI limits requests by tokens per rate-limit group and window, counted per address

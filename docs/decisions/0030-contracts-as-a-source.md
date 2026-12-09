@@ -4,17 +4,13 @@
 - Date: 2026-12-08
 - Chosen by: user on 2026-12-08 for contracts in the search, items no buy order takes valued at 0,
   carrying only what pays, the viable volume, how the items are shown, and the issuer shown by its
-  ID; after P11-2's measurement, also on 2026-12-08, for `--contracts` off until P11-5 and a cap on
-  the item requests of a scan, newest contracts first; plan for the rest. The cap's number, how a
-  contract competes in the fill, and that a contract is kept only while the deal meets every
-  minimum: chosen by the user on 2026-12-08, after P11-3's proposal. Assembled ships and the rigs
-  taken as fitted to them: chosen by the user on 2026-12-09, after contract 238981469, and again on
-  2026-12-09, after contract 238945311, with the inferences marked where they are made; after
-  P11-5's scans, on 2026-12-09, for `--contracts` staying off by default, the cap as an option, and
-  items fetched in the background for the current filters; for the terms of that fetch (when it
-  starts, which rules it follows, when it pauses, holds and stops, and that it is kept in the cache
-  a scan reads) also on 2026-12-09, for P11-11; and, after P11-11, also on 2026-12-09, for its
-  progress line, the 20 errors kept, the page left out, and the requests a pause drops
+  ID; after P11-2, for `--contracts` off by default and a cap on a scan's item requests, newest
+  first; after P11-3, for the cap of 500, how a contract competes in the fill, keeping every
+  minimum, and a contract whose items stop partway taken as gone; after P11-4, for titles wrapped
+  by display width; user on 2026-12-09 for the marks of ships and of rigs taken as fitted (after
+  contracts 238981469 and 238945311), the `C` mark, the reason an item is left behind, and, after
+  P11-5 and P11-11, for `--contracts` staying off by default, the cap as an option, and the fetch
+  between scans with its terms; plan for the rest
 
 ## Context
 A public item-exchange contract sells a fixed set of items for one price, and can be cheaper than
@@ -74,14 +70,12 @@ Forge would ask for the items of up to about 26,000 contracts. How long that tak
 - An item's volume is its type's packaged volume from the static data, as for market goods; the
   contract's own volume from ESI is shown as the total only where the items' volumes are missing
   (plan).
-- **Correction of 2026-12-09.** The rules of the two paragraphs below were first keyed on ESI's
-  `is_singleton`, and that rule never fired against ESI. Contract 238945311's items, requested on
-  2026-12-09, came with exactly `is_included`, `item_id`, `quantity`, `record_id`, and `type_id`
-  on each of 18 items: no `is_singleton`, the Hulk included (observed on that one contract;
-  `is_blueprint_copy` does appear where it applies). The tests of the first version passed because
-  their fixtures set `is_singleton`. ESI's items therefore cannot say that a ship is assembled or
-  that a rig is fitted. The program still reads `is_singleton` where it is given and no rule uses
-  it. Chosen by the user on 2026-12-09:
+- ESI's public items cannot say that a ship is assembled or that a rig is fitted: contract
+  238945311's items, requested on 2026-12-09, came with exactly `is_included`, `item_id`,
+  `quantity`, `record_id`, and `type_id` on each of 18 items, the Hulk included (observed on that
+  one contract; `is_blueprint_copy` does appear where it applies). The program reads `is_singleton`
+  where it is given and no rule uses it; the rules first keyed on it never fired. So the two
+  paragraphs below, chosen by the user on 2026-12-09, rest on the type alone:
 - Every ship in a contract (a type of the category Ship in the static data, T3 cruisers included)
   is marked `may be assembled: repackage at the source` after its name in the details, the page and
   the report. It keeps its packaged volume and its value. An undamaged, unfitted assembled ship can
@@ -106,7 +100,9 @@ Forge would ask for the items of up to about 26,000 contracts. How long that tak
   Strategic Cruiser in that category, and a rig's by the category Module (ID 7) and a name that
   begins with `Rig ` (so the group of a rig blueprint, of the category Blueprint, is not one). This
   needs `groups.jsonl`, whose records have `categoryID` and `name.en`, and each type's `groupID`;
-  those names are recalled from the export's layout and **unverified** until a download is read.
+  those names were recalled from the export's layout. A download read on 2026-12-09 (P11-8) gave
+  426 ships, 4 T3 cruisers (Tengu, Legion, Proteus, Loki) and 673 rigs, the Rattlesnake a ship and
+  Large Core Defense Field Purger II a rig.
   The stored file is version 4. A file of an older version is refused, as every change of layout has
   been, and the program downloads the export again at its next start with nothing for the user to
   do; without that, a file of version 3 would read as having no ships or rigs. The download stays
@@ -114,11 +110,10 @@ Forge would ask for the items of up to about 26,000 contracts. How long that tak
   unpacked, and on a line as the other files (`Limits` in `src/static_data/sde.rs`). Its size was
   not measured (plan).
 - Contracts at structures follow ADR 0009: left out without `--structures` (plan).
-- `--contracts` turns them on. It is off by default until P11-5 has measured how long a scan with
-  contracts takes, since P11-2 found the cost in item requests, not tokens. Chosen by the user. It
-  is a flag in the filters form and in the saved settings (plan). After P11-5 it stays off by
-  default, chosen by the user on 2026-12-09. P11-5 did not measure a scan's time; the user saw
-  item requests answered at 10 to 100 a second, so 500 take 5 to 50 s (inferred).
+- `--contracts` turns them on. It is off by default, since P11-2 found the cost in item requests,
+  not tokens, and a scan's time is not measured; chosen by the user on 2026-12-08 and again, after
+  P11-5, on 2026-12-09. It is a flag in the filters form and in the saved settings (plan). The user
+  saw item requests answered at 10 to 100 a second, so 500 take 5 to 50 s (inferred).
 - A contract's items are kept in the cache until the contract expires, and fetched only for
   contracts within the budget, at a place the From filter passes (plan). The hold cannot prune them
   before their items are known, since only what pays is carried.
@@ -126,24 +121,22 @@ Forge would ask for the items of up to about 26,000 contracts. How long that tak
   204, a 403, a 404, or a page with no items where the first announced more. None of its pages is
   kept in the cache, and it is not searched. A later run asks for its items again once ESI's own
   expiry of the pages has passed; within a run it is remembered as gone, as any contract gone is,
-  until it expires (read from the code). Chosen by the user on 2026-12-08, after a review found that such a contract was
-  searched with the items of the pages before.
+  until it expires (read from the code). Chosen by the user on 2026-12-08, after a review found
+  that such a contract was searched with the items of the pages before.
 - A scan asks for the items of at most a set number of contracts, newest issued first; the others
   wait for later scans, which find the earlier items in the cache. Chosen by the user. A contract
   whose items are not known is not searched.
 - The number is 500 a scan by default, chosen by the user on 2026-12-08. The reason, from P11-2's
-  counts: The Forge's 26,245 item exchanges not for a corporation would take about 53 scans, and Domain's 2,557
-  six, before every contract's items are known; at 4 requests in flight, 500 requests are 125
-  rounds, about 12 to 40 s if a request takes 0.1 to 0.3 s, which is an estimate, not a
-  measurement. It becomes an option only after P11-5 has measured a scan, chosen by the user on
-  2026-12-08. After P11-5, chosen by the user on 2026-12-09: it is an option, `--contract-scan-count`
-  and a field of the filters form, *Contract count*, kept with the saved settings and in presets,
-  500 by default. Settled in P11-10: the values are whole numbers from 1 to 50,000, and 0, anything
-  above, and anything that is not a whole number are refused alike by the flag and by the field;
-  50,000 is above the 48,505 contracts P11-2 listed across all regions (the user's choice of the
-  bound on 2026-12-09). Without `--contracts` the option changes nothing, and is taken without a
-  warning, chosen by the user on 2026-12-09. P11-5 observed that a scan moves on: from one scan to
-  the next with the same settings, the contracts with items known rose by the 500 asked.
+  counts: The Forge's 26,245 item exchanges not for a corporation would take about 53 scans, and
+  Domain's 2,557 six, before every contract's items are known; at 4 requests in flight, 500
+  requests are 125 rounds, about 12 to 40 s if a request takes 0.1 to 0.3 s, which is an estimate,
+  not a measurement. Chosen by the user on 2026-12-09, after P11-5: it is an option,
+  `--contract-scan-count` and a field of the filters form, *Contract count*, kept with the saved
+  settings and in presets, taking whole numbers from 1 to 50,000, above the 48,505 contracts P11-2
+  listed across all regions; 0, anything above, and anything that is not a whole number are
+  refused alike by the flag and by the field. Without `--contracts` the option changes nothing,
+  and is taken without a warning. P11-5 observed that a scan moves on: from one scan to the next
+  with the same settings, the contracts with items known rose by the 500 asked.
 - Between scans, with `--contracts` on, the view asks for the items of the contracts that the
   last scan's rules keep (its budget, From filter and `--structures`) and whose items are not
   known, newest first. It starts once the first scan has finished, not on the filters screen at
@@ -154,19 +147,18 @@ Forge would ask for the items of up to about 26,000 contracts. How long that tak
   gone since the listing answers 204, 403 or 404 (recalled); a 403 or 404 counts toward ESI's error
   limit (recalled). P11-5 saw 1 gone in 1,500 asked; at that rate the 23,233 left after P11-5's
   third scan would give about 15 to 46 gone over the whole fetch (inferred), far below 100 in a
-  window.
-  - Settled in P11-11, chosen by the user on 2026-12-09, and built: it stops after 2 server errors
-    or unanswered requests in a row, as a scan's item requests do (`UNANSWERED`); a contract once
+  window. Chosen by the user on 2026-12-09 for P11-11, with the agent's proposals marked:
+  - It stops after 2 server errors or unanswered requests in a row, as a scan's item requests do (`UNANSWERED`); a contract once
     seen gone is not asked for again; what it fetches goes into the memory and the cache a scan
     reads (`known_items` and the files kept until the contract expires), so the next scan finds
     those contracts known and asks for none of them; nothing is fetched with `--contracts` off, in
     `--report`, or before the first scan has finished; `--contract-scan-count` caps a scan's own
     item requests and not this fetch, which goes on through everything left, 4 requests in flight
     (`ITEMS_AT_ONCE`).
-  - Proposed in P11-11 and chosen by the user on 2026-12-09: (1) the progress shows as a line above the
-    list, `Contract items: 1,200 left to fetch`, then `1,160 left, 40 asked for, 1 gone, 0 failed`
-    (shortened in P11-12, chosen by the user), and the log (`w`) has a line
-    when the listing is read, when it holds, when it has nothing left, and when it stops, and none
+  - Proposed in P11-11 and chosen by the user: (1) the progress shows as a line above the list,
+    `Contract items: 1,200 left to fetch`, then `1,160 left, 40 asked for, 1 gone, 0 failed` (the
+    counts as made shorter in P11-12, chosen by the user), and the log (`w`) has a line when the
+    listing is read, when it holds, when it has nothing left, and when it stops, and none
     for each answer; the footer, which holds what the last job said, is left to that. (2) It holds
     while ESI says fewer than 20 errors are left (`ERRORS_KEPT`; a fifth of the 100 of ADR 0026, kept
     for what the user starts), by the last item response's `X-ESI-Error-Limit-Remain`, until that
@@ -177,7 +169,7 @@ Forge would ask for the items of up to about 26,000 contracts. How long that tak
   - What the fetch finds is not in the deal list until asked for: the progress line says how
     many contracts it has found since the scan, and `a` puts them into the scan's data and
     searches again in memory, asking ESI for nothing. Chosen by the user on 2026-12-09, after
-    P11-11. Settled in P11-12: the fetch puts each contract it gets the items of into
+    P11-11, and built in P11-12: the fetch puts each contract it gets the items of into
     `Loaded.found` when the items are listed, the contract is an open item exchange, and no item
     is asked for in return; gone contracts are not kept there, and contracts already in the
     scan's data are never asked for. The count and the key come first in the line,
@@ -194,9 +186,8 @@ Forge would ask for the items of up to about 26,000 contracts. How long that tak
     runs, and replaces a running search, as `s` does; a scan takes no keys. The scan's log line is
     unchanged, and a separate line records what `a` added. The page has no fetch between scans
     and neither shows the count nor takes `a`.
-  - Built as the plan, accepted by the user on 2026-12-09 with the up to 4 contracts asked twice
-    at each stop: it runs as one task of the view, started when no
-    job runs, and stopped when a job starts, except a search of what is in memory, which asks ESI for
+  - How it runs, plan, accepted by the user on 2026-12-09 with the up to 4 contracts asked twice
+    at each stop: it runs as one task of the view, started when no job runs, and stopped when a job starts, except a search of what is in memory, which asks ESI for
     nothing. It follows the rules of the scan whose results are on screen (`Loaded.wanted`, which
     holds a scan's regions, budget, structures, From systems and structure systems). It reads the
     listing with the client's cache, so the first reading right after a scan asks for nothing, and

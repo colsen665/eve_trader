@@ -46,5 +46,4 @@ Chosen by the user on 2026-12-02, after the live scan of that day:
 ## Alternatives
 - One request per item and region: about 19,000 market types would cost more than a whole region.
   The count is an estimate. Single-item requests are used where the items are known: by `r`, `i`,
-  and `--interest` (ADR 0015, 0016, 0021). Corrected on 2026-12-02: this said re-checks only, which
-  `i` and `--interest` of phase 5 contradict.
+  and `--interest` (ADR 0015, 0016, 0021).

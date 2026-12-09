@@ -33,7 +33,7 @@ any other change runs a scan, taking what the cache holds (0021).
 - `b` again, while From and To are still what `b` set, puts back the From and To from before it.
   They are kept for the session only; a later change of From or To makes the next `b` start from
   the selected deal again. A change of the other filters, or of the sort, between the two presses
-  does not. Chosen by the user; the second sentence settled on 2026-12-06, when P9-2 was built.
+  does not. Chosen by the user on 2026-12-06.
   With no deal selected, `b` still puts the earlier From and To back when From and To are still what
   it set, as when a filter has left the list empty; with nothing to put back and no deal it does
   nothing (the user, 2026-12-06). A scan that is stopped or fails leaves what `b` remembers as it

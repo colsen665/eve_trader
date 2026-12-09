@@ -14,11 +14,11 @@ list. Its figures change with every scan, and it can drop out of the list withou
 - A favorite is a pair of stations, source and destination, kept between runs until the user removes
   it. Chosen by the user. The file is `favorites.json` beside the saved settings, through the same
   store, so the page keeps favorites too (plan).
-- `m` in the list marks or unmarks the selected deal's pair, and `M` opens the favorites window,
-  which lists each pair with the figures last seen and when. The keys were chosen by the user on
-  2026-12-08, from those free. A `+` after a row's re-check mark says its pair is a favorite. `m`
-  and `M` work while a re-check, a search in memory, or `i` runs, since they start no search and
-  change no row; a search that is running does not check a favorite marked after it started.
+- `m` in the list marks or unmarks the selected deal's pair, and `M` shows the favorites (below).
+  The keys were chosen by the user on 2026-12-08, from those free. A `+` after a row's re-check
+  mark says its pair is a favorite. `m` and `M` work while a re-check, a search in memory, or `i`
+  runs, since they start no search and change no row; a search that is running does not check a
+  favorite marked after it started.
 - A search covers a pair by the rule of the items of interest (ADR 0015): its places, security
   ranges and structures allow both stations, its route security and jump limit allow the way
   between them, and it fetched the sell book of the source's region and the buy book of the
@@ -32,23 +32,20 @@ list. Its figures change with every scan, and it can drop out of the list withou
   a favorite out; the red strike-out until removal is as chosen above.
 - A deal that is one of a result's other places to deliver (ADR 0019) counts as a deal between its
   source and that place (plan).
-- The favorites window removes a favorite (`d`), moves it up or down (`K`, `J`), and selects its
-  deal in the list when the list has one between the pair's stations (`Enter`); `Up`, `Down`, `j`,
-  `k`, `PgUp`, `PgDn`, `Home`, and `End` move the cursor, and any other key closes it, as in the
-  other popups (plan). Each change is kept at once. Replaced by the favorites list below (P12-4).
-- Favorites as the list, chosen by the user on 2026-12-08 so that a favorite can be acted on as a
-  deal in the list is: `M` switches the list to the favorites, one row per favorite in their order,
-  with the same table, details pane and keys, and `M` goes back to the search's list. The keys that
-  act on the selected deal work on a favorite's row: the details (`Tab`), `e`, `r`, `c` and `C`, `m`
-  (which takes the mark off), and `/`, `n`, `N`; `d`, `K` and `J` remove and move it as in the
-  window. The keys that change the search (`f`, `v`, `u`, `s`, `S`, `F`, `b`, `i`) go back to the
-  search's list and do there what they do (chosen by the user: deal keys only). `Enter` selects the
+- Favorites as the list, chosen by the user on 2026-12-08, in place of a window first built for
+  them so that a favorite can be acted on as a deal in the list is: `M` switches the list to the
+  favorites, one row per favorite in their order, with the same table, details pane and keys, and
+  `M` goes back to the search's list. The keys that act on the selected deal work on a favorite's
+  row: the details (`Tab`), `e`, `r`, `c` and `C`, `m` (which takes the mark off), and `/`, `n`,
+  `N`; `d` removes it and `K` and `J` move it up and down, each change kept at once (plan). The
+  keys that change the search (`f`, `v`, `u`, `s`, `S`, `F`, `b`, `i`) go back to the search's
+  list and do there what they do (chosen by the user: deal keys only). `Enter` selects the
   favorite's deal in the search's list and shows that list when it has one, and otherwise says so
   and stays (plan). `Esc` stops a fetch as in the list, and otherwise does nothing; `?`, `w`, and
-  `q` are as in the list; a key with Ctrl does nothing, so Ctrl-D removes nothing (plan). Each list
-  keeps its own selection when the other is shown (plan).
+  `q` are as in the list; a key with Ctrl does nothing, so Ctrl-D removes nothing (plan). Each
+  list keeps its own selection when the other is shown (plan).
 - A favorite's row shows the deal the last search found between its stations, or `between`'s deal,
-  with its items in the details; a gone favorite is struck out in red as in the window (plan). The
+  with its items in the details; a gone favorite is struck out in red (plan). The
   row is the list's own where the list has a deal between the same two stations. A search that
   finds no deal, or does not cover the pair, leaves the row of the deal found before, which is
   then struck out or marked as not covered; a favorite with no deal found in the run shows its
