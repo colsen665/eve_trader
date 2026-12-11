@@ -6,6 +6,10 @@ use crate::tui::form::{Form, hint, label};
 const LABEL: usize = 16;
 const VALUE: usize = 22;
 
+/// The widest a dialog from the space menu is: the narrowest screen, where a hint is beside its
+/// field too (`beside`).
+const DIALOG_WIDTH: u16 = 80;
+
 pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let Some(form) = &app.form else { return };
     let title = match form.kind {
@@ -15,17 +19,42 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::bordered().title(format!(" {title} "));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let width = usize::from(inner.width);
+    let rows = rows(form, usize::from(inner.width), usize::from(inner.height));
+    frame.render_widget(Paragraph::new(rows), inner);
+}
+
+/// A dialog with some of a form's fields from the space menu (ADR 0036), in the middle of `area`,
+/// over the list. Its rows are the form's.
+pub(super) fn dialog(frame: &mut Frame, area: Rect, app: &App) {
+    let Some(form) = &app.form else { return };
+    let width = area.width.min(DIALOG_WIDTH);
+    let inner_width = usize::from(width.saturating_sub(2));
+    // The window is as high as the rows need, or as the area allows, where they scroll.
+    let rows = rows(form, inner_width, usize::MAX);
+    let window = super::popups::centered(area, width, rows.len());
+    let block = Block::bordered().title(format!(" {} ", form.title().unwrap_or_default()));
+    let inner = block.inner(window);
     let height = usize::from(inner.height);
-    let fields = form.kind.fields();
+    let rows = match rows.len() <= height {
+        true => rows,
+        false => self::rows(form, inner_width, height),
+    };
+    frame.render_widget(Clear, window);
+    frame.render_widget(block, window);
+    frame.render_widget(Paragraph::new(rows), inner);
+}
+
+/// The rows of a form in `height` rows of `width` columns: the fields, an empty row, and the
+/// notes. The notes keep their rows at the bottom. Where the fields and the notes do not fit, the
+/// fields scroll in the rows the notes leave, at least `LEAST` of them: the notes are cut from
+/// their end before the focused field goes out of view (ADR 0035).
+fn rows(form: &Form, width: usize, height: usize) -> Vec<Line<'static>> {
+    let fields = form.fields();
     let mut lines: Vec<Line> = fields
         .iter()
         .map(|&field| line(form, field, width))
         .collect();
     let notes = notes(form, width);
-    // The notes keep their rows at the bottom, after an empty row. Where the fields and the notes
-    // do not fit, the fields scroll in the rows the notes leave, at least `LEAST` of them: the
-    // notes are cut from their end before the focused field goes out of view (ADR 0035).
     let kept = notes.len() + 1;
     let room = match lines.len() + kept <= height {
         true => lines.len(),
@@ -53,7 +82,7 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App) {
             .map(|(text, style)| Line::styled(text, style)),
     );
     rows.truncate(height);
-    frame.render_widget(Paragraph::new(rows), inner);
+    rows
 }
 
 /// The fewest rows the fields keep where they scroll: the focused one between the two lines that
@@ -164,20 +193,44 @@ fn notes(form: &Form, width: usize) -> Vec<Styled> {
     };
     add(&format!("{}: {side}", label(form.focus)), style);
     if form.kind == FormKind::Display {
-        add("", grey);
-        add(
-            "Each filter is off while it is blank. A best bid is left out of the prices until the \
-             ones behind it pass, and what is bought is never filtered. NPC buy orders, taken to \
-             be those lasting over 90 days whose station's owner demands the type, which is not \
-             verified in game outside The Forge, are left out entirely unless NPC buy orders is \
-             on, and then are never filtered.",
-            grey,
-        );
-        add(
-            "* compares with the destination's sell orders. Those that are not in memory are \
-             fetched. Nothing else here fetches anything.",
-            grey,
-        );
+        // A dialog with some of the fields has the paragraphs that explain what it shows.
+        const BLANK: &str = "Each filter is off while it is blank. A best bid is left out of \
+             the prices until the ones behind it pass, and what is bought is never filtered. ";
+        const NPC: &str = "NPC buy orders, taken to be those lasting over 90 days whose \
+             station's owner demands the type, which is not verified in game outside The Forge, \
+             are left out entirely unless NPC buy orders is on, and then are never filtered.";
+        const STAR: &str = "* compares with the destination's sell orders. Those that are not in \
+             memory are fetched. Nothing else here fetches anything.";
+        let shows = |fields: &[Field]| fields.iter().any(|field| form.fields().contains(field));
+        let filter = [
+            Field::MinBids,
+            Field::MinVolume,
+            Field::MaxSpread,
+            Field::MinImbalance,
+        ];
+        let star = form
+            .fields()
+            .iter()
+            .any(|&field| hint(field).ends_with('*'));
+        let paragraphs: Vec<String> = match form.is_part() {
+            // The form has the first two as one paragraph.
+            false => vec![format!("{BLANK}{NPC}"), STAR.to_string()],
+            true => [
+                (shows(&filter), BLANK.trim_end()),
+                (shows(&[Field::IncludeNpcOrders]), NPC),
+                (star, STAR),
+            ]
+            .into_iter()
+            .filter(|(applies, _)| *applies)
+            .map(|(_, text)| text.to_string())
+            .collect(),
+        };
+        if !paragraphs.is_empty() {
+            add("", grey);
+        }
+        for paragraph in &paragraphs {
+            add(paragraph, grey);
+        }
     }
     notes
 }
@@ -217,5 +270,64 @@ mod tests {
                 assert!(before.start.abs_diff(after.start) <= 2, "{room} {focus}");
             }
         }
+    }
+
+    fn dialog_text(form: &Form, width: usize, height: usize) -> String {
+        let rows = rows(form, width, height);
+        assert!(rows.len() <= height);
+        rows.iter()
+            .map(|row| row.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_dialog_that_is_too_tall_scrolls_to_the_focus_as_the_form_does() {
+        let settings = crate::options::Settings::default();
+        let fields = vec![
+            Field::MinVolume,
+            Field::MaxSpread,
+            Field::MinImbalance,
+            Field::Depth,
+        ];
+        let mut form = Form::group(FormKind::Display, &settings, "market", fields);
+        form.focus = Field::Depth;
+        for height in 5..=12 {
+            let shown = dialog_text(&form, 78, height);
+            assert!(shown.contains("> Depth"), "{height}: {shown}");
+        }
+        let shown = dialog_text(&form, 78, 5);
+        assert!(shown.contains("↑ 2 more"), "{shown}");
+        // With room, every field is there and nothing counts the hidden ones.
+        let shown = dialog_text(&form, 78, 40);
+        assert!(
+            shown.contains("Min volume") && !shown.contains("more"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_bids_dialog_has_the_paragraphs_of_the_fields_it_shows() {
+        let settings = crate::options::Settings::default();
+        let notes = |field| {
+            let form = Form::field(FormKind::Display, &settings, field);
+            let text = dialog_text(&form, 78, 40);
+            (
+                text.contains("Each filter is off while it is blank"),
+                text.contains("NPC buy orders, taken to be"),
+                text.contains("* compares with"),
+            )
+        };
+        assert_eq!(notes(Field::MinBids), (true, false, false));
+        assert_eq!(notes(Field::MaxSpread), (true, false, true));
+        assert_eq!(notes(Field::IncludeNpcOrders), (false, true, false));
+        assert_eq!(notes(Field::Depth), (false, false, false));
+        assert_eq!(notes(Field::SkipBids), (false, false, false));
+        // The whole form has the first two together, and the third.
+        let whole = Form::new(FormKind::Display, &settings);
+        let text = dialog_text(&whole, 78, 60);
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("never filtered. NPC buy orders"), "{text}");
+        assert!(text.contains("* compares with"));
     }
 }

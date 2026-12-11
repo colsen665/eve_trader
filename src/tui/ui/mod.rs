@@ -19,7 +19,7 @@ mod tests;
 pub(super) use popups::KEYS as HELP_KEYS;
 
 use super::app::{App, Job, Layout, Listing, Overlay, Pane};
-use super::form::FormKind;
+use super::form::{Form, FormKind};
 use super::row::{Results, Row, State};
 use crate::deals::SortKey;
 use crate::deals::steady::BidFilter;
@@ -75,12 +75,17 @@ pub(super) fn draw(frame: &mut Frame, app: &App, info: &Info) -> Layout {
     }
     let [body, footer] = Split::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(area);
     let mut layout = Layout::default();
+    // A dialog from the space menu is drawn over the list, which the whole form replaces.
+    let dialog = app.form.as_ref().is_some_and(Form::is_part);
     if app.shows_progress() {
         progress::draw(frame, body, app, info);
-    } else if app.form.is_some() {
+    } else if app.form.is_some() && !dialog {
         forms::draw(frame, body, app);
     } else if let Some(results) = &app.results {
         layout = results_screen(frame, body, app, results, info);
+    }
+    if dialog {
+        forms::dialog(frame, body, app);
     }
     draw_footer(frame, footer, app, info.page);
     match &app.overlay {
@@ -99,6 +104,7 @@ pub(super) fn draw(frame: &mut Frame, app: &App, info: &Info) -> Layout {
                 layout.popup = characters::draw(frame, body, dialog);
             }
         }
+        Overlay::Menu(menu) => popups::menu(frame, body, menu, app.offers_presets),
     }
     layout
 }
@@ -424,6 +430,25 @@ fn footer_line(app: &App, page: bool) -> Footer {
             ("d", "deletes"),
             ("Esc", "closes"),
         ]),
+        (Overlay::Menu(menu), _, _) if menu.search.is_some() => spread(&[
+            ("type", "narrows"),
+            ("Up, Down", "select"),
+            ("Enter", "opens"),
+            ("Tab", "back"),
+            ("Esc", "leaves"),
+        ]),
+        (Overlay::Menu(menu), _, _) => {
+            let mut pairs = vec![("a letter", "goes on")];
+            if menu.level.has_whole() {
+                pairs.push(("Space", "opens this level"));
+            }
+            match menu.at_top() {
+                true => pairs.extend([("/", "searches"), ("Tab/Backspace", "close")]),
+                false => pairs.push(("Tab/Backspace", "up a level")),
+            }
+            pairs.push(("Esc", "leaves"));
+            spread(&pairs)
+        }
         (Overlay::Characters, _, _) => spread(&[
             ("Up, Down", "select"),
             ("g, Enter", "set the route or ask again"),
@@ -432,6 +457,21 @@ fn footer_line(app: &App, page: bool) -> Footer {
         ]),
         (_, _, Some(Job::Scan | Job::Extend)) => {
             quits(page, spread(&[("Esc", "stops")]), ("q", "quits"))
+        }
+        (_, Some(dialog), _) if dialog.is_part() => {
+            let mut pairs = Vec::new();
+            if dialog.fields().len() > 1 {
+                pairs.push(("Tab", "next field"));
+            }
+            if dialog.can_go_back() {
+                pairs.push(("Tab", "back"));
+            }
+            pairs.push(match dialog.focus.is_flag() {
+                true => ("Space", "toggles"),
+                false => ("Ctrl-U", "clears"),
+            });
+            pairs.extend([("Enter", "applies and searches"), ("Esc", "discards")]);
+            spread(&pairs)
         }
         (_, Some(form_state), _) => match (form_state.kind, app.results.is_some()) {
             (FormKind::Filters, false) => quits(page, filters(("Enter", "runs")), ("Esc", "quits")),
@@ -450,43 +490,38 @@ fn footer_line(app: &App, page: bool) -> Footer {
         (_, None, Some(Job::Interest | Job::Favorite)) => {
             quits(page, spread(&[("Esc", "stops the fetch")]), ("q", "quits"))
         }
-        // With `g` the line is no wider than 80 columns, as before it: its words are shorter.
-        _ if app.listing == Listing::Favorites => quits(
+        // The lists' lines have no quit: `spc menu` took its room, and the help lists `q`. With `g`
+        // and the menu the lists' lines are no wider than 80 columns: `check` is `chk`.
+        _ if app.listing == Listing::Favorites => waypoints(
             page,
-            waypoints(
-                page,
-                dense(&[
-                    ("M", "deals"),
-                    ("Enter", "list"),
-                    ("r", "check"),
-                    ("e", "order"),
-                    (popups::G, "go"),
-                    ("c/C", "name"),
-                    ("d/m", "del"),
-                    ("K/J", "move"),
-                    ("?", "help"),
-                ]),
-            ),
-            ("q", "quit"),
+            dense(&[
+                ("M", "deals"),
+                ("Enter", "list"),
+                ("r", "chk"),
+                ("e", "order"),
+                (popups::G, "go"),
+                ("c/C", "name"),
+                ("d/m", "del"),
+                ("K/J", "move"),
+                ("spc", "menu"),
+                ("?", "help"),
+            ]),
         ),
-        _ => quits(
+        _ => waypoints(
             page,
-            waypoints(
-                page,
-                dense(&[
-                    ("f", "filter"),
-                    ("v", "bids"),
-                    ("u", "scan"),
-                    ("r", "check"),
-                    ("i", "items"),
-                    ("b", "both"),
-                    ("m/M", "fav"),
-                    ("e", "order"),
-                    (popups::G, "go"),
-                    ("?", "help"),
-                ]),
-            ),
-            ("q", "quit"),
+            dense(&[
+                ("f", "filter"),
+                ("v", "bids"),
+                ("u", "scan"),
+                ("r", "chk"),
+                ("i", "items"),
+                ("b", "both"),
+                ("m/M", "fav"),
+                ("e", "order"),
+                (popups::G, "go"),
+                ("spc", "menu"),
+                ("?", "help"),
+            ]),
         ),
     }
 }

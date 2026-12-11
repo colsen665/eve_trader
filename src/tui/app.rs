@@ -3,6 +3,7 @@
 
 use super::form::{Form, FormKind};
 use super::keys::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use super::menu::{self, Leaf, Menu, Pressed};
 use super::order;
 use super::row::{self, Answer, Results, Row};
 use super::waypoint::{self, Dialog, Jumps, Known, Said, Stop};
@@ -131,6 +132,8 @@ pub enum Overlay {
     Presets(usize),
     /// The character dialog of the waypoints, which [`App::dialog`] holds (ADR 0032).
     Characters,
+    /// The space menu (ADR 0036). The footer's status is left as it was.
+    Menu(Menu),
 }
 
 /// The most characters of a preset's name.
@@ -359,7 +362,7 @@ impl App {
     }
 
     /// Shows `listing`, where it was left.
-    fn switch(&mut self, listing: Listing) {
+    pub(super) fn switch(&mut self, listing: Listing) {
         if self.listing == listing {
             return;
         }
@@ -567,6 +570,7 @@ impl App {
             Overlay::Overwrite(name) => return self.overwrite_key(key.code, control, &name),
             Overlay::Presets(at) => return self.presets_key(key.code, control, at),
             Overlay::Characters => return self.characters_key(key.code),
+            Overlay::Menu(menu) => return self.menu_key(key.code, control, menu),
             Overlay::Order(_) if key.code == KeyCode::Char('c') => return Action::Send,
             Overlay::Help | Overlay::Warnings | Overlay::Order(_) => {
                 self.popup_key(key.code);
@@ -596,7 +600,14 @@ impl App {
             return Action::None;
         };
         // Ctrl-S and Ctrl-O act in the filters form, where the view offers presets.
-        let presets = presets && form.kind == FormKind::Filters;
+        let presets = presets && form.kind == FormKind::Filters && !form.is_part();
+        if code == KeyCode::Tab
+            && let Some(menu) = form.take_back()
+        {
+            self.form = None;
+            self.overlay = Overlay::Menu(menu);
+            return Action::None;
+        }
         match code {
             KeyCode::Enter => return Action::Apply,
             KeyCode::Esc => {
@@ -631,7 +642,7 @@ impl App {
                 self.overlay = Overlay::None;
                 return Action::None;
             }
-            _ => edit_line(code, control, &mut text, NAME_LEN),
+            _ => _ = edit_line(code, control, &mut text, NAME_LEN),
         }
         self.overlay = Overlay::PresetName(text);
         Action::None
@@ -858,13 +869,18 @@ impl App {
                 self.overlay = Overlay::None;
                 return Action::None;
             }
-            _ => edit_line(code, control, &mut text, usize::MAX),
+            _ => _ = edit_line(code, control, &mut text, usize::MAX),
         }
         self.overlay = Overlay::Find(text);
         Action::None
     }
 
     fn table_key(&mut self, code: KeyCode) -> Action {
+        // The menu leaves the footer's status as it was, so that Esc leaves nothing changed.
+        if code == KeyCode::Char(' ') && self.results.is_some() {
+            self.open(Overlay::Menu(Menu::new()));
+            return Action::None;
+        }
         self.status = None;
         if self.results.is_none() {
             return match code {
@@ -941,6 +957,128 @@ impl App {
                 return Action::Search;
             }
             _ => self.move_key(code),
+        }
+        Action::None
+    }
+
+    /// Keys of the space menu (ADR 0036): a letter goes down a level or opens what it names, Space
+    /// opens the level reached as a whole, Tab and Backspace go up one level and at the top close
+    /// the menu, `/` at the top searches, and Esc leaves. A key that is not in the level is said
+    /// and the menu stays. Nothing times out.
+    fn menu_key(&mut self, code: KeyCode, control: bool, mut menu: Menu) -> Action {
+        let editing = code == KeyCode::Backspace
+            && menu
+                .search
+                .as_ref()
+                .is_some_and(|search| !search.query.is_empty());
+        match code {
+            KeyCode::Esc => {
+                self.overlay = Overlay::None;
+                return Action::None;
+            }
+            KeyCode::Tab | KeyCode::Backspace if !editing => {
+                self.overlay = menu.back().map_or(Overlay::None, Overlay::Menu);
+                return Action::None;
+            }
+            _ if menu.search.is_some() => return self.search_key(code, control, menu),
+            _ => {}
+        }
+        let key = match code {
+            KeyCode::Char(letter) if !control => Some(letter),
+            _ => None,
+        };
+        let pressed = key.map_or(Pressed::Missing, |key| menu.press(key, self.offers_presets));
+        match (pressed, key) {
+            (Pressed::Down(level), Some(key)) => menu = menu.down(key, level),
+            (Pressed::Search, _) => menu = menu.searching(),
+            (Pressed::Act(leaf), _) => {
+                self.overlay = Overlay::None;
+                self.status = None;
+                return self.act_from(leaf, menu);
+            }
+            _ => {
+                let name = match key {
+                    Some(' ') => "Space".to_string(),
+                    Some(letter) => format!("'{letter}'"),
+                    None => "That key".to_string(),
+                };
+                menu.said = Some(format!("{name} is not in this menu"));
+            }
+        }
+        self.overlay = Overlay::Menu(menu);
+        Action::None
+    }
+
+    /// Keys of the menu's search that are its own, Esc, Tab and an empty query's Backspace having
+    /// been taken by `menu_key`: Up and Down select among the entries the query matches, Enter
+    /// opens the selected one as its letters would, and the rest edits the query.
+    fn search_key(&mut self, code: KeyCode, control: bool, mut menu: Menu) -> Action {
+        let Some(selected) = menu.search.as_ref().map(|search| search.selected) else {
+            return Action::None;
+        };
+        match code {
+            KeyCode::Enter => {
+                if let Some(entry) = menu.found(self.offers_presets).get(selected) {
+                    self.overlay = Overlay::None;
+                    self.status = None;
+                    return self.act_from(entry.leaf, menu);
+                }
+            }
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                let last = menu.found(self.offers_presets).len().saturating_sub(1);
+                if let Some(search) = menu.search.as_mut() {
+                    search.selected = moved(code, selected, last, 10, false).unwrap_or(0);
+                }
+            }
+            _ => {
+                if let Some(search) = menu.search.as_mut()
+                    && edit_line(code, control, &mut search.query, menu::QUERY_LEN)
+                {
+                    search.selected = 0;
+                }
+            }
+        }
+        self.overlay = Overlay::Menu(menu);
+        Action::None
+    }
+
+    /// `menu_act`, where a one-field dialog it opens keeps `from`, the menu to go back to.
+    fn act_from(&mut self, leaf: Leaf, from: Menu) -> Action {
+        let action = self.menu_act(leaf);
+        if matches!(leaf, Leaf::Field(..))
+            && let Some(form) = &mut self.form
+        {
+            form.set_back(from);
+        }
+        action
+    }
+
+    /// Does what the menu reached. The forms open as `f` and `v` open them, in the deals' list,
+    /// and a job that runs stands in the way as it does for them.
+    fn menu_act(&mut self, leaf: Leaf) -> Action {
+        // The whole forms replace the list and open in the deals'. A dialog is drawn over what is
+        // shown, the favorites too; a leaf not named here stays over them.
+        if matches!(leaf, Leaf::Form(_) | Leaf::OpenPreset | Leaf::StorePreset) {
+            self.switch(Listing::Deals);
+        }
+        if self.job.is_some() {
+            self.complain(self.busy());
+            return Action::None;
+        }
+        match leaf {
+            Leaf::Form(kind) => self.open_form(kind),
+            Leaf::Field(kind, field) => {
+                self.form = Some(Form::field(kind, &self.settings, field));
+            }
+            Leaf::Group(kind, level) => {
+                let (name, fields) = (level.name, level.fields());
+                self.form = Some(Form::group(kind, &self.settings, name, fields));
+            }
+            Leaf::OpenPreset | Leaf::StorePreset => {
+                self.open_form(FormKind::Filters);
+                let letter = if leaf == Leaf::OpenPreset { 'o' } else { 's' };
+                return self.form_key(KeyCode::Char(letter), true);
+            }
         }
         Action::None
     }
@@ -1213,15 +1351,20 @@ impl App {
 }
 
 /// Edits `text` as a line of at most `most` characters: a character is added, Backspace takes one
-/// off, and Ctrl-U clears it. Any other key does nothing.
-fn edit_line(code: KeyCode, control: bool, text: &mut String, most: usize) {
+/// off, and Ctrl-U clears it. Any other key does nothing. Says whether the text changed.
+fn edit_line(code: KeyCode, control: bool, text: &mut String, most: usize) -> bool {
     match code {
-        KeyCode::Backspace => {
-            text.pop();
+        KeyCode::Backspace => text.pop().is_some(),
+        KeyCode::Char('u') if control => {
+            let had = !text.is_empty();
+            text.clear();
+            had
         }
-        KeyCode::Char('u') if control => text.clear(),
-        KeyCode::Char(letter) if !control && text.chars().count() < most => text.push(letter),
-        _ => {}
+        KeyCode::Char(letter) if !control && text.chars().count() < most => {
+            text.push(letter);
+            true
+        }
+        _ => false,
     }
 }
 

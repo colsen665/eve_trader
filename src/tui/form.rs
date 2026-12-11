@@ -2,6 +2,7 @@
 //! the bid filters and whether NPC buy orders take part, which are applied to what is in memory.
 //! They hold text, and `Options` says what it means.
 
+use super::menu::Menu;
 use crate::options::{Field, Mistake, Settings};
 use crate::presets::{FIELDS, Preset, Value};
 
@@ -12,6 +13,14 @@ pub enum FormKind {
 }
 
 impl FormKind {
+    /// What the group titles of the space menu's dialogs call the form.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Filters => "Filters",
+            Self::Display => "Bids dialog",
+        }
+    }
+
     pub fn fields(self) -> &'static [Field] {
         match self {
             Self::Filters => &FIELDS,
@@ -28,39 +37,112 @@ impl FormKind {
     }
 }
 
+/// What a dialog from the space menu shows of its kind's fields (ADR 0036).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// One field, titled with its label.
+    Field,
+    /// The fields of a group of the tree, titled with its name.
+    Group(&'static str),
+}
+
 /// A form being filled in, and what was wrong when it was last applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Form {
     pub kind: FormKind,
     pub focus: Field,
+    /// The fields shown: all of the kind's, or those of a dialog from the space menu. Never empty.
+    fields: Vec<Field>,
+    /// Set in a dialog that has some of the kind's fields only.
+    part: Option<Part>,
     typed: Settings,
     mistakes: Vec<Mistake>,
     /// The fields the loaded preset lacks, kept as they were (ADR 0033).
     unsaved: Vec<Field>,
     /// Something that belongs to no field: a note, or why nothing can be found.
     pub note: Option<String>,
+    /// The menu a one-field dialog was opened from, which Tab goes back to (ADR 0036).
+    back: Option<Menu>,
 }
 
 impl Form {
     pub fn new(kind: FormKind, settings: &Settings) -> Self {
+        Self::of(kind, settings, kind.fields().to_vec(), None)
+    }
+
+    /// A dialog with the one field `field` of the kind's. It is applied as the whole form is, and
+    /// changes that field alone.
+    pub fn field(kind: FormKind, settings: &Settings, field: Field) -> Self {
+        Self::of(kind, settings, vec![field], Some(Part::Field))
+    }
+
+    /// A dialog with the fields `fields` of the kind's, under the name of their group, with the
+    /// focus on the first.
+    pub fn group(
+        kind: FormKind,
+        settings: &Settings,
+        name: &'static str,
+        fields: Vec<Field>,
+    ) -> Self {
+        Self::of(kind, settings, fields, Some(Part::Group(name)))
+    }
+
+    fn of(kind: FormKind, settings: &Settings, fields: Vec<Field>, part: Option<Part>) -> Self {
+        debug_assert!(!fields.is_empty(), "a form with no field");
         let mut typed = Settings::default();
         for &field in kind.fields() {
             typed.set(field, settings.get(field));
         }
         Self {
             kind,
-            focus: kind.fields()[0],
+            focus: fields[0],
+            fields,
+            part,
             typed,
             mistakes: Vec::new(),
             unsaved: Vec::new(),
             note: None,
+            back: None,
         }
+    }
+
+    /// The fields shown, in order.
+    pub fn fields(&self) -> &[Field] {
+        &self.fields
+    }
+
+    /// Whether this is a dialog with some of the kind's fields, not the whole form.
+    pub fn is_part(&self) -> bool {
+        self.part.is_some()
+    }
+
+    /// Whether Tab goes back to the menu the dialog was opened from.
+    pub fn can_go_back(&self) -> bool {
+        self.back.is_some()
+    }
+
+    /// Sets the menu the dialog was opened from.
+    pub fn set_back(&mut self, from: Menu) {
+        self.back = Some(from);
+    }
+
+    /// The menu the dialog was opened from, which Tab goes back to; `None` once taken.
+    pub fn take_back(&mut self) -> Option<Menu> {
+        self.back.take()
+    }
+
+    /// The title of a dialog with some of the fields, `None` for the whole form.
+    pub fn title(&self) -> Option<String> {
+        Some(match self.part? {
+            Part::Field => label(self.fields[0]).to_string(),
+            Part::Group(name) => format!("{}: {name}", self.kind.name()),
+        })
     }
 
     /// `base` with what is typed here. A blank field is at its default.
     pub fn settings(&self, base: &Settings) -> Settings {
         let mut settings = base.clone();
-        for &field in self.kind.fields() {
+        for &field in &self.fields {
             settings.set_typed(field, self.typed.get(field));
         }
         settings
@@ -69,7 +151,7 @@ impl Form {
     /// The fields as they are typed, empty ones included, kept under `name`. For the filters form;
     /// the other form's fields are not a preset's (ADR 0033).
     pub fn preset(&self, name: &str) -> Preset {
-        let values = self.kind.fields().iter().map(|&field| {
+        let values = self.fields.iter().map(|&field| {
             let value = match field.is_flag() {
                 true => Value::Flag(self.is_on(field)),
                 false => Value::Text(self.text(field).to_string()),
@@ -127,13 +209,12 @@ impl Form {
     }
 
     pub fn previous(&mut self) {
-        self.step(self.kind.fields().len() - 1);
+        self.step(self.fields.len() - 1);
     }
 
     fn step(&mut self, by: usize) {
-        let fields = self.kind.fields();
-        let at = fields.iter().position(|field| *field == self.focus);
-        self.focus = fields[(at.unwrap_or(0) + by) % fields.len()];
+        let at = self.fields.iter().position(|field| *field == self.focus);
+        self.focus = self.fields[(at.unwrap_or(0) + by) % self.fields.len()];
     }
 
     pub fn type_char(&mut self, letter: char) {
@@ -176,11 +257,11 @@ impl Form {
 
     /// Shows what is wrong. The first field with a mistake gets the focus.
     pub fn set_mistakes(&mut self, mistakes: Vec<Mistake>) {
-        let fields = self.kind.fields();
         let (here, elsewhere): (Vec<Mistake>, Vec<Mistake>) = mistakes
             .into_iter()
-            .partition(|mistake| fields.contains(&mistake.field));
-        let first = fields
+            .partition(|mistake| self.fields.contains(&mistake.field));
+        let first = self
+            .fields
             .iter()
             .find(|field| here.iter().any(|mistake| mistake.field == **field));
         self.focus = first.copied().unwrap_or(self.focus);

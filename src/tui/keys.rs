@@ -206,6 +206,7 @@ mod tests {
             "End" => (("End", false, false), plain(KeyCode::End)),
             "PgUp" => (("PageUp", false, false), plain(KeyCode::PageUp)),
             "PgDn" => (("PageDown", false, false), plain(KeyCode::PageDown)),
+            "Space" => ((" ", false, false), plain(KeyCode::Char(' '))),
             "Tab" => (("Tab", false, false), plain(KeyCode::Tab)),
             "Enter" => (("Enter", false, false), plain(KeyCode::Enter)),
             "Esc" => (("Escape", false, false), plain(KeyCode::Esc)),
@@ -387,6 +388,27 @@ mod tests {
         running.job = Some(Job::Recheck);
         assert_eq!(running.on_key(letter('a')), Action::None);
         assert!(running.status.as_ref().unwrap().1);
+    }
+
+    #[test]
+    fn space_opens_the_menu_in_the_page_without_p_and_the_browser_does_not_scroll() {
+        use crate::tui::app::Overlay;
+        use crate::tui::menu::Menu;
+        let space = from_dom(" ", false, false, false, false).unwrap();
+        assert!(takes_from_browser(&space), "Space would scroll the page");
+        let mut page = app(3);
+        // As the page sets it up (`web::View::new`).
+        page.offers_presets = false;
+        assert_eq!(page_action(&mut page, space), Action::None);
+        assert_eq!(page.overlay, Overlay::Menu(Menu::new()));
+        page.on_key(letter('p'));
+        let mut wrong = Menu::new();
+        wrong.said = Some("'p' is not in this menu".to_string());
+        assert_eq!(page.overlay, Overlay::Menu(wrong));
+        // `f` and Space open the filters form as in the terminal.
+        page.on_key(letter('f'));
+        assert_eq!(page.on_key(space), Action::None);
+        assert!(page.form.is_some());
     }
 
     #[test]

@@ -69,7 +69,8 @@ impl View {
         };
         let kept = favorites::load_from(&*texts);
         let mut app = App::opened(settings, saved.note, kept, notes);
-        // The page keeps no presets, and Ctrl-S and Ctrl-O are the browser's (ADR 0033).
+        // The page keeps no presets, and Ctrl-S and Ctrl-O are the browser's (ADR 0033). The space
+        // menu reads this too: its tree and popup have no `p` (ADR 0036).
         app.offers_presets = false;
         // It has no fetch between scans, so nothing for `a` to add (ADR 0030).
         app.offers_found = false;

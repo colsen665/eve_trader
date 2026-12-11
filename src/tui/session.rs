@@ -1,7 +1,7 @@
 //! What the view does outside of itself: it fetches, searches, and keeps settings. Each job is a
 //! task with a number, and what an older one still reports is ignored.
 
-use super::app::{Action, App, Job};
+use super::app::{Action, App, Job, Listing};
 use super::form::FormKind;
 use super::row::{Answer, Results, Row, State};
 #[cfg(not(target_arch = "wasm32"))]
@@ -656,6 +656,11 @@ impl Session {
         form.forget_unsaved();
         // Only the filters form scans.
         let scan = (form.kind == FormKind::Filters).then_some(Freshness::Cached);
+        // A dialog opened over the favorites, applied, shows the deals' list, where the whole
+        // form opened with `f` from the favorites ends too.
+        if form.is_part() {
+            app.switch(Listing::Deals);
+        }
         let both = self.both.clone();
         if !self.proceed(app, settings, options, plan, scan, both) {
             app.complain("There is nothing in memory to search. f asks for filters");

@@ -267,6 +267,7 @@ Keys of the list, which `?` also shows:
 | --- | --- |
 | `f` | The filter form: what is fetched and carried. With the same places, securities, jumps, and structures it searches what is in memory, and otherwise it scans |
 | `v` | The display form: the bid filters, whether NPC buy orders take part, and how many hauls are listed. It searches what is in memory, and fetches only the destination's sell orders when a filter compares with them |
+| `Space` | The menu: a letter goes down one level of a tree, `Space` opens the level reached as a whole, `Tab` and `Backspace` go up one level, and `/` searches it (*The space menu*). `Esc` leaves it |
 | `u` | Scan again with the settings on screen, asking ESI about every page |
 | `a` | With `--contracts`, add the contracts the fetch between scans has found since the scan on screen, the count in the line above the list, to that scan's data, and search again in memory with the settings on screen, asking ESI for nothing. With none found it says so and changes nothing. A re-check, `i`, and `r` on a favorite refuse it, and a scan takes no keys. Not in the page, which has no fetch between scans |
 | `r` | Re-check the selected haul: fetch only its items, and show what changed |
@@ -289,6 +290,61 @@ Keys of the list, which `?` also shows:
 | `Home`, `End` | Go to the first or the last row of the pane |
 | `?` | The help |
 | `q`, `Ctrl-C` | Quit |
+
+#### The space menu
+
+In the list and in the favorites, `Space` starts a menu in the style of vim's leader key. A popup
+lists the keys of the level reached and what each opens. A letter goes down one level, `Space` opens
+the level reached as a whole, and a letter with nothing below it opens what it names at once. `Esc`
+leaves the menu with nothing changed, `Tab` and `Backspace` go up one level and at the top level
+close the menu, and a key that is not in the level is said in the popup, which stays; there is no
+timeout. In a text field of a form, `Space` is typed, so the menu starts from
+the lists only. `f` and `v` keep working. In the favorites the menu opens its whole forms over the list,
+as `f` and `v` do; a dialog for one field or group is drawn over the favorites, and Enter searches
+and shows the deals' list. While a scan or fetch runs it says so, as they do.
+
+| Keys after `Space` | Opens |
+| --- | --- |
+| `f` then `Space` | the filters form, whole |
+| `f f` `p` / `s` | from: place, security |
+| `f t` `p` / `s` | to: place, security |
+| `f w` `s` / `j` | way, the route: security, max jumps |
+| `f h` `v` / `b` / `c` | hold: volume (Cargo m3), budget, collateral |
+| `f c` `f` / `j` / `a` | costs: fixed, per jump, accounting |
+| `f p` | min profit, of a deal |
+| `f r` `d` / `i` | ROI: of the deal, of an item |
+| `f s` `s` / `c` / `n` | sources: structures, contracts, contract count |
+| `v` then `Space` | the bids dialog, whole |
+| `v b` `s` / `m` / `n` | bids: skip, min bids, NPC buy orders |
+| `v m` `v` / `s` / `i` | market: min volume, max spread, min imbalance |
+| `v d` | depth, the deals to list |
+| `p o` | presets: open, as `Ctrl-O` in the filters form |
+| `p s` | presets: store, as `Ctrl-S` in the filters form |
+| `/` | search the actions of the tree (below) |
+
+A letter that names one field opens a dialog over the list with that field alone, its note, and its
+current value; `Tab` there discards the value and goes back to the menu level the field was chosen
+from, or to the search with its query and selection; a group followed by `Space` opens a dialog
+with the group's fields only, which `Tab` moves between. The dialogs are the form's own editor
+limited to those fields, so `Enter` applies the value and searches again as the filters form or the
+bids dialog does, a value that does not read is said at its field and the dialog stays open, `Esc` discards the change, and a field that is on or
+off (structures, contracts, NPC buy orders) is turned by `Space` as in its form. `Ctrl-S` and `Ctrl-O`
+do nothing in a dialog; the whole-level `Space` at `f` and `v` still opens the full form. The footer
+of a dialog names its keys. The WASM build has the same dialogs. `p o` and `p s` open the filters form and
+then do what `Ctrl-O` and `Ctrl-S` do there, so `p o` with no preset saved says so over the open form. The WASM build has no presets,
+so its menu has no `p` and its search lists no preset. The footers of the list and of the favorites name the menu as `spc menu`; to keep them
+within 80 columns they no longer list `q quit` (the help does) and write `chk` for `check`. A browser passes
+`Space` to the WASM build and does not scroll it (checked by the user on 2026-12-10).
+
+`/` at the top level searches the tree. A query line is shown with, below it, every action of the
+tree as its whole path from the top, as `spc f filters > r ROI > i item`, that the query matches,
+updated at each key. The query is split at spaces into parts that must come in that order, each
+anywhere in the path and with case ignored: `ro item` finds the item's ROI, `way` finds both actions
+under `w way`, and `way jumps` finds max jumps alone. A space matches any text, and no other
+wildcard exists (`*` is a plain character). `Up` and `Down` select an entry and `Enter` opens it as
+its letters would; `Backspace` edits the query and on an empty one goes back to the top level, as
+`Tab` does; `Esc` leaves the menu. The entries are the actions (the fields, `p o`, `p s`), not the
+groups or the whole forms.
 
 In a form, `Tab`, `Shift-Tab`, `Up`, and `Down` move between the fields, space turns a flag such as
 *Structures* on or off, `Enter` runs, `Ctrl-U` clears a field, and `Esc` closes the form, or quits

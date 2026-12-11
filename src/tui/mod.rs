@@ -6,6 +6,7 @@ mod app;
 mod clipboard;
 mod form;
 pub mod keys;
+mod menu;
 mod order;
 mod row;
 mod session;

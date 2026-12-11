@@ -4755,3 +4755,139 @@ async fn shift_g_sends_to_a_character_not_in_game_and_keeps_the_dialog_open() {
         "{log:?}"
     );
 }
+
+// The one-field dialogs of the space menu (ADR 0036).
+
+/// Opens the dialog or the group that `keys` reach from the list.
+fn menu(view: &mut View, keys: &str) {
+    view.press(KeyCode::Char(' '));
+    view.type_text(keys);
+}
+
+#[tokio::test]
+async fn enter_in_a_field_dialog_applies_the_value_and_searches_again_in_memory() {
+    let mut view = View::with_deals("dialog_applies").await;
+    let requests = view.requests();
+    menu(&mut view, "fws");
+    let form = view.app.form.as_ref().unwrap();
+    assert_eq!(form.fields(), [Field::RouteSecurity]);
+    view.type_text("0.7");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(view.app.form.is_none(), "the dialog is closed");
+    assert_eq!(view.app.settings.get(Field::RouteSecurity), Some("0.7"));
+    let results = view.app.results.as_ref().unwrap();
+    assert_eq!(results.settings.get(Field::RouteSecurity), Some("0.7"));
+    // What it did not show is as it was, and nothing was fetched.
+    assert_eq!(view.app.settings.get(Field::From), Some("S1"));
+    assert_eq!(view.app.settings.get(Field::Cargo), Some("1000"));
+    assert_eq!(view.requests(), requests);
+    assert!(view.status().contains("1 filled"), "{}", view.status());
+    // The filters form shows the value, and it was saved.
+    view.press(KeyCode::Char('f'));
+    let form = view.app.form.as_ref().unwrap();
+    assert_eq!(form.text(Field::RouteSecurity), "0.7");
+    assert_eq!(view.saved().get(Field::RouteSecurity), Some("0.7"));
+}
+
+#[tokio::test]
+async fn enter_in_a_dialog_from_the_favorites_searches_and_shows_the_deals_as_f_does() {
+    let mut view = View::with_deals("dialog_from_favorites").await;
+    view.press(KeyCode::Char('M'));
+    menu(&mut view, "fws");
+    assert_eq!(view.app.listing, Listing::Favorites);
+    view.type_text("0.7");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(view.app.form.is_none());
+    assert_eq!(view.app.listing, Listing::Deals);
+    // The filters form's Enter from the favorites ends the same way.
+    view.press(KeyCode::Char('M'));
+    view.press(KeyCode::Char('f'));
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert_eq!(view.app.listing, Listing::Deals);
+}
+
+#[tokio::test]
+async fn a_value_that_does_not_read_is_said_and_the_dialog_stays_open() {
+    let mut view = View::with_deals("dialog_refuses").await;
+    let before = view.app.settings.clone();
+    menu(&mut view, "fws");
+    view.type_text("x");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, None, "nothing ran");
+    let form = view.app.form.as_ref().unwrap();
+    assert_eq!(form.fields(), [Field::RouteSecurity]);
+    let said = form.mistake(Field::RouteSecurity).unwrap();
+    assert!(said.contains("'x'"), "{said}");
+    assert_eq!(view.app.settings, before);
+    // A better value is taken from the same dialog.
+    view.press(KeyCode::Backspace);
+    view.type_text("0.6");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(view.app.form.is_none());
+    assert_eq!(view.app.settings.get(Field::RouteSecurity), Some("0.6"));
+    // Esc discards what was typed, and the form that follows has what was there.
+    menu(&mut view, "fws");
+    view.type_text("9");
+    view.press(KeyCode::Esc);
+    assert!(view.app.form.is_none());
+    assert_eq!(view.app.settings.get(Field::RouteSecurity), Some("0.6"));
+    view.press(KeyCode::Char('f'));
+    let form = view.app.form.as_ref().unwrap();
+    assert_eq!(form.text(Field::RouteSecurity), "0.6");
+}
+
+#[tokio::test]
+async fn a_flag_dialog_changes_the_setting_as_the_form_does() {
+    let mut view = View::with_deals("dialog_flag").await;
+    assert!(!view.app.settings.has(Field::IncludeNpcOrders));
+    menu(&mut view, "vbn");
+    view.press(KeyCode::Char(' '));
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(view.app.settings.has(Field::IncludeNpcOrders));
+    assert_eq!(view.app.settings.get(Field::From), Some("S1"));
+    // Esc leaves it as it is, and Space again turns it off.
+    menu(&mut view, "vbn");
+    assert!(
+        view.app
+            .form
+            .as_ref()
+            .unwrap()
+            .is_on(Field::IncludeNpcOrders)
+    );
+    view.press(KeyCode::Char(' '));
+    view.press(KeyCode::Esc);
+    assert!(view.app.settings.has(Field::IncludeNpcOrders));
+    menu(&mut view, "vbn");
+    view.press(KeyCode::Char(' '));
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(!view.app.settings.has(Field::IncludeNpcOrders));
+}
+
+#[tokio::test]
+async fn a_group_dialog_applies_its_fields_together_and_leaves_the_rest() {
+    let mut view = View::with_deals("dialog_group").await;
+    menu(&mut view, "fh ");
+    let form = view.app.form.as_mut().unwrap();
+    assert_eq!(
+        form.fields(),
+        [Field::Cargo, Field::Budget, Field::Collateral]
+    );
+    form.clear();
+    view.type_text("500");
+    view.press(KeyCode::Tab);
+    view.type_text("2B");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(view.app.form.is_none());
+    let settings = &view.app.settings;
+    assert_eq!(settings.get(Field::Cargo), Some("500"));
+    assert_eq!(settings.get(Field::Budget), Some("2B"));
+    assert_eq!(settings.get(Field::From), Some("S1"));
+    assert_eq!(settings.get(Field::MinProfit), Some("0"));
+}

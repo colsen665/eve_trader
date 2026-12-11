@@ -105,7 +105,6 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, dialog: &Dialog) -> (usize, us
         width,
         height,
     };
-    let visible = usize::from(height).saturating_sub(2).max(1);
-    let scroll = (selected_line + 1).saturating_sub(visible);
+    let scroll = popups::keep_in_view(selected_line, popups::rows_in(window));
     popups::popup(frame, window, "Characters", lines, scroll)
 }

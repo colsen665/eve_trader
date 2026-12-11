@@ -43,6 +43,7 @@ implements, in `docs/decisions/`.
 | [0033](docs/decisions/0033-filter-presets.md) | Filter presets | user on 2026-12-08 for presets of the filters form, Ctrl-S and Ctrl-O, a question before overwriting, and `--preset`; on 2026-12-09 for marking the fields an older preset lacks; plan for the rest | Accepted |
 | [0034](docs/decisions/0034-extra-costs.md) | Extra costs of a haul | user on 2026-12-08 for `--extra-cost` and `--extra-cost-per-jump` on the filters form, in the profit and return but not the budget, over the haul's jumps, the cost column with the extra, and both in a preset; plan for the rest | Accepted |
 | [0035](docs/decisions/0035-minimum-return-per-unit.md) | A minimum return for each unit carried | user on 2026-12-09 for a minimum per unit, `--min-item-roi`, a contract held to it as a whole, the field on the filters form and in a preset, and the form's notes made shorter to fit 80x24 (replaced by forms that scroll, P15-2); after P11-13, for a deal that fails the minimum return filled again under a minimum per unit searched between the two, with or without `--min-item-roi`; the details of P11-13 and P11-14 by the implementing agent's proposals, accepted by the user | Accepted |
+| [0036](docs/decisions/0036-space-menu.md) | A space menu | user on 2026-12-10 for the menu on space, its reach (the bids dialog, the filters form, their fields, opening and storing a preset), the letter tree by concept, regrouped by narrowing domains with Tab back one level, the key popup with no timeout, and Enter applying and searching again; plan for the rest | Accepted |
 
 ## To verify against ESI
 
@@ -1334,3 +1335,199 @@ rights, which the README does (section 7.1 of EVE's developer license agreement 
       (compared as sets of rows, not in order); the help has 87 rows at 80x24 and 64 at 120x40.
       The page, built with `trunk build --release` and served on 127.0.0.1: the user reported the
       notice shown whole at the end of the help.
+
+### Phase 18: A space menu
+
+Chosen by the user on 2026-12-10: a menu on the space key in the style of vim's leader key that
+reaches the bids dialog, the filters form, each of their fields, and opening and storing a preset,
+through a letter tree grouped by concept (0036). Runs after P13-5, which changes the same files.
+P18-0 comes first: a tracked drive helper, so that drive agents run scenarios as its calls.
+
+- [x] P18-0 A drive helper for the driven checks
+      Depends on: none. Areas: a new `tools/drive.sh`, `docs/orchestration.md` (*Driven check*
+      names it). Model: Sonnet/medium. Drive model: Haiku/medium (it reruns an existing scenario).
+      Acceptance: `tools/drive.sh` with subcommands `env` (scratch `XDG_*` directories and the
+      proxies at an unreachable local port; the data from a source path given as an argument, never
+      written to, copied once into a local copy directory also given as an argument and reused by
+      later drives, each scenario's scratch directory filled from that copy so the program never
+      writes into the source; chosen by the user on 2026-12-10, since copying the 37,611 files from
+      the source took about 10 minutes in P13-5's
+      drive, observed), `start` (the program in tmux on its own socket at a given size, standard
+      error to a file, waiting for a given text with a timeout), `keys` (as `tmux send-keys` names
+      them), `wait` (for a text, with a timeout and a non-zero exit when it does not come),
+      `capture` (to a named file, plain and with escape codes), `check` (no row wider than the
+      terminal, no panic in the standard-error file) and `stop` (by PID); no local paths in the
+      file; `shellcheck` clean where it is installed (not installed is said, not failed).
+      Drive (chosen by the user on 2026-12-10, since P17-1's captures were deleted after it
+      landed): P17-1's help scenario on one build twice, with the helper and with plain `tmux`.
+      Marks: none. Decision: none (orchestration tooling, chosen by the user on 2026-12-10).
+      Done 2026-12-10: `tools/drive.sh` with `env`, `start`, `keys`, `type`, `wait`, `capture`,
+      `check` and `stop` (`tools/drive.sh help`); needs tmux 3.2 or later (3.8 here). Measured: the
+      first local copy of the drive data (37,611 files) took 2 min 23 s, part of it with a per-file
+      copy since replaced, against about 10 min in P13-5's drive (inferred: a warm file cache;
+      unverified); a fresh `env` from the copy takes 0.81 s. The counted drive (Haiku/medium) ran
+      P17-1's help scenario with the helper and with plain `tmux` on one build: the captures were
+      byte-identical at 80x24 (5 help pages) and 120x40 (2), CCP's notice on the last page, `check`
+      ok, no panic or error in standard error. Review: `/code-review low` found that the fill copied
+      top-level files only (latent: the data has no subdirectories, observed); the simplify review
+      found that a still-running tmux server of the same name would have been joined without the
+      scratch environment (inferred, not tried), and `env` removed a run directory without a check;
+      fixed, with the environment passed per session and the run and copy directories marked.
+      Correction, 2026-12-10: `keys` sent its keys in one `send-keys`, and two quick Escape keys
+      reached the program as one, which failed P18-1's drive for the harness's reason. `keys` now
+      sends each key by its own `send-keys` and pauses 0.3 s after it (`DRIVE_KEY_PAUSE`
+      overrides). Checked by a probe (two escapes 3 ms apart before, 313 ms after) and by P18-1's
+      failed step, `p s` then `Escape Escape` in one call, which now returns to the list.
+- [x] P18-1 The space menu: its tree, its popup, and the whole dialogs (0036, 0033)
+      Depends on: P13-5, P18-0. Drive model: Sonnet/medium with observations (a new popup and key
+      mode). Model: Sonnet/high.
+      Areas: a new `src/tui/menu.rs`, `src/tui/app.rs`, `src/tui/ui/popups.rs`, the footers in
+      `src/tui/ui/mod.rs`, `src/tui/web.rs`, `README.md` (keys).
+      Acceptance: tests that every field of `FormKind::Filters` and `FormKind::Display` has
+      exactly one leaf and the letters of each level are distinct; Space in the list and the
+      favorites opens the popup; Space at `f` and `v` opens the filters form and the bids dialog;
+      `p o` and `p s` act as Ctrl-O and Ctrl-S; Esc leaves the menu with nothing changed; a key not
+      in the level is said and the popup stays; Space in a text field is typed; no `p` in the
+      WASM build; the help lists the tree and the footers `spc menu`; the Quick CI row; the WASM
+      build built with `trunk`.
+      Drive: five scenarios at 80x24 and 120x40 with the user's order data (the popups at the
+      top and at `f`; Space at `f` and `v` against `f` and `v`; a wrong key and Esc, diffed; `p s`
+      and Esc twice; the help and the footers against a base build); a sixth on the user's WASM
+      build, on 127.0.0.1 (Space opens the popup without scrolling, no `p`).
+      Marks: full CI. Decision: 0036.
+      The tree, the popup and the keys as ADR 0036 gives them. `f` and `v` keep working.
+      Done 2026-12-10 (Sonnet/high). `src/tui/menu.rs` holds the tree as data; Space in the list
+      and in the favorites opens it (`Overlay::Menu`), a letter goes down, Space opens the level
+      whole, `p o` and `p s` act as Ctrl-O and Ctrl-S; a field letter opens its form focused on the
+      field through `App::open_field`, the one place P18-2 changes; a key not in the level is said
+      in the popup; Esc leaves the screen as it was (Space no longer clears the status line). The
+      WASM build's tree has no `p`. The help lists the tree after the key rows (120 rows at 80
+      columns against 94; at 80x24 pages 4 and 5). Footers, chosen by the user on 2026-12-10:
+      `q quit` dropped and `r check` shortened to `r chk` to fit `spc menu` (list 80 columns,
+      favorites 79); `q` stays in the help. Tests: 1077 lib + 4 passed, 1 ignored; full CI passed on
+      the integrated change; `trunk build --release` built. Review: `/code-review low` found
+      nothing; 8 of 12 simplify findings taken (the leaf as the menu's one payload, the level kept
+      in the overlay, one centring helper, one presets rule). Drive (Sonnet/medium, counted, on
+      `2d7c476`, judged from the files): the popups at the top, `f` and `f s`; Esc and a wrong key
+      leaving the list as it was (diff empty); Space at `f` and `v` as `f` and `v`; the menu from
+      the favorites; `f s r` focused on Route security; the help with every row of the base build
+      and the tree added; footers as above at 80x24 and 120x40. `p s`, Esc, Esc and `p o` first
+      failed with both Esc keys sent in one burst (read as one key; inferred: the terminal library
+      takes two quick escapes as one), and matched the base build with a pause after every key.
+      Not run in the drive: the WASM build in a browser (whether Space reaches it rather than
+      scrolling). Checked by the user on 2026-12-10 on the WASM build of `2b56d3e`: Space opens the
+      menu and the page does not scroll.
+- [x] P18-2 One-field dialogs from the space menu (0036)
+      Depends on: P18-1. Drive model: Sonnet/medium with observations (new dialogs).
+      Areas: `src/tui/form.rs`, `src/tui/app.rs`, `src/tui/ui/forms.rs`, `src/tui/menu.rs`,
+      `README.md`. Model: Sonnet/high.
+      Acceptance: tests that each leaf opens a dialog with its field alone, its note and the
+      current value; Enter applies and searches again; a value that does not read is said and the
+      dialog stays open; Esc discards; on/off fields change as in their form; a group followed by
+      Space opens its fields together; the Quick CI row.
+      Drive: four scenarios at 80x24 (the first also at 120x40) with the user's order data:
+      Route security (blank: 0.5) with `0.7`, then the filters form; `x` refused; a group's dialog
+      and Tab;
+      the structures field toggled.
+      Marks: full CI. Decision: 0036.
+      Done 2026-12-10 (Sonnet/high). A field's letter opens a dialog with that field alone, titled
+      with its label, over the list; a group followed by Space opens its fields together, titled
+      "Filters: <group>" or "Bids dialog: <group>"; Space at `f` and `v` is still the whole form.
+      The dialog is a `Form` of the fields shown (`Form::field`, `Form::group`, `is_part`), so
+      values are applied in one place: Enter applies and searches again, a value that does not
+      read is said and the dialog stays open, Esc discards, Space toggles a field that is on or
+      off; Ctrl-S and Ctrl-O do nothing in a dialog. The form and the dialog share one row builder,
+      so a tall dialog scrolls to the focus. The WASM build has the same dialogs. Tests: 1106 lib
+      + 4 passed, 1 ignored, on the integrated change; full CI passed; `trunk build --release`
+      built. Review: `/code-review low` raised one finding, judged false (the centring adds the
+      borders), and its point on unchecked size arithmetic was fixed; 10 of 14 simplify findings
+      taken, one of which restored the bids dialog's paragraph on blank values for its four
+      filters. Drive (Sonnet/medium, counted, on `503457e`, judged from the files): `f s r` with
+      `0.7` searches again (2 deals of 4 pairs became 1 of 3) and the filters form reads 0.7; `x`
+      is refused with the dialog open and Esc leaves Route security blank; `f s Space` holds the
+      three security fields and Tab moves between them; `f o s` toggles Structures; a bids field
+      shows its note; the whole filters form and bids dialog are identical to `master`; after Esc
+      the list differs only by the status line, cleared as `f` then Esc clears it on `master`.
+      Not run: an 80x12 terminal (the program needs 80x24; the scrolling has a unit test) and
+      the WASM build in a browser; checked by the user on 2026-12-10 on the WASM build of `2b56d3e`
+      (Route security with 0.7, the costs group with Tab).
+- [x] P18-3 The space menu's tree by narrowing domains, Tab back one level, and `/` search (0036)
+      Depends on: P18-2. Drive model: Sonnet/medium with observations (a new search screen).
+      Areas: `src/tui/menu.rs`, `src/tui/app.rs`, `src/tui/ui/popups.rs`, `src/tui/ui/` tests,
+      `README.md` (*The space menu*), ADR 0036. Model: Sonnet/high.
+      Acceptance: the tree and the search are ADR 0036's (chosen by the user on 2026-12-10); every
+      field the old tree reached is reached once (a test against `FormKind::*.fields()`); in the
+      popup, Tab and Backspace go up one level and close the menu at the top, and the footer names
+      them; in the search, Backspace edits the query and, on an empty one, goes back to the top
+      as Tab does, and a query with no match says so; Esc closes at once; Tab in a group dialog
+      moves to the next field; the help's Space
+      row reads `spc` / `open menu >` and the help lists the new tree; the WASM build's tree has
+      no `p` and its search lists no preset; tests for the matching and the keys; the Quick CI row.
+      Drive: four scenarios at 80x24 and 120x40 (the first and third) with the user's order data:
+      the popups at `f` and `f r`, Tab back to `f`, to the top and out, diffed against the list
+      before Space; the dialogs of `f w s`, `f r d`, `v d` and `f c Space` with Tab; `/` with
+      `ro item`, `way`, `way jumps`, `zzz` and Backspace back to the top; the help's last page.
+      Marks: full CI. Decision: 0036.
+      Done 2026-12-10 (Sonnet/high). The tree is the one above, kept as data and walked once by
+      `menu::walk` for the help and the search; Tab and Backspace go up one level in the popup and
+      close the menu at the top; `/` lists the 27 actions (fewer in the WASM build, without the
+      presets) by their whole paths, built once per build in a `OnceLock`, matched by the parts of
+      the query in order, case-insensitive; Up and Down select and the list scrolls, Enter opens
+      the action through the letters' own path. The help's Space row reads `open menu >` and a
+      `Space /` row explains the search. Choices of the implementer: the search popup keeps the
+      full list's height while typing; a query holds at most 40 characters; Tab and Backspace are
+      named in the footer. Tests: 1125 lib + 4 passed, 1 ignored; full CI passed on the integrated
+      change; `trunk build --release` built. Review: `/code-review low` found nothing; 10 of 12
+      simplify findings taken (the entries built once, one walk of the tree, one helper that keeps
+      a selection in view, used also by the presets list and the character dialog). Drive
+      (Sonnet/medium, counted, on `dfe0656`, judged from the files): the popups at `f` and `f r`;
+      Tab back to `f`, to the top (with `/ search`) and out to the list, which differs from before
+      Space only by the status line, as in P18-2; Backspace up from `f r`; `f w s`, `f r d`, `v d`
+      and `f c Space` (three fields, Tab to Extra per jump); `/` with 27 entries, `ro item` one
+      entry and Enter its dialog, `way` two, `way jumps` one and Enter Max jumps, `zzz` said as no
+      match, Backspace on the empty query back to the top, Down three times on the fourth entry;
+      the help with `open menu >`, `Space /` and no row of the old tree; the search from the
+      favorites. Observed in the drive, from P18-2: a dialog opened from the favorites showed the
+      list of deals behind it.
+      Correction, 2026-12-10 (fix task, Sonnet/medium): the menu switched to the deals before every
+      action it opened from the favorites (observed in the code). Now only the actions that open a
+      whole form or a preset switch; a field or group dialog keeps the favorites behind it, Esc
+      returns to them, and an accepted Enter shows the deals, as `f` then Enter from the favorites
+      does. Tests: 1127 lib + 4 passed, 1 ignored; full CI passed. Review: `/code-review low` found
+      nothing; three simplify findings taken. Drive (Haiku/medium, counted, on `75fd0e0` against
+      `2b56d3e`, judged from the files, 80x24 and 120x40): the Depth and Min ROI % dialogs over
+      the favorites, Esc back to a screen identical to the favorites before Space; Enter, `f` and
+      its Esc as on `master`.
+      Not run in the drive: the WASM build in a browser; checked by the user on 2026-12-10 on the
+      WASM build of `2b56d3e`: the popups and Tab back, Route security with 0.7 searching again,
+      the costs group, `/` with `way jumps` and Enter, no match and Backspace to the top, and the
+      help's `open menu >` row, as in the terminal.
+- [x] P18-4 Tab in a one-field dialog goes back to its menu level (0036)
+      Depends on: P18-3. Drive model: Haiku/medium (a key in an existing dialog).
+      Areas: `src/tui/app.rs`, `src/tui/menu.rs`, `src/tui/ui/mod.rs`, `src/tui/ui/` and
+      `src/tui/session/` tests, `README.md` (*The space menu*), ADR 0036. Model: Sonnet/medium.
+      Acceptance (chosen by the user on 2026-12-10 after trying the WASM build): in a dialog of one
+      field, Tab discards the value and reopens the menu level the field was chosen from (`f w s`
+      back to the `f w` popup), or the search with its query and selection where it was found by
+      `/`; Esc still closes the dialog; a group's dialog keeps Tab and Shift-Tab for its fields;
+      the whole forms keep Tab; a dialog opened from the favorites goes back over the favorites;
+      the one-field dialog's footer names Tab; the WASM build behaves the same; the Quick CI row.
+      Drive: three scenarios at 80x24 (the first also at 120x40) with the user's order data: Tab
+      from `f w s` after `0.7` back to the `f w` popup, the filters form's Route security blank
+      after; Tab from Max jumps found by `way jumps` back to the search; Tab in `f c Space` to
+      Extra per jump.
+      Marks: full CI. Decision: 0036.
+      Done 2026-12-10 (Sonnet/medium). A one-field dialog opened from the menu keeps the menu it
+      came from in the form (`Form::back`, set only for a field leaf, gone with the form on Esc
+      and Enter); Tab takes it, closes the dialog without applying, and reopens that menu, with
+      the search's query and selection where the field was found by `/`. Group dialogs and whole
+      forms keep Tab for their fields. The dialog's footer names `Tab back` exactly when Tab
+      would go back (`Form::can_go_back`). Tests: 1131 lib + 4 passed, 1 ignored; full CI passed.
+      Review: `/code-review low` raised one finding, a stale origin left on `App` after Esc or
+      Enter, fixed with the simplify findings by keeping the origin in the form. Drive
+      (Haiku/medium, counted, on `feeb097`, judged from the files): Tab from Route security with
+      `0.7` back to the `f w` popup at 80x24 and 120x40, and the filters form's Route security
+      blank afterwards; Tab from Max jumps found by `way jumps` back to the search with its entry
+      selected; Tab in the costs group to Extra per jump, with no `Tab back` there; Tab from a
+      dialog over the favorites back to the menu over the favorites, and Esc to a screen identical
+      to before Space. Not run: the WASM build in a browser for this key.

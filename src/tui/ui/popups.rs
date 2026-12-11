@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::deals::flags::LEGEND;
+use crate::tui::menu;
 
 /// The keys of the list and their help. A test holds them to the keys the view handles.
 pub(in crate::tui) const KEYS: &[(&str, &str)] = &[
@@ -89,8 +90,10 @@ pub(in crate::tui) const KEYS: &[(&str, &str)] = &[
     ("PgUp, PgDn", "move a page"),
     ("Home, End", "go to the first or the last row of the pane"),
     ("?", "this help"),
-    // The page has no quit (ADR 0027): `listed` leaves this row out there.
+    // The page has no quit (ADR 0027): `listed` leaves this row out there. The row of the menu
+    // is last, and the rows of its tree follow it (`help`), which explain it.
     (QUIT, "quit"),
+    ("Space", "open menu >"),
 ];
 
 /// The help's key column for the quit row.
@@ -144,13 +147,20 @@ pub(super) fn help(
 ) -> (usize, usize) {
     let width = usize::from(area.width) - 2;
     let mut lines: Vec<Styled> = Vec::new();
-    for (key, text) in listed(page) {
+    let mut rows_of = |key: &str, text: &str| {
         let rows = wrap(text, width - 16, 0).into_iter().enumerate();
         lines.extend(rows.map(|(index, row)| {
             let key = if index == 0 { key } else { "" };
             (format!("{key:<16}{row}"), Style::new())
         }));
+    };
+    for (key, text) in listed(page) {
+        rows_of(key, text);
     }
+    for (path, text) in tree_rows(presets) {
+        rows_of(&path, &text);
+    }
+    rows_of("Space /", SEARCH);
     let presets = presets.then_some(PRESETS);
     let flags = format!("Flags: {LEGEND}");
     let paragraphs = [MARKS, COLUMNS, INTEREST]
@@ -164,6 +174,135 @@ pub(super) fn help(
         lines.extend(rows.into_iter().map(|row| (row, Style::new())));
     }
     popup(frame, area, "Help", lines, scroll)
+}
+
+/// The help's row for the search of the menu's tree. In a field of a form Space is typed, so the
+/// menu is reached from the lists only.
+const SEARCH: &str = "search: type to list the actions of the tree whose path holds what is typed, \
+     parts split at spaces and in order, and Up and Down select one, which Enter opens as its letters \
+     would. In a level, Tab and Backspace go up one level and at the top close the menu, and Esc \
+     leaves it. In a field of a form Space is typed";
+
+/// The rows of the help for the menu's tree: for each level below the top, the letters that reach
+/// it and what it holds. Where the view has no presets (the page), no `p`.
+fn tree_rows(presets: bool) -> Vec<(String, String)> {
+    menu::levels(presets)
+        .into_iter()
+        .filter(|(path, _)| !path.is_empty())
+        .map(|(path, level)| {
+            let items: Vec<String> = level
+                .items(presets)
+                .map(|item| format!("{} {}", item.key, item.label))
+                .collect();
+            let whole = level
+                .whole_text()
+                .map_or(String::new(), |text| format!(" Space {text}."));
+            let text = format!("{}:{whole} {}", level.name, items.join(", "));
+            (menu::path_text(&path), text)
+        })
+        .collect()
+}
+
+/// The key popup of the space menu (ADR 0036): what Space does at the level reached and each of
+/// its keys with what it opens, and what was said of the last key if the level did not have it,
+/// over the middle of `area`. With a search begun, its popup instead.
+pub(super) fn menu(frame: &mut Frame, area: Rect, menu: &menu::Menu, presets: bool) {
+    if menu.search.is_some() {
+        return search(frame, area, menu, presets);
+    }
+    let level = menu.level;
+    let mut lines: Vec<Styled> = Vec::new();
+    if let Some(text) = level.whole_text() {
+        lines.push((format!("Space {text}"), Style::new().bold()));
+    }
+    for item in level.items(presets) {
+        let below = match item.then {
+            menu::Then::Down(_) => " >",
+            menu::Then::Do(_) => "",
+        };
+        lines.push((format!("{} {}{below}", item.key, item.label), Style::new()));
+    }
+    if menu.at_top() {
+        lines.push(("/ search".to_string(), Style::new()));
+    }
+    if let Some(said) = &menu.said {
+        lines.push((said.clone(), Style::new().red()));
+    }
+    lines.push(("Esc leaves the menu".to_string(), Style::new().dark_gray()));
+    let title = menu::path_text(&menu.path);
+    let widest = lines
+        .iter()
+        .map(|(text, _)| width_of(text))
+        .max()
+        .unwrap_or(0);
+    let width = u16::try_from(widest.max(title.len()) + 4).unwrap_or(u16::MAX);
+    popup(frame, centered(area, width, lines.len()), &title, lines, 0);
+}
+
+/// The popup of the menu's search: the query line, and below it the entries that match, the
+/// selected one marked. Its size is that of the whole list, so that it does not change as the
+/// query does; where the entries do not fit it scrolls to keep the selected one in view.
+fn search(frame: &mut Frame, area: Rect, menu: &menu::Menu, presets: bool) {
+    let Some(search) = &menu.search else {
+        return;
+    };
+    let found = menu.found(presets);
+    let all = menu::entries(presets);
+    let widest = all.iter().map(|entry| width_of(&entry.text)).max();
+    let width = u16::try_from(widest.unwrap_or(0) + 6).unwrap_or(u16::MAX);
+    let place = centered(area, width.max(40), all.len() + 1);
+    let inner = usize::from(place.width).saturating_sub(2);
+    let mut lines: Vec<Styled> = vec![(
+        cut(&format!("/ {}_", search.query), inner),
+        Style::new().bold(),
+    )];
+    if found.is_empty() {
+        let said = format!("Nothing matches '{}'", search.query);
+        lines.push((cut(&said, inner), Style::new().red()));
+    }
+    let selected = search.selected.min(found.len().saturating_sub(1));
+    let rows = found
+        .iter()
+        .enumerate()
+        .map(|(at, entry)| match at == selected {
+            true => (format!("> {}", entry.text), Style::new().yellow().bold()),
+            false => (format!("  {}", entry.text), Style::new()),
+        });
+    // The query line stays; the entries scroll under it.
+    let visible = rows_in(place).saturating_sub(1).max(1);
+    lines.extend(
+        rows.skip(keep_in_view(selected, visible))
+            .map(|(text, style)| (cut(&text, inner), style)),
+    );
+    let title = match found.len() > visible {
+        true => format!(" Space /, {} of {} ", selected + 1, found.len()),
+        false => " Space / ".to_string(),
+    };
+    let inner = self::window(frame, place, title);
+    paragraph(frame, inner, lines);
+}
+
+/// How many rows a list has inside the frame of `window`, at least one.
+pub(super) fn rows_in(window: Rect) -> usize {
+    usize::from(window.height).saturating_sub(2).max(1)
+}
+
+/// The first row of a list to show, of `visible` rows, so that the `selected` one stays in view.
+pub(super) fn keep_in_view(selected: usize, visible: usize) -> usize {
+    (selected + 1).saturating_sub(visible)
+}
+
+/// A window `width` columns wide and `rows` rows inside its frame, in the middle of `area`, or as
+/// much of that as `area` has.
+pub(super) fn centered(area: Rect, width: u16, rows: usize) -> Rect {
+    let width = width.min(area.width);
+    let height = u16::try_from(rows + 2).unwrap_or(u16::MAX).min(area.height);
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
 }
 
 pub(super) fn warnings(frame: &mut Frame, area: Rect, app: &App) -> (usize, usize) {

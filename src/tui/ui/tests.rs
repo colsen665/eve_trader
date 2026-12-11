@@ -10,8 +10,9 @@ use crate::market::fetch::Progress;
 use crate::options::Options;
 use crate::presets::Preset;
 use crate::tui::app::Action;
-use crate::tui::form::Form;
+use crate::tui::form::{Form, hint, label};
 use crate::tui::keys::{KeyCode, KeyEvent};
+use crate::tui::menu::{Leaf, Then};
 use crate::tui::row::{Answer, Checked, Without};
 use crate::tui::test_support::{
     NOW, app, checked, control, favorite, key, letter, line, row, settings, with_contract,
@@ -1107,7 +1108,7 @@ fn the_help_ends_with_ccps_notice_within_its_width() {
     let notice = popups::NOTICE.join(" ");
     for (page, width) in [(false, 80), (false, 120), (true, 80), (true, 120)] {
         // Tall enough for every row, so that the whole help is on one screen.
-        let seen = text_in(&app, page, width, 100);
+        let seen = text_in(&app, page, width, 140);
         // The frame's top and bottom rows hold no text of the help.
         let rows: Vec<&str> = seen.lines().filter(|row| row.starts_with('│')).collect();
         for row in &rows {
@@ -1130,7 +1131,7 @@ fn the_help_has_every_key_and_the_flags() {
     let mut app = app(3);
     app.on_key(letter('?'));
     // Tall enough for every row, so that no paragraph is cut between two screens.
-    let seen = text_in(&app, false, 80, 100);
+    let seen = text_in(&app, false, 80, 140);
     for part in [
         "f filters",
         "v bids",
@@ -1196,7 +1197,7 @@ fn g_is_in_the_help_and_in_the_footers_of_the_list_and_of_the_favorites_but_not_
 #[test]
 fn the_footer_has_the_status_and_the_keys() {
     let mut app = app(3);
-    let keys = "f filter v bids u scan r check i items b both m/M fav e order g go ? help q quit";
+    let keys = "f filter v bids u scan r chk i items b both m/M fav e order g go spc menu ? help";
     let shown = text(&app, 80, 24);
     has(&shown, "found");
     has(&shown, keys);
@@ -1778,6 +1779,7 @@ fn a_deal_that_was_gone_fits_on_screen_with_its_last_answer() {
 fn help_key(name: &str) -> KeyEvent {
     let code = match name {
         "Ctrl-C" => return control('c'),
+        "Space" => KeyCode::Char(' '),
         "Esc" => KeyCode::Esc,
         "Tab" => KeyCode::Tab,
         "Shift-Tab" => KeyCode::BackTab,
@@ -1880,10 +1882,10 @@ fn footers() -> Vec<(&'static str, App, &'static str, bool)> {
     let opening = App::new(settings("60k"));
     let mut opening_scan = App::new(settings("60k"));
     opening_scan.started(Job::Scan, "Scanning".to_string(), 4);
-    let list = "f filter v bids u scan r check i items b both m/M fav e order g go ? help q quit";
+    let list = "f filter v bids u scan r chk i items b both m/M fav e order g go spc menu ? help";
     let scroll = "Up, Down, PgUp, PgDn scroll  any other closes";
     vec![
-        ("the list", app(3), list, true),
+        ("the list", app(3), list, false),
         (
             "the opening form",
             opening,
@@ -1980,8 +1982,8 @@ fn footers() -> Vec<(&'static str, App, &'static str, bool)> {
         (
             "the favorites",
             pressed('M'),
-            "M deals Enter list r check e order g go c/C name d/m del K/J move ? help q quit",
-            true,
+            "M deals Enter list r chk e order g go c/C name d/m del K/J move spc menu ? help",
+            false,
         ),
         (
             "a fetch for a favorite",
@@ -2163,7 +2165,7 @@ fn the_help_says_what_the_keys_of_the_character_dialog_do() {
 #[test]
 fn every_footer_line_of_the_page_leaves_quitting_out_and_the_terminal_keeps_it() {
     let states = footers();
-    assert_eq!(states.iter().filter(|state| state.3).count(), 9);
+    assert_eq!(states.iter().filter(|state| state.3).count(), 7);
     assert!(
         states.iter().all(|(_, _, line, _)| line.len() <= 80),
         "in 80 columns"
@@ -2190,8 +2192,9 @@ fn every_footer_line_of_the_page_leaves_quitting_out_and_the_terminal_keeps_it()
         };
         match page_only {
             Some(line) => assert_eq!(on_page, line, "{name}, in the page"),
-            // Where the terminal's line has no quit, the page's is the same line.
-            None if !quits => assert_eq!(on_page, native, "{name}"),
+            // Where the terminal's line has no quit, the page's is the same line, but for the pair
+            // of `g`, which the page leaves out.
+            None if !quits => assert_eq!(on_page, native.replace(" g go", ""), "{name}"),
             None => {}
         }
         // Drawn.
@@ -4020,4 +4023,914 @@ fn nothing_scrolls_at_120_by_40_and_the_empty_row_and_hint_are_shown() {
     let (rows, _) = screen(&bids, 120, 40);
     assert_eq!(shown_and_hidden(&rows, FormKind::Display), (7, 0, 0));
     assert!(!rows.join("\n").contains("more"), "{rows:#?}");
+}
+
+// The space menu (ADR 0036).
+
+/// The view after these keys, one char each.
+fn pressed_keys(mut view: App, keys: &str) -> App {
+    keys.chars().for_each(|c| _ = view.on_key(letter(c)));
+    view
+}
+
+fn said_of_menu(view: &App) -> Option<String> {
+    match &view.overlay {
+        Overlay::Menu(menu) => menu.said.clone(),
+        _ => None,
+    }
+}
+
+fn menu_path(view: &App) -> Option<String> {
+    match &view.overlay {
+        Overlay::Menu(menu) => Some(menu.path.iter().collect()),
+        _ => None,
+    }
+}
+
+#[test]
+fn space_in_the_list_and_in_the_favorites_opens_the_popup_of_the_top_level() {
+    for name in ["the list", "the favorites"] {
+        for (width, height) in SIZES {
+            let view = match name {
+                "the list" => app(3),
+                _ => favorites_of(&[0]),
+            };
+            let shown = pressed_keys(view, " ");
+            assert_eq!(menu_path(&shown), Some(String::new()), "{name}");
+            let text = text(&shown, width, height);
+            for part in ["f filters", "v bids", "p presets", "Esc leaves the menu"] {
+                has(&text, part);
+            }
+            has_not(&text, "Space opens the form");
+        }
+    }
+}
+
+#[test]
+fn a_letter_shows_the_popup_of_its_group() {
+    for (width, height) in SIZES {
+        let filters = pressed_keys(app(3), " f");
+        assert_eq!(menu_path(&filters).as_deref(), Some("f"));
+        let shown = text(&filters, width, height);
+        for part in [
+            "Space opens the form, whole",
+            "f from >",
+            "t to >",
+            "w way >",
+            "h hold >",
+            "c costs >",
+            "p profit",
+            "r ROI >",
+            "s sources >",
+            "Tab/Backspace up a level",
+        ] {
+            has(&shown, part);
+        }
+        has_not(&shown, "p profit >");
+        let roi = pressed_keys(app(3), " fr");
+        let shown = text(&roi, width, height);
+        for part in ["d deal", "i item", "Space opens its fields together"] {
+            has(&shown, part);
+        }
+        let bids = pressed_keys(app(3), " v");
+        let shown = text(&bids, width, height);
+        for part in ["b bids >", "m market >", "d depth"] {
+            has(&shown, part);
+        }
+        let market = pressed_keys(app(3), " vm");
+        let shown = text(&market, width, height);
+        for part in ["v min volume", "s max spread", "i min imbalance"] {
+            has(&shown, part);
+        }
+        has_not(&shown, "depth");
+    }
+}
+
+#[test]
+fn space_at_f_and_at_v_opens_the_form_as_f_and_v_do() {
+    for (keys, plain) in [(" f ", "f"), (" v ", "v")] {
+        let by_menu = pressed_keys(app(3), keys);
+        let by_key = pressed_keys(app(3), plain);
+        assert_eq!(by_menu.overlay, Overlay::None);
+        assert_eq!(by_menu.form, by_key.form, "{keys:?}");
+        assert!(by_menu.form.is_some());
+    }
+    let bids = pressed_keys(app(3), " v ");
+    assert_eq!(bids.form.as_ref().unwrap().kind, FormKind::Display);
+}
+
+/// The form a view has open, without the menu it goes back to.
+fn without_back(view: &App) -> Option<Form> {
+    let mut form = view.form.clone()?;
+    form.take_back();
+    Some(form)
+}
+
+/// The kind and fields of the dialog a view has open, or `None` where none is.
+fn dialog_of(view: &App) -> Option<(FormKind, Vec<Field>)> {
+    let form = view.form.as_ref()?;
+    form.is_part().then_some(())?;
+    Some((form.kind, form.fields().to_vec()))
+}
+
+#[test]
+fn a_field_leaf_opens_a_dialog_with_its_field_alone() {
+    for (keys, kind, field) in [
+        (" ffp", FormKind::Filters, Field::From),
+        (" fws", FormKind::Filters, Field::RouteSecurity),
+        (" fhv", FormKind::Filters, Field::Cargo),
+        (" fcj", FormKind::Filters, Field::ExtraCostPerJump),
+        (" fri", FormKind::Filters, Field::MinItemRoi),
+        (" fca", FormKind::Filters, Field::Accounting),
+        (" fss", FormKind::Filters, Field::Structures),
+        (" fsc", FormKind::Filters, Field::Contracts),
+        (" fsn", FormKind::Filters, Field::ContractScanCount),
+        (" vbs", FormKind::Display, Field::SkipBids),
+        (" vbn", FormKind::Display, Field::IncludeNpcOrders),
+        (" vd", FormKind::Display, Field::Depth),
+    ] {
+        let view = pressed_keys(app(3), keys);
+        assert_eq!(dialog_of(&view), Some((kind, vec![field])), "{keys:?}");
+        assert_eq!(view.form.as_ref().unwrap().focus, field, "{keys:?}");
+        assert_eq!(view.overlay, Overlay::None, "{keys:?}");
+    }
+}
+
+#[test]
+fn every_field_leaf_is_titled_with_its_label_and_shows_its_note_at_both_sizes() {
+    let mut leaves = Vec::new();
+    for (path, level) in crate::tui::menu::levels(true) {
+        for item in level.items(true) {
+            if let Then::Do(Leaf::Field(_, field)) = item.then {
+                let keys: String = path.iter().chain([&item.key]).collect();
+                leaves.push((format!(" {keys}"), field));
+            }
+        }
+    }
+    assert_eq!(leaves.len(), 25);
+    for (keys, field) in leaves {
+        let view = pressed_keys(app(3), &keys);
+        let form = view.form.as_ref().unwrap_or_else(|| panic!("{keys:?}"));
+        assert_eq!(form.fields(), [field], "{keys:?}");
+        assert_eq!(form.title().as_deref(), Some(label(field)), "{keys:?}");
+        for (width, height) in SIZES {
+            let shown = text(&view, width, height);
+            has(&shown, &format!(" {} ", label(field)));
+            has(&shown, &format!("{}: {}", label(field), hint(field)));
+        }
+    }
+}
+
+#[test]
+fn the_dialog_shows_the_field_alone_with_its_value_over_the_list() {
+    let mut settings = app(3);
+    settings.settings.set(Field::RouteSecurity, Some("0.7"));
+    let view = pressed_keys(settings, " fws");
+    for (width, height) in SIZES {
+        let (rows, _) = screen(&view, width, height);
+        let shown = rows.join("\n");
+        let field = rows.iter().find(|row| row.contains("> Route security"));
+        assert!(field.is_some_and(|row| row.contains("0.7_")), "{shown}");
+        for other in ["From security", "Min profit", "Cargo m3", "Accounting"] {
+            has_not(&shown, other);
+        }
+        // The list stays under it, and the footer names the dialog's keys.
+        has(&shown, "Deals by profit per jump");
+        let footer = footer_keys(&view, false);
+        assert_eq!(
+            footer,
+            "Tab back  Ctrl-U clears  Enter applies and searches  Esc discards"
+        );
+        assert!(width_of(&footer) <= 80, "{footer}");
+        has(&shown, &flat(&footer));
+        assert!(rows.iter().all(|row| width_of(row) <= usize::from(width)));
+    }
+    // Blank, its note says what blank means.
+    let blank = text(&pressed_keys(app(3), " fws"), 80, 24);
+    has(
+        &blank,
+        "Route security: lowest on the way, or any. Blank: 0.5",
+    );
+}
+
+#[test]
+fn a_group_followed_by_space_opens_its_fields_together_and_only_those() {
+    for (keys, kind, fields) in [
+        (
+            " fw ",
+            FormKind::Filters,
+            vec![Field::RouteSecurity, Field::MaxJumps],
+        ),
+        (
+            " fc ",
+            FormKind::Filters,
+            vec![Field::ExtraCost, Field::ExtraCostPerJump, Field::Accounting],
+        ),
+        (
+            " fr ",
+            FormKind::Filters,
+            vec![Field::MinRoi, Field::MinItemRoi],
+        ),
+        (
+            " fh ",
+            FormKind::Filters,
+            vec![Field::Cargo, Field::Budget, Field::Collateral],
+        ),
+        (
+            " ff ",
+            FormKind::Filters,
+            vec![Field::From, Field::FromSecurity],
+        ),
+        (
+            " vm ",
+            FormKind::Display,
+            vec![Field::MinVolume, Field::MaxSpread, Field::MinImbalance],
+        ),
+        (
+            " vb ",
+            FormKind::Display,
+            vec![Field::SkipBids, Field::MinBids, Field::IncludeNpcOrders],
+        ),
+    ] {
+        let view = pressed_keys(app(3), keys);
+        assert_eq!(dialog_of(&view), Some((kind, fields.clone())), "{keys:?}");
+        assert_eq!(view.form.as_ref().unwrap().focus, fields[0], "{keys:?}");
+        for (width, height) in SIZES {
+            let shown = text(&view, width, height);
+            for field in &fields {
+                has(&shown, label(*field));
+            }
+            for other in kind.fields().iter().filter(|it| !fields.contains(it)) {
+                // A label is at the start of a row, after the mark, and "From" starts others.
+                let row = format!("  {:<16}", label(*other));
+                assert!(!shown.contains(&row), "{keys:?} shows {}", label(*other));
+            }
+        }
+    }
+    // Tab goes round the group only.
+    let mut view = pressed_keys(app(3), " fc ");
+    for field in [Field::ExtraCostPerJump, Field::Accounting, Field::ExtraCost] {
+        view.on_key(key(KeyCode::Tab));
+        assert_eq!(view.form.as_ref().unwrap().focus, field);
+    }
+    view.on_key(key(KeyCode::BackTab));
+    assert_eq!(view.form.as_ref().unwrap().focus, Field::Accounting);
+    assert_eq!(
+        footer_keys(&view, false),
+        "Tab next field  Ctrl-U clears  Enter applies and searches  Esc discards"
+    );
+}
+
+#[test]
+fn space_at_f_and_at_v_still_open_the_whole_form() {
+    for (keys, kind) in [(" f ", FormKind::Filters), (" v ", FormKind::Display)] {
+        let view = pressed_keys(app(3), keys);
+        let form = view.form.as_ref().unwrap();
+        assert!(!form.is_part(), "{keys:?}");
+        assert_eq!(form.fields(), kind.fields(), "{keys:?}");
+    }
+}
+
+#[test]
+fn a_flag_dialog_toggles_with_space_as_its_form_does() {
+    for (keys, field) in [
+        (" fss", Field::Structures),
+        (" fsc", Field::Contracts),
+        (" vbn", Field::IncludeNpcOrders),
+    ] {
+        let mut view = pressed_keys(app(3), keys);
+        assert_eq!(
+            footer_keys(&view, false),
+            "Tab back  Space toggles  Enter applies and searches  Esc discards"
+        );
+        has(&text(&view, 80, 24), "[ ] no");
+        // Another key changes nothing; Space turns it on, and again off.
+        view.on_key(letter('x'));
+        assert!(!view.form.as_ref().unwrap().is_on(field), "{keys:?}");
+        view.on_key(letter(' '));
+        assert!(view.form.as_ref().unwrap().is_on(field), "{keys:?}");
+        has(&text(&view, 80, 24), "[x] yes");
+        view.on_key(letter(' '));
+        assert!(!view.form.as_ref().unwrap().is_on(field), "{keys:?}");
+    }
+}
+
+#[test]
+fn esc_discards_a_dialog_and_ctrl_s_and_ctrl_o_do_nothing_in_it() {
+    let mut view = app(3);
+    let before = view.settings.clone();
+    view.presets.put(Preset::new("one", []));
+    let mut view = pressed_keys(view, " fhv");
+    view.on_key(letter('9'));
+    assert_eq!(view.form.as_ref().unwrap().text(Field::Cargo), "60k9");
+    view.on_key(control('s'));
+    view.on_key(control('o'));
+    assert_eq!(view.overlay, Overlay::None);
+    assert!(view.form.is_some());
+    view.on_key(key(KeyCode::Esc));
+    assert!(view.form.is_none());
+    assert_eq!(view.settings, before);
+    // The list is as it was: its keys work again, and a new dialog starts from the settings.
+    has(&text(&view, 80, 24), "Deals by profit per jump");
+    let view = pressed_keys(view, " fhv");
+    let cargo = before.get(Field::Cargo).unwrap_or("");
+    assert_eq!(view.form.as_ref().unwrap().text(Field::Cargo), cargo);
+}
+
+#[test]
+fn the_page_has_the_same_dialogs() {
+    let mut page = app(3);
+    page.offers_presets = false;
+    let view = pressed_keys(page, " fws");
+    for (width, height) in SIZES {
+        let shown = text_in(&view, true, width, height);
+        has(&shown, "Route security");
+        has(&shown, "Enter applies and searches");
+    }
+}
+
+#[test]
+fn p_o_and_p_s_act_as_ctrl_o_and_ctrl_s_in_the_filters_form() {
+    let mut by_menu = app(3);
+    by_menu.presets.put(Preset::new("one", []));
+    let mut by_keys = app(3);
+    by_keys.presets.put(Preset::new("one", []));
+    let by_menu = pressed_keys(by_menu, " po");
+    by_keys.on_key(letter('f'));
+    by_keys.on_key(control('o'));
+    assert_eq!(by_menu.overlay, Overlay::Presets(0));
+    assert_eq!(by_menu.overlay, by_keys.overlay);
+    assert_eq!(by_menu.form, by_keys.form);
+    let stored = pressed_keys(app(3), " ps");
+    assert_eq!(stored.overlay, Overlay::PresetName(String::new()));
+    assert_eq!(stored.form.as_ref().unwrap().kind, FormKind::Filters);
+    has(&text(&stored, 80, 24), "Save the filters as a preset");
+    // With no preset saved, as Ctrl-O says so, with the form open.
+    let none = pressed_keys(app(3), " po");
+    assert!(none.form.is_some() && none.overlay == Overlay::None);
+    let said = &none.status.as_ref().unwrap().0;
+    assert!(said.contains("There are no presets"), "{said}");
+}
+
+#[test]
+fn esc_leaves_the_menu_with_nothing_changed_at_any_level() {
+    for keys in [" ", " f", " fs", " vm", " p"] {
+        let mut view = pressed_keys(app(3), keys);
+        assert!(menu_path(&view).is_some(), "{keys:?}");
+        // A wrong key said something in the popup, which leaving takes away.
+        view.on_key(letter('q'));
+        view.on_key(key(KeyCode::Esc));
+        let before = app(3);
+        assert_eq!(view.overlay, Overlay::None, "{keys:?}");
+        assert_eq!(format!("{view:?}"), format!("{before:?}"), "{keys:?}");
+    }
+    // The favorites stay shown.
+    let mut favorites = pressed_keys(favorites_of(&[0]), " f");
+    favorites.on_key(key(KeyCode::Esc));
+    assert_eq!(favorites.listing, Listing::Favorites);
+    assert!(favorites.form.is_none());
+}
+
+#[test]
+fn a_key_that_is_not_in_the_level_is_said_and_the_popup_stays() {
+    for (keys, wrong) in [(" ", 'q'), (" f", 'z'), (" fs", 'x'), (" p", 'f')] {
+        let mut view = pressed_keys(app(3), keys);
+        let level = menu_path(&view);
+        let status = view.status.clone();
+        view.on_key(letter(wrong));
+        assert_eq!(menu_path(&view), level, "{keys:?}");
+        assert_eq!(
+            said_of_menu(&view),
+            Some(format!("'{wrong}' is not in this menu"))
+        );
+        assert_eq!(view.status, status, "the footer's status is left");
+        let shown = text(&view, 80, 24);
+        has(&shown, "Esc leaves the menu");
+        has(&shown, &format!("'{wrong}' is not in this menu"));
+    }
+    // Space at the top has no whole to open, and other keys are not letters.
+    let mut view = pressed_keys(app(3), " ");
+    view.on_key(letter(' '));
+    assert_eq!(menu_path(&view), Some(String::new()));
+    assert_eq!(
+        said_of_menu(&view).as_deref(),
+        Some("Space is not in this menu")
+    );
+    view.on_key(key(KeyCode::Enter));
+    assert_eq!(
+        said_of_menu(&view).as_deref(),
+        Some("That key is not in this menu")
+    );
+    assert_eq!(menu_path(&view), Some(String::new()));
+    view.on_key(control('f'));
+    assert_eq!(menu_path(&view), Some(String::new()));
+    // The menu does not time out: a letter after any wait still goes on.
+    assert_eq!(menu_path(&pressed_keys(view, "f")), Some("f".to_string()));
+}
+
+#[test]
+fn space_is_typed_in_the_text_fields_of_the_forms() {
+    let mut opening = App::new(settings("60k"));
+    for c in ['a', ' ', 'b'] {
+        opening.on_key(letter(c));
+    }
+    assert_eq!(opening.form.as_ref().unwrap().text(Field::From), "a b");
+    assert_eq!(opening.overlay, Overlay::None);
+    let mut over = pressed_keys(app(3), "f");
+    over.on_key(letter(' '));
+    assert_eq!(over.overlay, Overlay::None);
+    assert!(over.form.as_ref().unwrap().text(Field::From).ends_with(' '));
+    let mut bids = pressed_keys(app(3), "v");
+    bids.on_key(letter(' '));
+    assert_eq!(bids.overlay, Overlay::None);
+    assert!(bids.form.is_some());
+}
+
+#[test]
+fn the_menu_from_the_favorites_opens_the_form_over_the_list_as_f_does() {
+    let by_menu = pressed_keys(favorites_of(&[0]), " f ");
+    let by_key = pressed_keys(favorites_of(&[0]), "f");
+    assert_eq!(by_menu.listing, Listing::Deals);
+    assert_eq!(by_menu.listing, by_key.listing);
+    assert_eq!(by_menu.form, by_key.form);
+    assert!(by_menu.form.is_some());
+}
+
+#[test]
+fn a_dialog_from_the_favorites_is_drawn_over_the_favorites_and_esc_returns_to_them() {
+    let mut view = pressed_keys(favorites_of(&[0, 1]), " vd");
+    assert!(view.form.as_ref().is_some_and(Form::is_part));
+    assert_eq!(view.listing, Listing::Favorites);
+    let shown = text(&view, 80, 24);
+    has(&shown, "Favorites, 1 of 2");
+    has_not(&shown, "Deals by profit per jump");
+    view.on_key(KeyEvent::from(KeyCode::Esc));
+    assert!(view.form.is_none());
+    assert_eq!(view.listing, Listing::Favorites);
+    has(&text(&view, 80, 24), "Favorites, 1 of 2");
+}
+
+#[test]
+fn tab_in_a_one_field_dialog_goes_back_to_its_menu_level_and_drops_the_value() {
+    let mut view = pressed_keys(app(3), " fws");
+    let before = view.settings.clone();
+    view.on_key(letter('0'));
+    view.on_key(key(KeyCode::Tab));
+    assert!(view.form.is_none());
+    assert_eq!(menu_path(&view), Some("fw".to_string()));
+    let shown = text(&view, 80, 24);
+    has(&shown, "s security");
+    has(&shown, "j max jumps");
+    assert_eq!(view.settings, before);
+    // The value is gone: the form opened by `f` has the field as it was.
+    view.on_key(key(KeyCode::Esc));
+    let view = pressed_keys(view, "f");
+    let cargo_before = before.get(Field::RouteSecurity).unwrap_or("");
+    assert_eq!(
+        view.form.as_ref().unwrap().text(Field::RouteSecurity),
+        cargo_before
+    );
+}
+
+#[test]
+fn tab_in_a_dialog_found_by_the_search_goes_back_to_it_with_query_and_selection() {
+    let mut view = pressed_keys(app(3), " /way jumps");
+    view.on_key(key(KeyCode::Enter));
+    assert!(view.form.as_ref().is_some_and(Form::can_go_back));
+    view.on_key(key(KeyCode::Tab));
+    assert!(view.form.is_none());
+    let Overlay::Menu(menu) = &view.overlay else {
+        panic!("no menu");
+    };
+    let search = menu.search.as_ref().unwrap();
+    assert_eq!((search.query.as_str(), search.selected), ("way jumps", 0));
+    has(&text(&view, 80, 24), "way jumps");
+}
+
+#[test]
+fn esc_in_a_one_field_dialog_still_closes_and_tab_in_a_group_still_moves() {
+    let mut view = pressed_keys(app(3), " fws");
+    view.on_key(key(KeyCode::Esc));
+    assert!(view.form.is_none());
+    assert_eq!(view.overlay, Overlay::None);
+    let mut group = pressed_keys(app(3), " fc ");
+    group.on_key(key(KeyCode::Tab));
+    assert_eq!(group.form.as_ref().unwrap().focus, Field::ExtraCostPerJump);
+    assert_eq!(group.overlay, Overlay::None);
+    assert!(!footer_keys(&group, false).contains("Tab back"));
+    // A whole form keeps Tab as well.
+    let mut whole = pressed_keys(app(3), "f");
+    let first = whole.form.as_ref().unwrap().focus;
+    whole.on_key(key(KeyCode::Tab));
+    assert_ne!(whole.form.as_ref().unwrap().focus, first);
+}
+
+#[test]
+fn tab_in_a_dialog_from_the_favorites_goes_back_over_the_favorites() {
+    let mut view = pressed_keys(favorites_of(&[0, 1]), " vd");
+    view.on_key(key(KeyCode::Tab));
+    assert!(view.form.is_none());
+    assert!(matches!(view.overlay, Overlay::Menu(_)));
+    assert_eq!(view.listing, Listing::Favorites);
+    has(&text(&view, 80, 24), "Favorites, 1 of 2");
+}
+
+#[test]
+fn a_running_job_stands_in_the_way_of_the_form_as_it_does_for_f() {
+    let mut busy = app(3);
+    busy.job = Some(Job::Recheck);
+    let by_menu = pressed_keys(busy, " f ");
+    assert!(by_menu.form.is_none());
+    assert_eq!(by_menu.overlay, Overlay::None);
+    let (said, problem) = by_menu.status.unwrap();
+    assert!(said.contains("A re-check is running") && problem, "{said}");
+}
+
+#[test]
+fn the_page_has_no_p_in_the_popup_or_the_tree() {
+    let mut page = app(3);
+    page.offers_presets = false;
+    let top = pressed_keys(page, " ");
+    let shown = text(&top, 80, 24);
+    has(&shown, "f filters");
+    has(&shown, "v bids");
+    has_not(&shown, "p presets");
+    let mut wrong = top;
+    wrong.on_key(letter('p'));
+    assert_eq!(menu_path(&wrong), Some(String::new()));
+    assert!(said_of_menu(&wrong).is_some());
+    assert!(wrong.form.is_none());
+}
+
+#[test]
+fn the_help_lists_the_tree_and_the_page_leaves_p_out() {
+    let mut help = app(3);
+    help.on_key(letter('?'));
+    let shown = text_in(&help, false, 120, 140);
+    for (keys, part) in [
+        ("Space", "open menu >"),
+        (
+            "Space f",
+            "filters: Space opens the form, whole. f from, t to, w way, h hold,",
+        ),
+        (
+            "Space f f",
+            "from: Space opens its fields together. p place, s security",
+        ),
+        (
+            "Space f w",
+            "way: Space opens its fields together. s security, j max jumps",
+        ),
+        (
+            "Space f h",
+            "hold: Space opens its fields together. v volume, b budget, c collateral",
+        ),
+        (
+            "Space f c",
+            "costs: Space opens its fields together. f fixed, j per jump, a accounting",
+        ),
+        (
+            "Space f r",
+            "ROI: Space opens its fields together. d deal, i item",
+        ),
+        (
+            "Space v",
+            "bids dialog: Space opens the form, whole. b bids, m market, d depth",
+        ),
+        (
+            "Space v b",
+            "bids: Space opens its fields together. s skip, m min bids, n NPC buy orders",
+        ),
+        (
+            "Space v m",
+            "market: Space opens its fields together. v min volume, s max spread,",
+        ),
+        ("Space p", "presets: o open, s store"),
+        ("Space /", "search: type to list the actions"),
+    ] {
+        has(&shown, &format!("{keys} {part}"));
+    }
+    // Nothing of the earlier tree is left.
+    for old in [
+        "Space f x ",
+        "Space f m ",
+        "Space f o ",
+        "Space f a ",
+        "Space f p ",
+    ] {
+        has_not(&shown, old);
+    }
+    help.offers_presets = false;
+    let page = text_in(&help, true, 120, 140);
+    has(&page, "Space f filters");
+    has_not(&page, "Space p presets");
+}
+
+#[test]
+fn the_footers_of_the_list_and_the_favorites_name_the_menu_within_80_columns() {
+    for (name, view) in [("the list", app(3)), ("the favorites", favorites_of(&[0]))] {
+        let line = footer_keys(&view, false);
+        assert!(line.contains("spc menu"), "{name}: {line}");
+        assert!(line.len() <= 80, "{name}: {line}");
+        let drawn = footer_of(&text_in(&view, false, 80, 24));
+        assert!(drawn.contains(&line), "{name}: {drawn}");
+        assert!(
+            footer_keys(&view, true).contains("spc menu"),
+            "{name}, page"
+        );
+        // The lines have no quit, which the help names as `q`.
+        assert!(!line.contains("quit"), "{name}: {line}");
+    }
+    let mut help = app(3);
+    help.on_key(letter('?'));
+    has(&text_in(&help, false, 120, 140), "q, Ctrl-C quit");
+    let open = pressed_keys(app(3), " ");
+    let line = footer_keys(&open, false);
+    assert_eq!(
+        line, "a letter goes on  / searches  Tab/Backspace close  Esc leaves",
+        "the top has no whole to open"
+    );
+    let group = pressed_keys(app(3), " f");
+    let line = footer_keys(&group, false);
+    assert_eq!(
+        line,
+        "a letter goes on  Space opens this level  Tab/Backspace up a level  Esc leaves"
+    );
+}
+
+// The menu's way back and its search (ADR 0036, P18-3).
+
+fn query_of(view: &App) -> Option<String> {
+    match &view.overlay {
+        Overlay::Menu(menu) => menu.search.as_ref().map(|search| search.query.clone()),
+        _ => None,
+    }
+}
+
+fn selected_of(view: &App) -> Option<usize> {
+    match &view.overlay {
+        Overlay::Menu(menu) => menu.search.as_ref().map(|search| search.selected),
+        _ => None,
+    }
+}
+
+#[test]
+fn tab_and_backspace_go_up_one_level_and_at_the_top_close_the_menu() {
+    for back in [KeyCode::Tab, KeyCode::Backspace] {
+        let mut view = pressed_keys(app(3), " fr");
+        assert_eq!(menu_path(&view).as_deref(), Some("fr"));
+        view.on_key(key(back));
+        assert_eq!(menu_path(&view).as_deref(), Some("f"), "{back:?}");
+        has(&text(&view, 80, 24), "r ROI >");
+        view.on_key(key(back));
+        assert_eq!(menu_path(&view), Some(String::new()), "{back:?}");
+        has(&text(&view, 80, 24), "v bids >");
+        view.on_key(key(back));
+        assert_eq!(view.overlay, Overlay::None, "{back:?}");
+        assert_eq!(format!("{view:?}"), format!("{:?}", app(3)), "{back:?}");
+    }
+    // A wrong key's message goes with the level it was said at.
+    let mut view = pressed_keys(app(3), " fq");
+    assert!(said_of_menu(&view).is_some());
+    view.on_key(key(KeyCode::Tab));
+    assert_eq!(said_of_menu(&view), None);
+    // Tab in a dialog still moves to the next field.
+    let mut dialog = pressed_keys(app(3), " fc ");
+    dialog.on_key(key(KeyCode::Tab));
+    assert_eq!(dialog.form.as_ref().unwrap().focus, Field::ExtraCostPerJump);
+}
+
+#[test]
+fn the_popups_footer_names_tab_and_backspace_and_fits_80_columns() {
+    for keys in [" ", " f", " fr", " vm"] {
+        let view = pressed_keys(app(3), keys);
+        let line = footer_keys(&view, false);
+        assert!(line.contains("Tab/Backspace"), "{keys:?}: {line}");
+        assert!(line.len() <= 80, "{keys:?}: {line}");
+        assert!(footer_of(&text(&view, 80, 24)).contains(&line), "{keys:?}");
+    }
+}
+
+fn searching(keys: &str) -> App {
+    pressed_keys(app(3), &format!(" /{keys}"))
+}
+
+#[test]
+fn slash_at_the_top_opens_the_search_with_every_action_and_not_below() {
+    for (width, height) in SIZES {
+        let view = searching("");
+        assert_eq!(query_of(&view).as_deref(), Some(""));
+        let shown = text(&view, width, height);
+        has(&shown, "/ _");
+        has(&shown, "spc f filters > f from > p place");
+        has(&shown, "Up, Down select");
+        has(&shown, "Tab back");
+        let first = text(&pressed_keys(app(3), " "), width, height);
+        has(&first, "/ search");
+    }
+    // Below the top, `/` is a key the level does not have.
+    let view = pressed_keys(app(3), " f/");
+    assert_eq!(query_of(&view), None);
+    assert_eq!(
+        said_of_menu(&view).as_deref(),
+        Some("'/' is not in this menu")
+    );
+}
+
+#[test]
+fn the_query_narrows_the_entries_at_each_key() {
+    for (width, height) in SIZES {
+        let item = text(&searching("ro item"), width, height);
+        has(&item, "/ ro item_");
+        has(&item, "spc f filters > r ROI > i item");
+        has_not(&item, "d deal");
+        let way = searching("way");
+        let shown = text(&way, width, height);
+        has(&shown, "spc f filters > w way > s security");
+        has(&shown, "spc f filters > w way > j max jumps");
+        has_not(&shown, "r ROI >");
+        let jumps = pressed_keys(way, " jumps");
+        let shown = text(&jumps, width, height);
+        has(&shown, "spc f filters > w way > j max jumps");
+        has_not(&shown, "w way > s security");
+        let none = text(&searching("zzz"), width, height);
+        has(&none, "Nothing matches 'zzz'");
+        has_not(&none, "spc f");
+    }
+}
+
+#[test]
+fn letters_in_the_query_are_not_menu_keys_and_asterisk_is_plain() {
+    // `f` and `v` would go down a level in the menu, and Space would say it is not in it.
+    let view = searching("fv q");
+    assert_eq!(query_of(&view).as_deref(), Some("fv q"));
+    assert!(view.form.is_none());
+    has(
+        &text(&searching("RO ITEM"), 80, 24),
+        "spc f filters > r ROI > i item",
+    );
+    has(&text(&searching("w*y"), 80, 24), "Nothing matches 'w*y'");
+}
+
+#[test]
+fn up_and_down_select_and_enter_opens_the_entry_as_its_letters_do() {
+    let mut view = searching("way");
+    assert_eq!(selected_of(&view), Some(0));
+    has(&text(&view, 80, 24), "> spc f filters > w way > s security");
+    view.on_key(key(KeyCode::Down));
+    assert_eq!(selected_of(&view), Some(1));
+    has(
+        &text(&view, 80, 24),
+        "> spc f filters > w way > j max jumps",
+    );
+    view.on_key(key(KeyCode::Down));
+    assert_eq!(selected_of(&view), Some(1), "the last stays");
+    view.on_key(key(KeyCode::Up));
+    view.on_key(key(KeyCode::Up));
+    assert_eq!(selected_of(&view), Some(0), "the first stays");
+    view.on_key(key(KeyCode::Down));
+    view.on_key(key(KeyCode::Enter));
+    let by_letters = pressed_keys(app(3), " fwj");
+    assert_eq!(view.overlay, Overlay::None);
+    assert_eq!(without_back(&view), without_back(&by_letters));
+    assert_eq!(
+        dialog_of(&view),
+        Some((FormKind::Filters, vec![Field::MaxJumps]))
+    );
+    // Typing again selects the first entry of the new matches.
+    let mut again = searching("way");
+    again.on_key(key(KeyCode::Down));
+    again.on_key(letter(' '));
+    assert_eq!(selected_of(&again), Some(0));
+}
+
+#[test]
+fn enter_opens_a_field_or_a_preset_action_as_its_letters_do() {
+    for (query, keys) in [
+        ("ro item", " fri"),
+        ("depth", " vd"),
+        ("npc", " vbn"),
+        ("p profit", " fp"),
+    ] {
+        let mut by_search = searching(query);
+        by_search.on_key(key(KeyCode::Enter));
+        let by_letters = pressed_keys(app(3), keys);
+        assert_eq!(
+            without_back(&by_search),
+            without_back(&by_letters),
+            "{query}"
+        );
+        assert!(by_search.form.is_some(), "{query}");
+    }
+    let mut stored = app(3);
+    stored.presets.put(Preset::new("one", []));
+    let mut by_search = pressed_keys(stored, " /presets > o");
+    by_search.on_key(key(KeyCode::Enter));
+    assert_eq!(by_search.overlay, Overlay::Presets(0));
+    let mut store = searching("store");
+    store.on_key(key(KeyCode::Enter));
+    assert_eq!(store.overlay, Overlay::PresetName(String::new()));
+}
+
+#[test]
+fn enter_with_no_match_does_nothing_and_the_search_stays() {
+    let mut view = searching("zzz");
+    view.on_key(key(KeyCode::Enter));
+    assert_eq!(query_of(&view).as_deref(), Some("zzz"));
+    assert!(view.form.is_none());
+}
+
+#[test]
+fn backspace_edits_the_query_and_on_an_empty_one_goes_back_to_the_top_level() {
+    let mut view = searching("zzz");
+    for left in ["zz", "z", ""] {
+        view.on_key(key(KeyCode::Backspace));
+        assert_eq!(query_of(&view).as_deref(), Some(left));
+    }
+    assert_eq!(selected_of(&view), Some(0));
+    view.on_key(key(KeyCode::Backspace));
+    assert_eq!(query_of(&view), None);
+    assert_eq!(menu_path(&view), Some(String::new()));
+    let shown = text(&view, 80, 24);
+    has(&shown, "f filters >");
+    has(&shown, "/ search");
+    // Tab goes back at once, whatever is typed, and again closes.
+    let mut view = searching("way");
+    view.on_key(key(KeyCode::Tab));
+    assert_eq!(query_of(&view), None);
+    assert_eq!(menu_path(&view), Some(String::new()));
+    view.on_key(key(KeyCode::Tab));
+    assert_eq!(view.overlay, Overlay::None);
+}
+
+#[test]
+fn esc_leaves_the_search_with_nothing_changed() {
+    let mut view = searching("way");
+    view.on_key(key(KeyCode::Esc));
+    assert_eq!(view.overlay, Overlay::None);
+    assert_eq!(format!("{view:?}"), format!("{:?}", app(3)));
+}
+
+#[test]
+fn the_search_has_its_own_footer_and_it_fits_80_columns() {
+    let view = searching("way");
+    let line = footer_keys(&view, false);
+    assert_eq!(
+        line,
+        "type narrows  Up, Down select  Enter opens  Tab back  Esc leaves"
+    );
+    assert!(footer_of(&text_in(&view, false, 80, 24)).contains(&line));
+}
+
+#[test]
+fn a_long_list_scrolls_to_keep_the_selected_entry_in_view() {
+    // 27 actions and the query line do not fit in 22 rows at 80x24.
+    let mut view = searching("");
+    has(&text(&view, 80, 24), "> spc f filters > f from > p place");
+    for _ in 0..26 {
+        view.on_key(key(KeyCode::Down));
+    }
+    assert_eq!(selected_of(&view), Some(26));
+    let (rows, _) = screen(&view, 80, 24);
+    let shown = rows.join("\n");
+    has(&shown, "> spc p presets > s store");
+    has(&shown, "27 of 27");
+    has(&shown, "/ _");
+    assert!(rows.iter().all(|row| width_of(row) <= 80));
+    has_not(&shown, "spc f filters > f from > p place");
+    // With the terminal tall enough, nothing scrolls.
+    let tall = text(&searching(""), 120, 40);
+    has(&tall, "spc f filters > f from > p place");
+    has(&tall, "spc p presets > s store");
+}
+
+#[test]
+fn the_page_search_lists_no_preset() {
+    let mut page = app(3);
+    page.offers_presets = false;
+    let view = pressed_keys(page, " /");
+    let shown = text(&view, 80, 24);
+    has(&shown, "spc f filters");
+    has_not(&shown, "presets");
+    let mut page = app(3);
+    page.offers_presets = false;
+    let none = text(&pressed_keys(page, " /preset"), 80, 24);
+    has(&none, "Nothing matches 'preset'");
+}
+
+#[test]
+fn the_search_opens_from_the_favorites_as_the_letters_do() {
+    let mut view = pressed_keys(favorites_of(&[0]), " /ro item");
+    view.on_key(key(KeyCode::Enter));
+    assert_eq!(view.listing, Listing::Favorites);
+    assert_eq!(
+        dialog_of(&view),
+        Some((FormKind::Filters, vec![Field::MinItemRoi]))
+    );
+}
+
+#[test]
+fn the_help_row_of_space_reads_open_menu() {
+    let space = popups::KEYS.iter().find(|(keys, _)| *keys == "Space");
+    assert_eq!(space.map(|(_, text)| *text), Some("open menu >"));
 }

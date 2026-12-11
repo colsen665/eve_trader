@@ -11,14 +11,7 @@ const WIDTH: u16 = 60;
 
 /// A window of `rows` rows inside its frame, in the middle of `area`.
 fn middle(area: Rect, rows: usize) -> Rect {
-    let width = WIDTH.min(area.width);
-    let height = u16::try_from(rows + 2).unwrap_or(u16::MAX).min(area.height);
-    Rect {
-        x: area.x + (area.width - width) / 2,
-        y: area.y + (area.height - height) / 2,
-        width,
-        height,
-    }
+    popups::centered(area, WIDTH, rows)
 }
 
 /// Draws a window with `title` and `lines` in the middle of `area`. Each line is cut to the width.
@@ -83,7 +76,6 @@ pub(super) fn list(frame: &mut Frame, area: Rect, app: &App, selected: usize) ->
         })
         .collect();
     let window = middle(area, lines.len().max(1));
-    let visible = usize::from(window.height).saturating_sub(2).max(1);
-    let scroll = (selected + 1).saturating_sub(visible);
+    let scroll = popups::keep_in_view(selected, popups::rows_in(window));
     popups::popup(frame, window, "Presets", lines, scroll)
 }
