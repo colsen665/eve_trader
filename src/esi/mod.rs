@@ -37,7 +37,41 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+/// The route that sets an autopilot waypoint: recalled from ESI's documentation, not checked
+/// (ADR 0032).
+pub(crate) const WAYPOINT_PATH: &str = "ui/autopilot/waypoint/";
+
 const DEFAULT_BASE_URL: &str = "https://esi.evetech.net";
+
+/// The route of a character's location, which needs the scope `esi-location.read_location.v1`:
+/// recalled from ESI's documentation, not checked (ADR 0032).
+fn location_path(character: u64) -> String {
+    format!("characters/{character}/location/")
+}
+
+/// The route of whether a character is in game, which needs the scope
+/// `esi-location.read_online.v1`: recalled, not checked (ADR 0032).
+fn online_path(character: u64) -> String {
+    format!("characters/{character}/online/")
+}
+
+/// Where a character is, as ESI is recalled to answer: its system, and the station or structure
+/// where it is docked. Unverified (ADR 0032).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct Location {
+    pub solar_system_id: i32,
+    #[serde(default)]
+    pub station_id: Option<i64>,
+    #[serde(default)]
+    pub structure_id: Option<i64>,
+}
+
+/// Whether a character is in game, as ESI is recalled to answer. The times of its last login and
+/// logout are not read. Unverified (ADR 0032).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct Online {
+    pub online: bool,
+}
 
 /// How long a response without an `Expires` header counts as current.
 const DEFAULT_LIFETIME: i64 = 60;
@@ -116,6 +150,9 @@ pub struct EsiConfig {
     pub log: Option<LogSink>,
     /// For a program that looks at the headers, such as `examples/count_contracts.rs`.
     pub on_response: Option<ResponseSink>,
+    /// Whether a request with an access token goes over HTTPS alone, as it does but to the local
+    /// stand-in in tests. Natively such a request follows no redirect either way.
+    pub bearer_https_only: bool,
 }
 
 impl Default for EsiConfig {
@@ -132,6 +169,7 @@ impl Default for EsiConfig {
             retries: retry::MAX_RETRIES,
             log: None,
             on_response: None,
+            bearer_https_only: true,
         }
     }
 }
@@ -155,14 +193,57 @@ pub struct Page<T> {
     pub modified: Option<i64>,
 }
 
-/// A response: a body, or that the cached one is still current.
+/// What a request is sent with besides its method, address, and body.
+#[derive(Clone, Copy)]
+struct Sending<'a> {
+    /// The ETag of the cached response, for `If-None-Match`.
+    etag: Option<&'a str>,
+    /// An access token, sent as `Authorization: Bearer` and marked sensitive.
+    bearer: Option<&'a str>,
+    /// Whether a request whose answer may have been lost is sent again: after a timeout, a
+    /// dropped connection, a body cut off, or a server error, it may have been acted on. Off for
+    /// a request that changes something, such as a waypoint (ADR 0032). A request ESI refused
+    /// before acting, a 420 or a 429, is sent again after the usual hold either way.
+    resend_lost: bool,
+    /// Whether the answer's status is wanted rather than its body, which is not read: for a
+    /// request that changes something, whose status the log shows.
+    status_only: bool,
+}
+
+impl Default for Sending<'_> {
+    fn default() -> Self {
+        Self {
+            etag: None,
+            bearer: None,
+            resend_lost: true,
+            status_only: false,
+        }
+    }
+}
+
+/// A response: a body, the status alone where [`Sending::status_only`] asked for it, or that the
+/// cached one is still current.
 enum Answer {
     Body(Entry),
+    Status(StatusCode),
     NotModified(Meta),
+}
+
+impl Answer {
+    /// The body of an answer to a request that sent no ETag and wanted the body.
+    fn body(self) -> Result<Entry, EsiError> {
+        match self {
+            Answer::Body(entry) => Ok(entry),
+            Answer::Status(_) | Answer::NotModified(_) => Err(EsiError::UnexpectedNotModified),
+        }
+    }
 }
 
 pub struct EsiClient {
     http: reqwest::Client,
+    /// The client of requests that carry an access token: natively it follows no redirect, so
+    /// that the token goes to ESI alone, and goes over HTTPS alone where the configuration says.
+    bearer_http: reqwest::Client,
     config: EsiConfig,
     cache: Option<Cache>,
     stats: Arc<Mutex<ClientStats>>,
@@ -211,11 +292,20 @@ impl EsiClient {
         );
         // The timeout is set on each request, since the browser's client has none of its own.
         let http = reqwest::Client::builder()
-            .default_headers(headers)
+            .default_headers(headers.clone())
+            .build()
+            .expect("failed to build the HTTP client");
+        let bearer_http = reqwest::Client::builder().default_headers(headers);
+        #[cfg(not(target_arch = "wasm32"))]
+        let bearer_http = bearer_http
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(config.bearer_https_only);
+        let bearer_http = bearer_http
             .build()
             .expect("failed to build the HTTP client");
         Self {
             http,
+            bearer_http,
             cache: cache_of(&config),
             permits: Semaphore::new(config.max_inflight.max(1)),
             stats: Arc::default(),
@@ -289,9 +379,82 @@ impl EsiClient {
     ) -> Result<T, EsiError> {
         let body = serde_json::to_vec(body)?;
         let url = self.url(path, &[])?;
-        match self.send(Method::POST, &url, Some(body), None).await? {
-            Answer::Body(entry) => Ok(serde_json::from_slice(&entry.body)?),
-            Answer::NotModified(_) => Err(EsiError::UnexpectedNotModified),
+        let answer = self
+            .send(Method::POST, &url, Some(body), Sending::default())
+            .await?;
+        Ok(serde_json::from_slice(&answer.body()?.body)?)
+    }
+
+    /// GET a document as the character whose access token `token` is, with the token as
+    /// `Authorization: Bearer`, marked sensitive and not logged. The answer and when it stops being
+    /// current, in unix seconds of this machine's clock from its `Expires`, are kept in memory
+    /// only: an answer about a character is not written to the cache (ADR 0032).
+    pub async fn get_authorized<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        token: &str,
+    ) -> Result<(T, i64), EsiError> {
+        let url = self.url(path, &[])?;
+        let sending = Sending {
+            bearer: Some(token),
+            ..Sending::default()
+        };
+        let entry = self.send(Method::GET, &url, None, sending).await?.body()?;
+        Ok((serde_json::from_slice(&entry.body)?, entry.meta.expires))
+    }
+
+    /// Where the character `character` is, with the access token `token` of its login, and when
+    /// ESI's answer stops being current (ADR 0032).
+    pub async fn location(&self, character: u64, token: &str) -> Result<(Location, i64), EsiError> {
+        self.get_authorized(&location_path(character), token).await
+    }
+
+    /// Whether the character `character` is in game, with the access token `token` of its login,
+    /// and when ESI's answer stops being current (ADR 0032).
+    pub async fn online(&self, character: u64, token: &str) -> Result<(Online, i64), EsiError> {
+        self.get_authorized(&online_path(character), token).await
+    }
+
+    /// Sets `destination`, a station, as a waypoint of the character `token` is for: the only
+    /// one, other waypoints cleared, where `first`, else added at the end (ADR 0032). Returns the
+    /// HTTP status of ESI's answer, which the view logs.
+    pub async fn set_waypoint(
+        &self,
+        destination: i64,
+        first: bool,
+        token: &str,
+    ) -> Result<u16, EsiError> {
+        let query = [
+            ("add_to_beginning", "false".to_string()),
+            ("clear_other_waypoints", first.to_string()),
+            ("destination_id", destination.to_string()),
+        ];
+        self.post_authorized(WAYPOINT_PATH, &query, token).await
+    }
+
+    /// POST to `path` with `query` and no body, as the character whose access token `token` is,
+    /// and read no answer but its status: the one route that needs it sets an autopilot waypoint and answers 204
+    /// with nothing (recalled, unverified; ADR 0032). The token goes in the `Authorization`
+    /// header, marked sensitive, and is not logged. Nothing is cached. A request whose answer may
+    /// have been lost, after a timeout, a dropped connection, a body cut off, or a server error,
+    /// is not sent again, since it may have been acted on; a 420 or a 429 is, after the hold
+    /// ([`Sending::resend_lost`]).
+    pub(crate) async fn post_authorized(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        token: &str,
+    ) -> Result<u16, EsiError> {
+        let url = self.url(path, query)?;
+        let sending = Sending {
+            bearer: Some(token),
+            resend_lost: false,
+            status_only: true,
+            ..Sending::default()
+        };
+        match self.send(Method::POST, &url, None, sending).await? {
+            Answer::Status(status) => Ok(status.as_u16()),
+            Answer::Body(_) | Answer::NotModified(_) => Err(EsiError::UnexpectedNotModified),
         }
     }
 
@@ -543,7 +706,11 @@ impl EsiClient {
         }
 
         let etag = cached.as_ref().and_then(|entry| entry.meta.etag.clone());
-        let answer = self.send(Method::GET, url, None, etag.as_deref()).await;
+        let sending = Sending {
+            etag: etag.as_deref(),
+            ..Sending::default()
+        };
+        let answer = self.send(Method::GET, url, None, sending).await;
         let mut entry = match (answer, cached) {
             (Ok(Answer::Body(entry)), _) => entry,
             // The body is the cached one. Headers the 304 left out keep their cached value.
@@ -557,7 +724,9 @@ impl EsiClient {
                 },
                 body: cached.body,
             },
-            (Ok(Answer::NotModified(_)), None) => return Err(EsiError::UnexpectedNotModified),
+            (Ok(Answer::NotModified(_) | Answer::Status(_)), _) => {
+                return Err(EsiError::UnexpectedNotModified);
+            }
             (Err(error), _) => return Err(error),
         };
         let now = unix_now();
@@ -580,14 +749,15 @@ impl EsiClient {
         method: Method,
         url: &url::Url,
         body: Option<Vec<u8>>,
-        etag: Option<&str>,
+        sending: Sending<'_>,
     ) -> Result<Answer, EsiError> {
-        let answer = self.send_uncounted(method, url, body, etag).await;
+        let answer = self.send_uncounted(method, url, body, sending).await;
         self.count(|stats| match &answer {
             Ok(Answer::Body(entry)) => {
                 stats.fetched += 1;
                 stats.bytes += entry.body.len() as u64;
             }
+            Ok(Answer::Status(_)) => stats.fetched += 1,
             Ok(Answer::NotModified(_)) => stats.not_modified += 1,
             Err(_) => stats.errors += 1,
         });
@@ -599,8 +769,14 @@ impl EsiClient {
         method: Method,
         url: &url::Url,
         body: Option<Vec<u8>>,
-        etag: Option<&str>,
+        sending: Sending<'_>,
     ) -> Result<Answer, EsiError> {
+        let Sending {
+            etag,
+            bearer,
+            resend_lost,
+            status_only,
+        } = sending;
         let route = route_of(method.as_str(), url.path());
         let mut attempt = 0u32;
         let mut refused = 0u32;
@@ -621,13 +797,20 @@ impl EsiClient {
             };
             let in_flight = Counted::new(&self.stats, |stats| &mut stats.in_flight);
 
-            let mut request = self
-                .http
+            let http = match bearer {
+                Some(_) => &self.bearer_http,
+                None => &self.http,
+            };
+            let mut request = http
                 .request(method.clone(), url.clone())
                 .timeout(self.config.timeout)
                 .header(ACCEPT, "application/json");
             if let Some(etag) = etag {
                 request = request.header(IF_NONE_MATCH, etag);
+            }
+            if let Some(token) = bearer {
+                // Marked sensitive, so that no debug output of the request shows it.
+                request = request.bearer_auth(token);
             }
             // The browser's HTTP cache is left out: an answer from it would carry the
             // `X-Ratelimit-Used` of an older response, counted as tokens spent now. The client's
@@ -645,6 +828,7 @@ impl EsiClient {
                 Ok(response) => response,
                 // Nothing arrived: a timeout, a reset, or no connection. The request keeps its
                 // turn while it waits, as for a server error.
+                Err(error) if !resend_lost => return Err(EsiError::Http(error)),
                 Err(error) => {
                     drop(in_flight);
                     self.back_off(&mut attempt, EsiError::Http(error)).await?;
@@ -677,7 +861,7 @@ impl EsiClient {
                     }
                     let limited = status.as_u16() == 420
                         || status == StatusCode::TOO_MANY_REQUESTS
-                        || status.is_server_error();
+                        || (status.is_server_error() && resend_lost);
                     if limited {
                         return Err(EsiError::RateLimit {
                             remain: 0,
@@ -690,15 +874,20 @@ impl EsiClient {
             if status == StatusCode::NOT_MODIFIED {
                 return Ok(Answer::NotModified(meta(&headers)));
             }
+            if status.is_success() && status_only {
+                return Ok(Answer::Status(status));
+            }
             if status.is_success() {
                 match response.bytes().await {
                     Ok(body) => {
-                        return Ok(Answer::Body(Entry {
+                        let entry = Entry {
                             meta: meta(&headers),
                             body: body.to_vec(),
-                        }));
+                        };
+                        return Ok(Answer::Body(entry));
                     }
                     // The connection broke partway through the body.
+                    Err(error) if !resend_lost => return Err(EsiError::Http(error)),
                     Err(error) => {
                         drop(in_flight);
                         self.back_off(&mut attempt, EsiError::Http(error)).await?;
@@ -735,6 +924,15 @@ impl EsiClient {
                 }
                 refused += 1;
                 continue;
+            }
+
+            // A server error may have come after the request was acted on: it is the answer.
+            if status.is_server_error() && !resend_lost {
+                let message = response.text().await.unwrap_or_default();
+                return Err(EsiError::Esi {
+                    status: status.as_u16(),
+                    message,
+                });
             }
 
             if status.as_u16() == 420 || status.is_server_error() {

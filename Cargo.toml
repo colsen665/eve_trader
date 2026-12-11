@@ -31,6 +31,9 @@ rayon = "1"
 directories = "6"
 # Display widths for the text the view lays out: ratatui depends on it, at this version.
 unicode-width = "0.2"
+# PKCE for the EVE login (src/sso.rs): SHA-256 of the verifier, in base64url.
+sha2 = "0.10"
+base64 = "0.22"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }

@@ -1,3 +1,4 @@
+use crate::format::with_sources;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -44,17 +45,4 @@ pub enum StaticDataError {
         path: PathBuf,
         source: serde_json::Error,
     },
-}
-
-/// The error's text followed by those of its sources. reqwest leaves the cause out of its own
-/// text, such as a timeout or a refused `http://` address.
-fn with_sources(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    text
 }

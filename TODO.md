@@ -39,7 +39,7 @@ implements, in `docs/decisions/`.
 | [0029](docs/decisions/0029-npc-buy-orders-left-out.md) | NPC buy orders left out unless asked for | user on 2026-12-08 for leaving them out entirely by default, checking how they are identified, and the rule: over 90 days and in the owner's trades; plan for the rest | Accepted |
 | [0030](docs/decisions/0030-contracts-as-a-source.md) | Public contracts as a source | user on 2026-12-08 for contracts in the search, items no buy order takes valued at 0, carrying only what pays, the viable volume, how the items are shown, and the issuer shown by its ID; after P11-2, for `--contracts` off by default and a cap on a scan's item requests, newest first; after P11-3, for the cap of 500, how a contract competes in the fill, keeping every minimum, and a contract whose items stop partway taken as gone; after P11-4, for titles wrapped by display width; user on 2026-12-09 for the marks of ships and of rigs taken as fitted, the `C` mark, the reason an item is left behind, and, after P11-5 and P11-11, for `--contracts` staying off by default, the cap as an option, and the fetch between scans with its terms; plan for the rest | Accepted |
 | [0031](docs/decisions/0031-favorites.md) | Favorites | user on 2026-12-08 for station pairs, the window, the red strike-out until removal, the favorites as the list with the deal keys, and `r` fetching what an uncovered favorite lacks; plan for the rest | Accepted |
-| [0032](docs/decisions/0032-eve-login-and-waypoints.md) | EVE login and waypoints | user on 2026-12-08 for the login, a deal as one entry, the favorites as waypoints, and the client ID in a local file; plan for the rest | Accepted |
+| [0032](docs/decisions/0032-eve-login-and-waypoints.md) | EVE login and waypoints | user on 2026-12-08 for the login, a deal as one entry, the favorites as waypoints, and the client ID in a local file; user on 2026-12-09 for that file in the configuration directory, the callback on both loopback addresses, and `--login` and `--logout` used alone; user on 2026-12-10 for `g`, no resend of a waypoint whose answer may be lost, several characters logged in with `--list` and `--logout N`, a character dialog with the jumps to the first waypoint by the shortest and the `0.5..` route, characters not in game dimmed, `g` re-checking them and `G` sending anyway, the location and online scopes in the registration, and no login, waypoints or character dialog in the WASM build, published or served by the user; plan for the rest | Accepted |
 | [0033](docs/decisions/0033-filter-presets.md) | Filter presets | user on 2026-12-08 for presets of the filters form, Ctrl-S and Ctrl-O, a question before overwriting, and `--preset`; on 2026-12-09 for marking the fields an older preset lacks; plan for the rest | Accepted |
 | [0034](docs/decisions/0034-extra-costs.md) | Extra costs of a haul | user on 2026-12-08 for `--extra-cost` and `--extra-cost-per-jump` on the filters form, in the profit and return but not the budget, over the haul's jumps, the cost column with the extra, and both in a preset; plan for the rest | Accepted |
 | [0035](docs/decisions/0035-minimum-return-per-unit.md) | A minimum return for each unit carried | user on 2026-12-09 for a minimum per unit, `--min-item-roi`, a contract held to it as a whole, the field on the filters form and in a preset, and the form's notes made shorter to fit 80x24 (replaced by forms that scroll, P15-2); after P11-13, for a deal that fails the minimum return filled again under a minimum per unit searched between the two, with or without `--min-item-roi`; the details of P11-13 and P11-14 by the implementing agent's proposals, accepted by the user | Accepted |
@@ -89,7 +89,17 @@ depends on.
 - [ ] EVE's SSO and the waypoint route (0032): the authorization code flow with PKCE for a program
       without a secret, the callback fixed at registration, the token's lifetime and refresh, and
       `POST /ui/autopilot/waypoint/` with the scope `esi-ui.write_waypoint.v1`, including what it
-      answers when the character is not in game. Recalled, not checked. Checked by P13-4
+      answers when the character is not in game. Recalled, not checked.
+      Partly checked by the user on 2026-12-10 (P13-4): the developer site accepted the callback
+      `http://localhost:8642/callback`; `--login` completed with PKCE and no client secret, EVE's
+      page listing only the scope asked for, and named the character from the token; the waypoint
+      `POST` with that scope and a station as `destination_id` succeeded (a 2xx; whether 204 was
+      not seen). Inferred: the first `g` got its access token by a refresh, so a refresh succeeded.
+      With the character not in game, ESI answered with success and nothing was set in game.
+      `--logout` with a real login: afterwards `g` said there is no login. Still open: the
+      token's lifetime, a refresh token handed out anew, the route's rate-limit group and cost.
+      Seen by the user on 2026-12-11 (P13-4): the `w` log gave `Waypoint set: … (204)` for `G` to a
+      character not in game and for `g` to one in game, so the status does not tell them apart.
 
 ## To verify in game
 
@@ -149,7 +159,10 @@ These need a person at the client. Each is an assumption the results depend on.
       record of quantity 1 beside a ship other than a T3 cruiser is fitted, chosen by the user.
       Check with a contract known to hold a fitted ship. Contract 238981469 lists 3 Large Core
       Defense Field Purger II, a rig, worth 210M of its 1.11B sale.
-- [ ] Whether a waypoint set through ESI reaches the client, for a station and for a list (0032). P13-4
+- [x] Whether a waypoint set through ESI reaches the client, for a station and for a list (0032). P13-4
+      Reported by the user on 2026-12-10: `g` in the terminal view set the waypoints in game for a
+      deal and for the favorites list, the log showing one "Waypoint set" line per station, and it
+      worked for a route starting at the station the character was in
 - [x] Whether a buy order can be filled from an NPC station in another system within its range (0010).
       Reported as correct by the user on 2026-12-01, for bids with ranges of 2 jumps, 40 jumps, and
       the region, filled from an NPC station 1 jump away in the same region
@@ -937,86 +950,269 @@ out in red while their deal is gone until removed (0031).
 ### Phase 13: EVE login and waypoints
 
 Chosen by the user on 2026-12-08: an EVE login sets the autopilot through ESI, a deal's from and to
-as one entry, and the favorites as a list of waypoints (0032). Needs from the user before P13-1: an
-application registered on EVE's developer site with the scope `esi-ui.write_waypoint.v1` and a
-loopback callback, and its client ID. Chosen by the user on 2026-12-08: the client ID is kept in a
-local, gitignored file, not in the repository; the application is to be registered later, so the
-phase waits on it. Tasks follow `docs/orchestration.md`.
+as one entry, and the favorites as a list of waypoints (0032); the client ID is kept in a local,
+gitignored file, not in the repository; the application is to be registered later, so the phase
+waits on it. Needs from the user before P13-1: an application registered on EVE's developer site
+with the scope `esi-ui.write_waypoint.v1` and a loopback callback, and its client ID. Tasks follow
+`docs/orchestration.md`. Chosen by the user on 2026-12-09: P13-1 and P13-2 run before the
+registration, with a made-up client ID; P13-4 waits for it. Chosen by the user on 2026-12-10: the
+application is registered with the scope `esi-location.read_location.v1` as well, for P13-5; the
+user tries the login and the waypoints of P13-1 and P13-2 in game before P13-5 starts; the WASM
+build (the browser version, published as the demo or served by the user) does not log in, so it
+has no waypoints and no character dialog, and P13-3 is dropped.
 
-- [ ] P13-1 EVE login in the terminal (0032)
-      Depends on: none. Areas: a new `src/sso.rs` (PKCE, the authorize URL, the loopback callback,
-      the token exchange and refresh, the character from the token), `src/main.rs` (`--login`,
-      `--logout`), `src/cli.rs`, the data directory, `README.md` (*Login*, options, *Unverified*).
-      Model: Opus/high.
-      Acceptance: tests against a local stand-in for the SSO: the verifier and challenge, the
-      `state` checked, a callback with the wrong `state` or an error refused, the code exchanged,
-      a refresh when the access token has expired, a refused refresh asking to log in again, the
-      refresh token file written readable by the user alone and deleted by `--logout`; the README
-      and `--help` tests; the Quick CI row.
-      Drive: the command line, no client ID file; `--login`; it says where the client ID is looked
-      for and how to add it, exits with an error, and writes nothing to the data directory.
-      Drive: the command line, a made-up client ID and port in the file the task names; `--login`,
-      then a request to the callback with a wrong `state` (`curl --noproxy '*'`); the authorize URL
-      it prints or opens carries the client ID, the scope `esi-ui.write_waypoint.v1`, the callback
-      port and a `code_challenge`; it listens on 127.0.0.1 only (`ss -ltnp` for its PID); it
-      refuses the callback with a message, the listener ends, and no token file is written.
-      Drive: as above, the callback with the `state` from the URL and a made-up code; the token
-      exchange fails at the unreachable proxy, is said, and no token file is written.
-      Drive: the command line, a refresh token file put in the scratch data directory; `--logout`,
-      then `--logout` again; the first deletes the file and says so, the second says there was no
-      login.
+- [x] P13-1 EVE login in the terminal (0032)
+      Depends on: none. Areas: new `src/sso.rs`, `src/main.rs` (`--login`, `--logout`),
+      `src/cli.rs`, the data directory, `README.md`. Model: Opus/high.
+      Acceptance: tests against a local stand-in for the SSO (PKCE, `state`, the code exchange,
+      a refresh, a refused refresh asking to log in again, the token file's mode and `--logout`),
+      README and `--help` tests, the Quick CI row.
+      Drive: four, named in the Done record.
       Marks: full CI, security review, needs the client ID and the callback's port from the user
       (kept in a local, gitignored file, chosen by the user on 2026-12-08; where the program looks
       for it, and what it says when it is missing, is plan).
       Decision: may need one, 0032 updated.
       Text from the SSO is untrusted: the character's name goes to the screen only after control
-      characters are taken out. The callback listener binds the loopback address only, answers one
-      request, and ends. No request goes to the real SSO in tests.
-- [ ] P13-2 Waypoints from a deal and from the favorites (0032, 0031)
-      Depends on: P13-1, P12-4. Areas: `src/esi/` (the authorized `POST`), `src/tui/app.rs` and
-      `src/tui/session.rs` (keys, the job), the favorites list (P12-4 replaced the window), the help,
-      the footer, `README.md`
-      (keys). Model: Sonnet/high.
-      Acceptance: tests against the local test server that a deal sends its source with the other
-      waypoints cleared and then its destination; that the favorites send every station in order,
-      with a repeat of the one before left out; that a refused or failed request is said and stops
-      the rest; that without a login the key says how to log in; that the keys are listed in the
-      help and the footer; the Quick CI row.
-      Drive: 80x24 and 120x40, the user's order data, no login, one favorite; a search, the
-      waypoint key (proposed `g`) on a deal, then `M` and the key on the favorite; each time the view
-      says how to log in (`--login`) on lines that fit at 80x24, and nothing else changes.
-      Drive: 80x24 and 120x40, the user's order data; `?`, then the footers of the list and of the
-      favorites list; the waypoint key is listed in the help and in both footers, and the footers
-      are cut no more than before the task.
-      Drive: 120x40, the user's order data, a refresh token file put in the scratch data directory
-      and a made-up client ID; the waypoint key on a deal, then `w`; the failed refresh is said and
-      asks to log in again, and the log shows no waypoint request.
+      characters are taken out. No request goes to the real SSO in tests.
+      Done 2026-12-10. Chosen by the user on 2026-12-09: `sso.json` in the configuration directory,
+      `{"client_id", "port"}`, read at run time; the callback `http://localhost:PORT/callback`
+      with the listener on both `127.0.0.1:PORT` and `[::1]:PORT`; `--login` and `--logout` used
+      alone or with `--verbose`, else exit 2. The refresh token is `login.json` in the data
+      directory, written by `FileStore::private` (`src/text_store.rs`): a temporary file created
+      new with mode 0600, renamed over. Correction to the plan (the listener bound the loopback
+      address only, answered one request and ended), made after the code review and the security
+      review: the listener does not end on the first request; only a request for `/callback` with
+      a loopback `Host` and the login's `state` (compared in constant time) counts, any other is
+      answered 400 and the login keeps listening, up to 5 minutes and 32 connections. Security
+      review (Fable/high, one reviewer; no separate verifier ran, the reviewer executed four of
+      its findings against loopback listeners and the fixes added tests): the token requests
+      followed redirects, so a 307 or 308 resent the code and verifier to the new address (medium,
+      observed); fixed with no redirects and HTTPS only. Also fixed: the `::1` gap, the first
+      connection ending the login, the request path echoed before `state` matched, no limit on the
+      token answer (now 64 KiB, the name 64 characters, the lifetime 60 s to 24 h), a damaged
+      `login.json` printed in an error, and a stopped write's temporary file left by `--logout`.
+      Not done: revoking the token at EVE on `--logout`, and a warning for a wider mode on a
+      `login.json` copied in by hand. The JWT's signature is not checked (ADR 0032). Full CI on
+      the commit: 991 passed, 1 ignored, clippy, fmt and wasm clean.
+      Drives by the orchestrator on the release build, proxies at an unreachable port: all ten
+      passed. The four planned: no client ID file (says where it is looked for and how to add it,
+      exits with an error, nothing written); `--login` with a made-up client ID and port, then a
+      request with a wrong `state` (the printed address carries the client ID, the scope
+      `esi-ui.write_waypoint.v1`, the port and a `code_challenge`; the request is answered 400 and
+      the login keeps waiting, where the plan expected it to end; `ss` shows `127.0.0.1:8642` and
+      `[::1]:8642` only; no token file); the callback with the `state` from the address and a
+      made-up code (the exchange fails at the unreachable proxy, is said, no token file); and
+      `--logout` twice on a file put in the scratch data directory (the first deletes it and says
+      so, the second says there was no login). The other six: an unusable client ID, a taken port
+      on each address, the option conflicts, `--help`, a request without `state` followed by the
+      callback over `localhost`, and a silent connection held open while the callback was answered
+      in 0.018 s. Unverified: EVE's endpoints, the token answer's fields, the claims,
+      refresh-token rotation, whether EVE accepts the localhost callback, and the file's
+      permissions on Windows.
+- [x] P13-2 Waypoints from a deal and from the favorites (0032, 0031)
+      Depends on: P13-1, P12-4. Areas: `src/esi/` (the authorized `POST`), `src/tui/app.rs`,
+      `src/tui/session.rs`, the favorites list, the help, the footer, `README.md`.
+      Model: Sonnet/high.
+      Acceptance: tests against the local test server (a deal sends its source with the other
+      waypoints cleared, then its destination; the favorites send every station in order, a repeat
+      of the one before left out; a refused or failed request is said and stops the rest; without
+      a login the key says how to log in; the keys are in the help and the footer), the Quick CI
+      row.
+      Drive: three, named in the Done record.
       Marks: full CI. Decision: none (0032).
       Keys chosen from those free and reported (`w` is taken by the log; proposed: `g` in the list
       and in the favorites list).
-- [ ] P13-3 Login and waypoints in the page (0032, 0027)
-      Depends on: P13-2. Areas: `web/src/`, `src/sso.rs` (the redirect flow), `src/esi/browser_store.rs`,
-      `README.md` (*The page*). Model: Opus/high.
-      Acceptance: browser tests compiled as the Quick CI row does; a test of the redirect's
-      `state` and verifier kept across the page load; the Quick CI row; the page built with `trunk`.
-      Drive: the page, the user's: the task's commit served on 127.0.0.1; a scan (live ESI, asked
-      first), then the waypoint key on a deal without a login, and `?`; the page says how to log
-      in, and the help lists the login and waypoint keys.
-      Drive: the page, the user's: the login key; the browser goes to EVE's login page for the
-      application, with the scope `esi-ui.write_waypoint.v1`; the user stops there and reports
-      what it shows (the login itself is P13-4).
-      Drive: the command line, P13-1's scenarios again, since `src/sso.rs` changes.
-      Marks: full CI, security review, needs a callback for the page's address from the user.
-      Decision: may need one, 0032 updated.
-      Whether the SSO's token endpoint and the waypoint route answer a page across origins is
-      found by P13-4, not assumed.
-- [ ] P13-4 Login and waypoints in the game (0032)
-      Depends on: P13-3. Areas: `TODO.md` (the orchestrator records it). Model: n/a.
+      Done 2026-12-10. Chosen by the user on 2026-12-10: `g` in both lists; a waypoint request is
+      not sent again when its answer may have been lost (a timeout, a dropped connection, a body
+      cut off, a 5xx), only after a 420 or 429, and the view says the last station may or may not
+      be set; the shorter footer labels `f filter`, `Enter list` and `d/m del`, which keep both
+      footers within 80 columns. Correction to the plan for drive 3 (a refresh at the unreachable
+      proxy asks to log in again), chosen by the user: a refresh that gets no answer is said as
+      "could not be reached" and does not ask to log in again; only a refusal does, covered by a
+      session test, since the binary has no way to reach a refusing SSO. The page leaves `g` out.
+      Reviews: `/code-review low` found the retried waypoint request (important, fixed by the
+      choice above); `/simplify` (four Sonnet/medium agents) led to one shared `cut` in
+      `src/format.rs`, one not-logged-in text, the run's state in `waypoint::Run`, and `g` hidden on
+      the page through `takes()`. Full CI on the integrated commit: 1013 passed, 1 ignored, clippy,
+      fmt and wasm clean. Driven by a drive agent (Haiku/medium) on the release build, judged by
+      the orchestrator from its captures: drive 1 (80x24 and 120x40, the user's order data, no
+      login, one favorite; `g` on a deal, then `M` and `g` on the favorite), both lists say `Not
+      logged in to EVE. Run eve_trader --login, then press g again` (64 columns) and the screen
+      above the status is identical before and after `g`, no `login.json` written; drive 2 (`?`
+      and the footers), `g` is in the help and both footers, the deals footer 80 columns and the
+      favorites footer 79, both uncut, against 76 and 80 before; drive 3 (120x40, a saved login
+      and a made-up client ID, `g` on a deal, then `w`), the status says the login could not be
+      reached, the log shows the token request failing at the proxy and no waypoint request,
+      `login.json` kept at mode 0600. Not checked in this drive: the `--verbose` paths (the capture
+      shows the form, not the paths); observed instead, the token request went to the unreachable
+      proxy and the user's data and configuration files kept their modification times from before
+      the drive. Drive setup, observed: the static data, station names and interest files go in
+      the scratch data directory, the order pages in the cache directory, and Enter is taken only
+      after about 8 s of start-up. Unverified: the route and its parameters, the scope, a station
+      as `destination_id`, the 204 answer, its rate-limit group, the route order in the game
+      client, and the answer with the character not in game.
+- [x] P13-5 Several characters, and a character dialog for the waypoints (0032, 0008)
+      Depends on: P13-2. Areas: `src/sso.rs`, `src/sso/native.rs`, `src/main.rs`, `src/cli.rs`,
+      `src/text_store.rs`, `src/esi/` (the authorized location request), `src/graph.rs` (read
+      only), `src/tui/waypoint.rs`, `src/tui/app.rs`, `src/tui/session.rs`,
+      `src/tui/ui/popups.rs`, the help and footer, `README.md`. Model: Opus/high.
+      Acceptance: tests against local stand-ins for the SSO and ESI: the store (a login adds a
+      character and keeps the others, a repeated login replaces its own entry, P13-1's file read
+      as character 1, mode 0600), `--list`, `--logout N` (an `N` not in the list refused and
+      nothing changed, `--logout` without a number says that `--list` gives them), the dialog (the
+      jumps by the shortest and the `0.5..` route counted on a small graph with a low-security
+      shortcut, `?` and a reason where a location cannot be read, in game or dimmed from the
+      online answer, `g` and Enter, `g` on a dimmed one asking again with an answer still cached
+      saying when ESI updates it, `G` sending to a dimmed one, Esc sending nothing), the status of
+      each waypoint answer in the log, the help and footer, the Quick CI row. No request goes to
+      the real SSO or ESI in tests.
+      Drive: three, named in the Done record: the command line on a scratch store with two
+      made-up characters (`--list`, `--logout 2`, `--list`, `--logout 5`); 80x24 and 120x40 with
+      the same store and a made-up client ID, proxies unreachable (`g` on a deal: both characters
+      with `?` and a reason that fits 80 columns; Esc and the log (`w`) showing no waypoint
+      request; `g`, Enter on character 2 and `g`, `G` on character 1 saying the failed refresh as
+      in P13-2, no waypoint request, and with `G` the dialog staying open); 80x24 with no login
+      (`g` says how to log in, as in P13-2).
+      Marks: full CI, security review, needs from the user the scope
+      `esi-location.read_online.v1` added to the registration (the other two are registered).
+      The user's run of P13-1 and P13-2 in game is reported (P13-4).
+      Decision: 0032 updated (several characters and the dialog, chosen by the user on 2026-12-10).
+      Chosen by the user on 2026-12-10, as recorded in ADR 0032 *Several characters and the
+      character dialog*: several characters at once, `--login`, `--list`, `--logout N`; the dialog
+      with each character's jumps by the shortest and `0.5..` routes, from the location with the
+      scope `esi-location.read_location.v1`; after the waypoint was answered with success for a
+      character not in game and nothing was set, the online status (scope
+      `esi-location.read_online.v1`, recalled), dimming, and the keys `g`, Enter, `G`, Esc;
+      Accepted by the user: a character that leaves the game between the check and `g`, with the
+      HTTP status of each waypoint answer logged for a later live comparison. The rest is plan.
+      The texts speak of characters, not of the game's accounts. Not implemented until the user has
+      tried P13-1 and P13-2 in game.
+      Done 2026-12-10 (Opus/high), after four review rounds. Built: `login.json` as a list of
+      characters (P13-1's single login read as character 1), `--login` adding one, `--list`,
+      `--logout N`, `--logout all` (deletes a damaged file too); the three scopes; the character
+      dialog with jumps by the shortest and `0.5..` routes, the online status, dimming, `g`, Enter,
+      `G` and Esc as chosen; location and online answers kept in memory only, never in the disk
+      cache; `Waypoint set: <station> (204)` in the log. User's choice during review: a character
+      whose status cannot be read is not dimmed, so `g` sends to it. Security review (Fable/high)
+      and two re-checks; fixed: concurrent token saves lost (observed 3652 of 4000 in a forced test;
+      now a process lock and `login.lock`, one temporary file per write), bearer requests
+      following redirects (now none, HTTPS only), stale temporary files after `--logout N`, a
+      damaged file that could not be logged out, a rotation overwriting a newer login of the same
+      character (observed; now matched by the old refresh token), a rotated token lost on Esc, on
+      quit or after a failed save (now saved off the async worker, retried at the next use and at
+      quit, the quit wait bounded at 31 s with Ctrl-C), a lock wait without a deadline (now 10 s).
+      Recorded as known in ADR 0032: a save that matched nothing sets the session's filed token
+      anyway (harmless, inferred); on Windows a directory link named like a temporary file likely
+      fails the sweep (not run). Tests: 1056 lib + 4 passed, 1 ignored; full CI passed on the
+      integrated change.
+      Drive (Sonnet/medium, counted run on `293af5c`, judged from the files): `--list`,
+      `--logout 2`, `--logout 5` refused with the file unchanged, `--logout` without N, a stale
+      temporary file deleted, a damaged file refused by `--list` and `--logout 1` and deleted by
+      `--logout all`, a directory named like a temporary file left alone; the dialog at 80x24 and
+      120x40 with two made-up characters and the SSO unreachable (rows with `?` and a reason, Enter
+      closing with the failure said, `G` keeping the dialog open, Esc sending nothing); the help's
+      `g` entry and `--help` against the base build (only the documented changes); `g` without a
+      login; quit in 0.12 s with nothing on standard error. Unverified: everything against the real
+      SSO and ESI (P13-4), ESI's location and online routes and cache times, a real Ctrl-C during
+      the quit wait.
+      Known gap, not from this task:
+      `engine::tests::background::it_stops_after_two_server_errors_in_a_row_and_asks_for_no_more`
+      failed once in five full runs under load and passed 8 of 8 alone (observed by the implementer;
+      inferred: timing-sensitive). Fixed 2026-12-10 in the test: under load (60 processes at once,
+      50 rounds) it failed 45 of 3000 runs, every time on requests for the five contracts the fetch
+      had started before the stop, each asked once (observed); inferred: requests sent before the
+      stop that the stand-in server, on the test's runtime, read after the fetch returned. The
+      check now holds every item request of the fetch to the contracts started before the stop,
+      each once, and nothing else after it returns; 0 of 3000 after. The user judged it a
+      correction of the check, not a loosening.
+- [x] P13-3 Login and waypoints in the WASM build (0032, 0027): dropped
+      Dropped by the user on 2026-12-10: the WASM build (the browser version; the published demo
+      and a copy the user serves alike) does not log in to EVE. The login, the waypoints and the
+      character dialog are the terminal's only. Not implemented; nothing to remove.
+- [x] P13-6 Ask for a new login only when EVE refuses it (0032)
+      Depends on: P13-5. Areas: `src/sso.rs` (`token_request`, `SsoError`, `needs_login`,
+      `oauth_error`), `src/sso/native.rs`, `src/tui/waypoint.rs` (`reason_of_login`, the said
+      texts), `src/sso/tests.rs`, `README.md`, ADR 0032. Model: Opus/high. Drive model:
+      Haiku/medium (texts of an existing dialog).
+      Acceptance: tests against the SSO stand-in: a 400 `invalid_grant` (and `invalid_token`)
+      tried once more after a short pause and, refused again, asking for `--login`, a refusal
+      followed by success saving and saying nothing; `invalid_client` or `unauthorized_client`
+      naming `sso.json`; 429 with and without `Retry-After`, 408, a 403 with a web page as body,
+      and 400 `temporarily_unavailable` saying that EVE's login did not answer now, with the
+      status and the time from `Retry-After` when given, and no `--login`; the dialog's reason
+      and the status line for each; the investigation's tests
+      (`repro_a_rate_limited_refresh_is_taken_for_a_refused_login`,
+      `repro_the_file_follows_a_rotating_sso_through_logout_2`, commit `1d66a8b`) taken over, the
+      first turned around; the Quick CI row.
+      Drive: 80x24, two made-up characters, `tools/drive.sh`, the SSO unreachable as in P13-5's
+      drive: `g` gives the same texts as on `master` (diff of the dialog's capture against a base
+      build's); the help and footers unchanged against the base build.
+      Marks: full CI, security review of the diff (Fable/high).
+      Decision: 0032 updated.
+      Seen by the user on 2026-12-10: after the view, `--logout 2` and a new view, character 1's
+      refresh was answered with a 4xx and the dialog asked to log in again; a view started
+      afterwards refreshed with the same saved token and worked (observed: `login.json` unchanged
+      since the logout). Found by an investigation (Opus/high) on `c74e08c`: every 4xx answer of the
+      token endpoint is taken for a refused login (`src/sso.rs` `token_request`), so a rate limit
+      or another passing answer asks for a needless `--login`; the file follows a rotating SSO
+      through the user's sequence (observed in a reproduction). What EVE answered then is lost
+      (inferred, ranked: a rate limit or a 4xx of the server in front of EVE's login; a spurious
+      `invalid_grant`; EVE's daily downtime). Chosen by the user on 2026-12-10: only `invalid_grant`
+      (and `invalid_token`) asks for `--login`, after one retry after about 2 s;
+      `invalid_client` names `sso.json`; every other 4xx says that EVE's login did not answer now,
+      with the status and `Retry-After`, and `g` tries again.
+      Done 2026-12-10 (Opus/high). The token endpoint's 4xx answers are sorted by OAuth code:
+      `invalid_grant` and `invalid_token` are tried once more after 2 s (not on 429 and not with
+      `Retry-After`), then ask for `--login`, and later callers get that refusal without a new
+      request until the token changes; `invalid_client` and `unauthorized_client` name `sso.json`;
+      `invalid_request` and `invalid_scope` are a lasting fault, "EVE's login refused the request",
+      with no hint to try again (chosen by the user on 2026-12-10; for `invalid_scope` the log adds
+      that `--login` grants the permissions); every other 4xx says that EVE's login did not answer
+      now, with the status and the time from `Retry-After` (capped at 24 h; a later day shows its
+      date). The `--login` code exchange is never retried; no second request starts once the
+      program is quitting. Security review (Fable/high): nothing high or medium; five low points
+      fixed (the cap, the clock taken at the answer, the quit wording corrected, no resend to
+      queued callers, no retry on 429), and the first refusal is logged when the second try gives
+      another answer. Tests: 1093 lib + 4 passed, 1 ignored, on the integrated change with P18-1;
+      full CI passed. Drive (Haiku/medium, counted, on `2a4e323` against `02fcff1`, judged from the
+      files): with EVE's login unreachable, the dialog and the log are identical to `master`; the
+      list, the status after Enter and the favorites differ only by P18-1's footer (the branch
+      predates it) and the data's age. Unverified: which answer EVE gave on 2026-12-10, whether
+      EVE's login sends `Retry-After` and in which form, which OAuth codes EVE uses for which fault.
+- [x] P13-4 Login and waypoints in the game (0032)
+      Depends on: P13-2, and P13-5 for its second part. Areas: `TODO.md` (the orchestrator
+      records it). Model: n/a.
       Acceptance: what was seen, recorded here and under both *To verify* lists.
       Drive: none; the task is the user's run in game, as its marks say.
-      Marks: exit; user-run, a login in the terminal and in the page, a deal's route and the
-      favorites' route set in game, a waypoint set with the character not in game, and `--logout`.
+      Marks: exit; user-run: a login in the terminal, a deal's route and the favorites' route set
+      in game, a waypoint set with the character not in game, and `--logout`; after P13-5, two
+      characters logged in, `--list` and `--logout N`, and the dialog's jumps compared with the
+      game's route lengths.
       Decision: none.
+      Terminal part, 2026-12-10, user-run on a release build of `e272ec2` with the user's
+      registration: `--login` completed and `login.json` was written with mode 0600 (observed with
+      `ls`); `g` set the waypoints in game for a deal and for the favorites, also from the station
+      the character was in. With the character not in game, the request was answered with
+      success and nothing was set in game, so the view said it was set: accepted by the user for
+      this iteration. `--logout`, then `g` in a new view: "Not logged in to EVE. Run eve_trader
+      --login, then press g again". The rest waits for P13-5. The WASM part was dropped with P13-3.
+      Second part, 2026-12-10, user-run on a release build of `c74e08c`: after an earlier
+      `--logout`, `--list` said no character was logged in; `--login` twice and `--list` gave both
+      characters in login order; the character dialog, `g` on the character in game (route set in
+      game, dialog closed), `g` on the dimmed one (asked again), `G` (sent anyway) and
+      `--logout 2` worked as built (reported by the user, steps 1 to 8); the dialog's jumps by the
+      shortest and the `0.5..` route matched the game's routes. Not read: the statuses that the
+      `w` log gave for the waypoint to the character in game and to the one not in game, so
+      whether ESI answers the two differently stays unverified (accepted by the user). Seen
+      afterwards: a new view's refresh of character 1 was answered with a 4xx and the dialog asked
+      to log in again, while the next view worked with the same saved token; see P13-6.
+      Third part, 2026-12-11, user-run on a release build of `179428d`, with six characters
+      logged in: the `w` log after `G` for a character not in game and then `g` for one in game
+      gave four lines, `Waypoint set: Heorah VI - Moon 14 - The Scope Publisher (204)` and
+      `Waypoint set: Jita IV - Moon 4 - Caldari Navy Assembly Plant (204)` for each. ESI answers
+      the waypoint with 204 whether the character is in game or not, so the status cannot tell
+      them apart; the dimming in the character dialog stays the only sign. Not reported: whether
+      the game set the route for either character this time.
 
 ### Phase 14: Filter presets
 

@@ -45,6 +45,18 @@ pub(in crate::tui) const KEYS: &[(&str, &str)] = &[
          this list and do what they do here",
     ),
     (
+        G,
+        "set the autopilot's waypoints for a character that --login logged in: the selected \
+         deal's source station, clearing the other waypoints, then its destination. In the \
+         favorites, each favorite's source and destination in their order, a station that repeats \
+         the one before it left out. It opens a dialog of the characters, each with its jumps to \
+         the first waypoint by the shortest route and through 0.5.. only, and whether it is in \
+         game; one that is not is dimmed. There, Up and Down select; g or Enter sets the route for \
+         the character and closes the dialog, or, on a dimmed one, asks ESI again; G sets it \
+         whatever ESI says; Esc closes it and sends nothing. Without a login it says how to log \
+         in. Esc stops the waypoints being set. Not in the page",
+    ),
+    (
         "i",
         "fetch only the items of interest of the hold, each alone or its whole region where that \
          costs fewer tokens, and search again in memory",
@@ -87,11 +99,15 @@ const QUIT: &str = "q, Ctrl-C";
 /// The help's key column for the row of `a`, which the page leaves out.
 const ADD: &str = "a";
 
-/// The rows of the help: in the page (`page`), which has no quit (ADR 0027) and no fetch between
-/// scans (ADR 0030), without the quit row and the row of `a`.
+/// The help's key column for the row of `g`, which the page leaves out: it has no login yet (ADR
+/// 0032).
+pub(super) const G: &str = "g";
+
+/// The rows of the help: in the page (`page`), which has no quit (ADR 0027), no fetch between
+/// scans (ADR 0030) and no login (ADR 0032), without the quit row and the rows of `a` and `g`.
 pub(super) fn listed(page: bool) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
     KEYS.iter()
-        .filter(move |(keys, _)| !(page && (*keys == QUIT || *keys == ADD)))
+        .filter(move |(keys, _)| !(page && (*keys == QUIT || *keys == ADD || *keys == G)))
 }
 
 const MARKS: &str = "Before a deal, after a re-check: = nothing changed, ~ nothing changed in the items that could \

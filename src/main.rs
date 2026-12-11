@@ -15,8 +15,8 @@ use eve_trader::names::StationNames;
 use eve_trader::options::{Options, Settings};
 use eve_trader::presets::{self, Preset};
 use eve_trader::report::Report;
-use eve_trader::tui;
 use eve_trader::{EsiClient, EsiConfig, Paths, StaticData};
+use eve_trader::{sso, tui};
 use std::collections::{BTreeSet, HashMap};
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -38,6 +38,16 @@ async fn main() -> ExitCode {
     let asks_only = args.has("--help") || args.has("--version");
     if args.has("--interest") && !args.has("--report") && !asks_only {
         eprintln!("error: --interest is used with --report. In the view, i fetches them");
+        eprintln!("See eve_trader --help");
+        return ExitCode::from(2);
+    }
+    // Each takes no other option, the others included, but --verbose.
+    let given = cli::names()
+        .filter(|option| *option != "--verbose" && args.has(option))
+        .count();
+    let logins = ["--login", "--list", "--logout"];
+    if logins.into_iter().any(|option| args.has(option)) && given > 1 && !asks_only {
+        eprintln!("error: --login, --list and --logout are each used alone, or with --verbose");
         eprintln!("See eve_trader --help");
         return ExitCode::from(2);
     }
@@ -72,6 +82,18 @@ async fn run(args: Args) -> Result<(), String> {
         eprintln!("cache:  {}", paths.cache.display());
         eprintln!("data:   {}", paths.data.display());
         eprintln!("config: {}", paths.config.display());
+    }
+    // Before the cache is pruned or anything is downloaded: they touch nothing but their files.
+    if args.has("--login") || args.has("--list") || args.has("--logout") {
+        let done = if args.has("--login") {
+            sso::login(&paths).await
+        } else if args.has("--list") {
+            sso::list(&paths)
+        } else {
+            sso::logout(&paths, args.value("--logout"))
+        };
+        println!("{}", done.map_err(|error| error.to_string())?);
+        return Ok(());
     }
     // Before anything is downloaded, so a wrong name is said at once.
     let preset = preset(&args, &paths)?;
@@ -111,15 +133,17 @@ async fn run(args: Args) -> Result<(), String> {
     }
     if opens_view {
         options(&Settings::from_args(&args), &statics, false)?;
-        return tui::run(
+        let ran = tui::run(
             statics,
             config(&args, &paths)?,
             &paths,
             Settings::from_args(&args),
             preset,
         )
-        .await
-        .map_err(|error| error.to_string());
+        .await;
+        // A refresh still in flight would lose its new refresh token with the runtime.
+        sso::finish_refreshes().await;
+        return ran.map_err(|error| error.to_string());
     }
     let counts = statics.counts();
     println!(

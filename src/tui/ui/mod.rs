@@ -1,5 +1,6 @@
 //! Drawing the view. Nothing here changes the state: `draw` returns how it was laid out.
 
+mod characters;
 mod details;
 mod forms;
 mod order;
@@ -93,6 +94,11 @@ pub(super) fn draw(frame: &mut Frame, app: &App, info: &Info) -> Layout {
         Overlay::PresetName(typed) => presets::name(frame, body, typed),
         Overlay::Overwrite(name) => presets::overwrite(frame, body, name),
         Overlay::Presets(selected) => layout.popup = presets::list(frame, body, app, *selected),
+        Overlay::Characters => {
+            if let Some(dialog) = &app.dialog {
+                layout.popup = characters::draw(frame, body, dialog);
+            }
+        }
     }
     layout
 }
@@ -339,6 +345,14 @@ fn quits(page: bool, mut line: Footer, quit: (&'static str, &'static str)) -> Fo
     line
 }
 
+/// `line` without the pair of `g`, which the page leaves out: it has no login yet (ADR 0032).
+fn waypoints(page: bool, mut line: Footer) -> Footer {
+    if page {
+        line.pairs.retain(|(key, _)| *key != popups::G);
+    }
+    line
+}
+
 fn draw_footer(frame: &mut Frame, area: Rect, app: &App, page: bool) {
     let width = usize::from(area.width);
     let status = match (&app.overlay, app.job, &app.status) {
@@ -410,6 +424,12 @@ fn footer_line(app: &App, page: bool) -> Footer {
             ("d", "deletes"),
             ("Esc", "closes"),
         ]),
+        (Overlay::Characters, _, _) => spread(&[
+            ("Up, Down", "select"),
+            ("g, Enter", "set the route or ask again"),
+            ("G", "set it anyway"),
+            ("Esc", "close"),
+        ]),
         (_, _, Some(Job::Scan | Job::Extend)) => {
             quits(page, spread(&[("Esc", "stops")]), ("q", "quits"))
         }
@@ -430,33 +450,42 @@ fn footer_line(app: &App, page: bool) -> Footer {
         (_, None, Some(Job::Interest | Job::Favorite)) => {
             quits(page, spread(&[("Esc", "stops the fetch")]), ("q", "quits"))
         }
+        // With `g` the line is no wider than 80 columns, as before it: its words are shorter.
         _ if app.listing == Listing::Favorites => quits(
             page,
-            dense(&[
-                ("M", "deals"),
-                ("Enter", "in list"),
-                ("r", "check"),
-                ("e", "order"),
-                ("c/C", "name"),
-                ("d/m", "remove"),
-                ("K/J", "move"),
-                ("?", "help"),
-            ]),
+            waypoints(
+                page,
+                dense(&[
+                    ("M", "deals"),
+                    ("Enter", "list"),
+                    ("r", "check"),
+                    ("e", "order"),
+                    (popups::G, "go"),
+                    ("c/C", "name"),
+                    ("d/m", "del"),
+                    ("K/J", "move"),
+                    ("?", "help"),
+                ]),
+            ),
             ("q", "quit"),
         ),
         _ => quits(
             page,
-            dense(&[
-                ("f", "filters"),
-                ("v", "bids"),
-                ("u", "scan"),
-                ("r", "check"),
-                ("i", "items"),
-                ("b", "both"),
-                ("m/M", "fav"),
-                ("e", "order"),
-                ("?", "help"),
-            ]),
+            waypoints(
+                page,
+                dense(&[
+                    ("f", "filter"),
+                    ("v", "bids"),
+                    ("u", "scan"),
+                    ("r", "check"),
+                    ("i", "items"),
+                    ("b", "both"),
+                    ("m/M", "fav"),
+                    ("e", "order"),
+                    (popups::G, "go"),
+                    ("?", "help"),
+                ]),
+            ),
             ("q", "quit"),
         ),
     }

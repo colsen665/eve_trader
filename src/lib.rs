@@ -16,6 +16,7 @@ pub mod presets;
 pub mod report;
 pub mod rt;
 pub mod saved;
+pub mod sso;
 pub mod static_data;
 pub mod text_store;
 pub mod tui;

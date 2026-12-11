@@ -48,6 +48,7 @@ impl View {
             cache_dir: Some(dir.join("cache")),
             // A server error or a dropped connection is sent again once, at once.
             retries: 1,
+            bearer_https_only: false,
             ..EsiConfig::default()
         });
         let engine = Arc::new(Engine::new(statics, Arc::new(client), &dir.join("data")));
@@ -4095,5 +4096,662 @@ async fn a_recheck_of_a_deal_of_only_a_contract_counts_the_items_it_carries() {
     assert!(
         said.ends_with("listings could not be replaced, see the details"),
         "{said}"
+    );
+}
+
+// The waypoints (ADR 0032): the logins are stand-ins for EVE's SSO on a local server, and the
+// requests of the character dialog and of the waypoints go to the market's server, which answers
+// the waypoints 204 as ESI is recalled to.
+
+use crate::esi::test_server::{Reply, Request, Server};
+use crate::sso::{self, Character, Endpoints, Saved, SsoConfig, TokenFile};
+use crate::tui::waypoint::{Jumps, Known, Login, Run};
+
+const ACCESS_TOKEN: &str = "the-access-token";
+
+/// The character of the tests' first login.
+const PILOT: u64 = 2_112_000_001;
+
+/// A stand-in for the SSO's token endpoint that refuses any refresh, or gives an access token
+/// for it: `ACCESS_TOKEN` for `refresh-1`, and `access-` and the refresh token for another. It
+/// hands back the same refresh token.
+async fn sso_server(refuse: bool) -> Server {
+    Server::start(move |request| {
+        let given = url::form_urlencoded::parse(request.body.as_bytes())
+            .find(|(name, _)| name == "refresh_token")
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_default();
+        let access = match given.as_str() {
+            "refresh-1" => ACCESS_TOKEN.to_string(),
+            other => format!("access-{other}"),
+        };
+        match refuse {
+            true => Reply::new(400, r#"{"error": "invalid_grant"}"#),
+            false => Reply::new(
+                200,
+                serde_json::json!({
+                    "access_token": access,
+                    "expires_in": 1199,
+                    "refresh_token": given,
+                })
+                .to_string(),
+            ),
+        }
+    })
+    .await
+}
+
+/// A login of the character `id` named `name` with the refresh token `refresh`, whose refreshes
+/// go to `token`.
+fn login_of(
+    view: &View,
+    token: &str,
+    id: u64,
+    name: &str,
+    refresh: &str,
+) -> Arc<sso::Session<TokenFile>> {
+    let endpoints = Endpoints {
+        authorize: "https://sso.invalid/v2/oauth/authorize/".to_string(),
+        token: token.to_string(),
+    };
+    let config = SsoConfig {
+        client_id: "0123456789abcdef".to_string(),
+        port: 8642,
+    };
+    let saved = Saved {
+        refresh_token: refresh.to_string(),
+        character: Some(Character {
+            id,
+            name: name.to_string(),
+        }),
+    };
+    let store = TokenFile::in_dir(&view.dir.join("data"));
+    // A refused refresh is sent once more after a pause, shorter here.
+    Arc::new(
+        sso::Session::new(config, endpoints, store, saved, sso::client(false))
+            .pausing(std::time::Duration::from_millis(100)),
+    )
+}
+
+/// Puts the characters `pilots`, `(id, name, refresh token)`, in the view as logged in, whose
+/// refreshes the stand-in answers.
+fn log_in_as(view: &mut View, sso: &Server, pilots: &[(u64, &str, &str)]) {
+    let token = format!("{}/v2/oauth/token", sso.base);
+    let logins = pilots
+        .iter()
+        .map(|&(id, name, refresh)| login_of(view, &token, id, name, refresh))
+        .collect();
+    view.session.waypoints = Run::with_login(Login::Open(logins));
+}
+
+/// Puts one character in the view as logged in, in game in system 1 by the market.
+fn log_in(view: &mut View, sso: &Server) {
+    log_in_as(view, sso, &[(PILOT, "Some Pilot", "refresh-1")]);
+    view.market
+        .change(|state| _ = state.pilots.insert(PILOT, (1, true)));
+}
+
+fn waypoint_requests(view: &View) -> Vec<Request> {
+    let all = view.market.server.requests();
+    all.into_iter()
+        .filter(|request| request.target.starts_with("/ui/autopilot/waypoint/"))
+        .collect()
+}
+
+/// The requests of the character dialog whose target has `part`.
+fn character_requests(view: &View, part: &str) -> Vec<Request> {
+    let all = view.market.server.requests();
+    all.into_iter()
+        .filter(|request| {
+            request.target.starts_with("/characters/") && request.target.contains(part)
+        })
+        .collect()
+}
+
+/// The destination, and whether the other waypoints are cleared, of each waypoint request.
+fn sent(view: &View) -> Vec<(i64, bool)> {
+    waypoint_requests(view)
+        .iter()
+        .map(|request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.query("add_to_beginning").as_deref(), Some("false"));
+            let id = request.query("destination_id").unwrap().parse().unwrap();
+            (
+                id,
+                request.query("clear_other_waypoints").unwrap() == "true",
+            )
+        })
+        .collect()
+}
+
+/// The access token each waypoint request was sent with.
+fn bearers(view: &View) -> Vec<String> {
+    waypoint_requests(view)
+        .iter()
+        .map(|request| request.headers.get("authorization").cloned().unwrap())
+        .collect()
+}
+
+/// A view with the favorites `(from, to)` of stations by system, in the favorites' list.
+async fn with_favorites(name: &str, pairs: &[(i32, i32)]) -> View {
+    let mut view = View::with_deals(name).await;
+    let deal = view.app.selected_row().unwrap().deal.clone();
+    for &(from, to) in pairs {
+        let favorite = favorite_between(&deal, from, to, ("Source", "Sink"));
+        view.app.favorites.mark(favorite);
+    }
+    view.press(KeyCode::Char('M'));
+    assert_eq!(view.app.listing, Listing::Favorites);
+    view
+}
+
+/// Whether the dialog is open and everything it asks of its characters is in.
+fn answered(app: &App) -> bool {
+    app.overlay == Overlay::Characters
+        && app.dialog.as_ref().is_some_and(|dialog| {
+            dialog
+                .pilots
+                .iter()
+                .all(|pilot| pilot.jumps != Known::Asking && pilot.online != Known::Asking)
+        })
+}
+
+/// Opens the character dialog with `g`, and waits for its answers.
+async fn open_dialog(view: &mut View) {
+    view.press(KeyCode::Char('g'));
+    assert_eq!(view.app.overlay, Overlay::Characters, "{}", view.status());
+    view.until(answered).await;
+}
+
+/// What `g` and then Enter do in `view`, logged in to a stand-in that gives a token: it runs
+/// until the waypoints are done, and returns what the view said and whether that is a problem.
+async fn set_waypoints(view: &mut View) -> (String, bool) {
+    let sso = sso_server(false).await;
+    log_in(view, &sso);
+    open_dialog(view).await;
+    view.press(KeyCode::Enter);
+    assert!(view.app.is_waypointing());
+    view.until(|app| !app.is_waypointing()).await;
+    view.app.status.clone().unwrap()
+}
+
+#[tokio::test]
+async fn a_deal_sets_its_source_clearing_the_other_waypoints_and_then_its_destination() {
+    let mut view = View::with_deals("waypoint_deal").await;
+    let sso = sso_server(false).await;
+    log_in(&mut view, &sso);
+    let deal = view.app.selected_row().unwrap().deal.clone();
+    let (from, to) = (deal.from.location, deal.to.location);
+    open_dialog(&mut view).await;
+    view.press(KeyCode::Enter);
+    assert!(view.app.is_waypointing());
+    assert_eq!(view.app.overlay, Overlay::None, "Enter closes the dialog");
+    view.until(|app| !app.is_waypointing()).await;
+    assert_eq!(sent(&view), [(from, true), (to, false)]);
+    for request in waypoint_requests(&view) {
+        let bearer = format!("Bearer {ACCESS_TOKEN}");
+        assert_eq!(request.headers.get("authorization"), Some(&bearer));
+        assert_eq!(request.body, "");
+    }
+    let said = view.status();
+    assert_eq!(
+        said, "Set 2 waypoints: Station 60000001, Station 60000004 for Some Pilot",
+        "{said}"
+    );
+    assert!(!view.app.status.as_ref().unwrap().1);
+    // Each request is in the log with the status of its answer, and the token is in none.
+    let log: Vec<&String> = view.app.log.iter().collect();
+    for station in ["Station 60000001", "Station 60000004"] {
+        let line = format!("Waypoint set: {station} (204)");
+        assert!(log.iter().any(|it| **it == line), "{line} in {log:?}");
+    }
+    assert!(
+        log.iter().all(|line| !line.contains(ACCESS_TOKEN)),
+        "{log:?}"
+    );
+    // One refresh served the dialog's requests and the waypoints.
+    assert_eq!(sso.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn the_favorites_set_every_station_in_order_and_leave_out_a_repeat_of_the_one_before() {
+    // The stations 1, 4, 4, 2, 2, 1: the repeats are left out.
+    let mut view = with_favorites("waypoint_favorites", &[(1, 4), (4, 2), (2, 1)]).await;
+    let (said, problem) = set_waypoints(&mut view).await;
+    let station = |system: i64| 60_000_000 + system;
+    assert_eq!(
+        sent(&view),
+        [
+            (station(1), true),
+            (station(4), false),
+            (station(2), false),
+            (station(1), false),
+        ]
+    );
+    assert!(!problem && said.starts_with("Set 4 waypoints: "), "{said}");
+    // The list shown is the favorites', and nothing in it changed.
+    assert_eq!(view.app.favorites.len(), 3);
+}
+
+#[tokio::test]
+async fn a_refused_request_is_said_and_stops_the_rest() {
+    let mut view = with_favorites("waypoint_refused", &[(1, 4), (4, 2)]).await;
+    view.market
+        .change(|state| state.refused.push("destination_id=60000004"));
+    let (said, problem) = set_waypoints(&mut view).await;
+    // The source was set, the destination was refused, and the last station was not tried.
+    assert_eq!(sent(&view), [(60_000_001, true), (60_000_004, false)]);
+    assert!(problem);
+    assert!(
+        said.starts_with("1 of 3 set: ESI answered 400 for "),
+        "{said}"
+    );
+    // It was refused, so it is known not to be set.
+    assert!(!said.contains("may or may not"), "{said}");
+    assert!(
+        view.app
+            .log
+            .iter()
+            .any(|line| line.contains("failed") && line.contains("400")),
+        "{:?}",
+        view.app.log
+    );
+}
+
+#[tokio::test]
+async fn a_failed_request_is_said_not_sent_again_and_stops_the_rest() {
+    let mut view = View::with_deals("waypoint_failed").await;
+    // ESI answers a server error: the request may have been acted on, so it is not sent again,
+    // though the view's client sends other requests again once.
+    view.market
+        .change(|state| state.down.push(("destination_id=60000001", 503)));
+    let (said, problem) = set_waypoints(&mut view).await;
+    assert!(problem);
+    assert!(
+        said.starts_with("Nothing set: ESI answered 503, so "),
+        "{said}"
+    );
+    assert!(
+        said.ends_with("Station 60000001 may or may not be set"),
+        "{said}"
+    );
+    // One request: not the retry, and not the destination.
+    assert_eq!(sent(&view).len(), 1);
+    assert_eq!(waypoint_requests(&view).len(), 1);
+}
+
+/// What the view holds that a key that sets nothing leaves as it was.
+fn state_of(view: &View) -> String {
+    let app = &view.app;
+    format!(
+        "{:?} {:?} {} {:?} {:?} {:?} {:?} {}",
+        app.listing,
+        app.job,
+        app.selected,
+        app.overlay,
+        app.dialog,
+        app.favorites,
+        app.log,
+        app.is_waypointing()
+    )
+}
+
+/// Presses `g` in the favorites and then in the list of deals, and checks that each says how to
+/// log in and changes nothing else, with no request sent.
+async fn says_how_to_log_in(mut view: View) {
+    for list in ["the favorites", "the deals"] {
+        let before = state_of(&view);
+        view.press(KeyCode::Char('g'));
+        let (said, problem) = view.app.status.clone().unwrap();
+        assert!(problem, "{list}");
+        assert!(said.contains("--login"), "{list}: {said}");
+        assert!(said.starts_with("Not logged in to EVE"), "{list}: {said}");
+        assert!(said.chars().count() <= 80, "fits 80 columns: {said}");
+        assert_eq!(state_of(&view), before, "{list}");
+        assert!(waypoint_requests(&view).is_empty(), "{list}");
+        assert!(character_requests(&view, "").is_empty(), "{list}");
+        view.press(KeyCode::Char('M'));
+    }
+}
+
+fn paths_in(name: &str) -> crate::Paths {
+    let dir = scratch_dir(name);
+    crate::Paths {
+        cache: dir.join("cache"),
+        data: dir.join("data"),
+        config: dir.join("config"),
+    }
+}
+
+#[tokio::test]
+async fn without_a_login_source_the_key_says_how_to_log_in_and_changes_nothing_else() {
+    says_how_to_log_in(with_favorites("waypoint_no_source", &[(1, 4)]).await).await;
+}
+
+#[tokio::test]
+async fn with_nothing_saved_the_key_says_how_to_log_in_and_changes_nothing_else() {
+    let mut view = with_favorites("waypoint_nothing_saved", &[(1, 4)]).await;
+    let paths = paths_in("waypoint_nothing_saved_files");
+    view.session.waypoints = Run::with_login(Login::Files(paths));
+    says_how_to_log_in(view).await;
+}
+
+#[tokio::test]
+async fn with_a_login_but_no_sso_json_the_key_says_how_to_log_in_and_changes_nothing_else() {
+    let mut view = with_favorites("waypoint_no_sso_json", &[(1, 4)]).await;
+    let paths = paths_in("waypoint_no_sso_json_files");
+    let saved = Saved {
+        refresh_token: "refresh-1".to_string(),
+        character: None,
+    };
+    std::fs::create_dir_all(&paths.data).unwrap();
+    sso::RefreshStore::save(&TokenFile::in_dir(&paths.data), &saved, None).unwrap();
+    view.session.waypoints = Run::with_login(Login::Files(paths));
+    says_how_to_log_in(view).await;
+}
+
+#[tokio::test]
+async fn a_refresh_that_is_refused_says_to_log_in_again_and_sends_no_waypoint() {
+    let mut view = View::with_deals("waypoint_refused_login").await;
+    let sso = sso_server(true).await;
+    log_in(&mut view, &sso);
+    open_dialog(&mut view).await;
+    // The dialog says why it knows nothing of the character, which it does not dim.
+    let pilot = view.app.dialog.as_ref().unwrap().pilots[0].clone();
+    let why = "the login was refused: --login again".to_string();
+    assert_eq!(pilot.online, Known::Unknown(why));
+    assert!(!pilot.away());
+    assert!(character_requests(&view, "").is_empty());
+    view.press(KeyCode::Enter);
+    view.until(|app| !app.is_waypointing()).await;
+    assert_eq!(
+        sso.requests().len(),
+        2,
+        "the dialog's refresh, sent once more after a pause; the waypoints' gets its refusal \
+         without sending the token again"
+    );
+    assert!(waypoint_requests(&view).is_empty());
+    let (said, problem) = view.app.status.clone().unwrap();
+    assert!(problem);
+    assert!(
+        said.contains("Log in again with eve_trader --login"),
+        "{said}"
+    );
+    assert!(said.chars().count() <= 80, "{said}");
+    assert!(view.app.log.iter().all(|line| !line.contains("Waypoint")));
+}
+
+#[tokio::test]
+async fn a_refresh_that_cannot_be_reached_is_said_so_and_does_not_ask_to_log_in_again() {
+    let mut view = View::with_deals("waypoint_unreachable_login").await;
+    // An address nothing listens at: a port that was bound and then let go.
+    let gone = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}/v2/oauth/token", listener.local_addr().unwrap())
+    };
+    let logins = vec![
+        login_of(&view, &gone, 1, "First Pilot", "refresh-1"),
+        login_of(&view, &gone, 2, "Second Pilot", "refresh-2"),
+    ];
+    view.session.waypoints = Run::with_login(Login::Open(logins));
+    open_dialog(&mut view).await;
+    // Both are listed with `?` and a reason that fits the dialog at 80 columns.
+    let dialog = view.app.dialog.clone().unwrap();
+    assert_eq!(dialog.pilots.len(), 2);
+    for pilot in &dialog.pilots {
+        let why = pilot.online.reason().unwrap();
+        assert!(why.contains("could not be reached"), "{why}");
+        assert_eq!(pilot.jumps.reason(), Some(why));
+    }
+    view.press(KeyCode::Down);
+    view.press(KeyCode::Enter);
+    view.until(|app| !app.is_waypointing()).await;
+    let (said, problem) = view.app.status.clone().unwrap();
+    assert!(problem);
+    assert!(said.starts_with("Waypoints were not set: "), "{said}");
+    assert!(said.contains("could not be reached"), "{said}");
+    assert!(!said.contains("Log in again"), "{said}");
+    assert!(waypoint_requests(&view).is_empty());
+    // G on the first: the same, and the dialog stays open.
+    view.press(KeyCode::Char('g'));
+    view.until(answered).await;
+    view.press(KeyCode::Char('G'));
+    assert_eq!(view.app.overlay, Overlay::Characters);
+    view.until(|app| !app.is_waypointing()).await;
+    let said = view.status();
+    assert!(said.contains("could not be reached"), "{said}");
+    assert_eq!(view.app.overlay, Overlay::Characters);
+    assert!(waypoint_requests(&view).is_empty());
+}
+
+#[tokio::test]
+async fn esc_stops_the_waypoints_and_what_it_had_asked_is_ignored() {
+    let mut view = View::with_deals("waypoint_stop").await;
+    let sso = sso_server(false).await;
+    log_in(&mut view, &sso);
+    open_dialog(&mut view).await;
+    view.market
+        .change(|state| state.delay = Duration::from_millis(400));
+    view.press(KeyCode::Enter);
+    assert!(view.app.is_waypointing());
+    // A second press while they are being set starts nothing.
+    view.press(KeyCode::Char('g'));
+    assert!(view.status().contains("Esc stops it"), "{}", view.status());
+    // The first request is in, and waits for its answer.
+    for _ in 0..200 {
+        if !waypoint_requests(&view).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    view.press(KeyCode::Esc);
+    assert!(!view.app.is_waypointing());
+    assert!(view.status().starts_with("Stopped"), "{}", view.status());
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    view.session.receive(&mut view.app, &mut view.receiver);
+    assert!(view.status().starts_with("Stopped"), "{}", view.status());
+    assert!(
+        view.app
+            .log
+            .iter()
+            .all(|line| !line.starts_with("Waypoint set"))
+    );
+    // Only the first was sent: the one after it waited for its answer.
+    assert_eq!(waypoint_requests(&view).len(), 1);
+}
+
+#[tokio::test]
+async fn the_key_with_nothing_to_set_says_so() {
+    let mut view = View::with_deals("waypoint_nothing").await;
+    let sso = sso_server(false).await;
+    log_in(&mut view, &sso);
+    view.app.results.as_mut().unwrap().rows.clear();
+    view.press(KeyCode::Char('g'));
+    assert_eq!(view.status(), "There is no deal to set as waypoints");
+    view.press(KeyCode::Char('M'));
+    view.press(KeyCode::Char('g'));
+    assert_eq!(view.status(), "There are no favorites to set as waypoints");
+    assert!(waypoint_requests(&view).is_empty());
+    assert!(sso.requests().is_empty());
+}
+
+// The character dialog (P13-5).
+
+/// The market's systems with a low-security shortcut: 1 - 2 - 3 - 4 of 0.9 to 0.6, and 4 - 5 - 1
+/// through 5, of 0.3. The deals are those of the market, from system 1 to system 4 by 0.5 and
+/// above.
+fn shortcut_statics() -> StaticData {
+    crate::graph::tests::traded_world(
+        &[
+            (1, 0.9, 1),
+            (2, 0.9, 1),
+            (3, 0.7, 1),
+            (4, 0.6, 2),
+            (5, 0.3, 2),
+        ],
+        &[(1, 2), (2, 3), (3, 4), (4, 5), (5, 1)],
+        &[],
+        &[],
+    )
+}
+
+/// A view with the deals of the market on `shortcut_statics`, and three characters: 11 in game
+/// in system 4, 12 not in game in system 3, and 13 in game whose location ESI refuses.
+async fn with_three(name: &str) -> (View, Server) {
+    let view = View::with_statics(name, shortcut_statics()).await;
+    let mut view = View::with_deals_in(view).await;
+    let sso = sso_server(false).await;
+    log_in_as(
+        &mut view,
+        &sso,
+        &[
+            (11, "In Game", "refresh-11"),
+            (12, "Away", "refresh-12"),
+            (13, "No Location", "refresh-13"),
+        ],
+    );
+    view.market.change(|state| {
+        state.pilots.insert(11, (4, true));
+        state.pilots.insert(12, (3, false));
+        state.pilots.insert(13, (2, true));
+        state.forbidden.push("/characters/13/location/");
+    });
+    (view, sso)
+}
+
+#[tokio::test]
+async fn the_dialog_lists_every_character_with_its_jumps_by_two_routes_and_whether_in_game() {
+    let (mut view, _sso) = with_three("characters_dialog").await;
+    assert_eq!(view.app.selected_row().unwrap().deal.from.system, 1);
+    open_dialog(&mut view).await;
+    let dialog = view.app.dialog.clone().unwrap();
+    assert_eq!(dialog.to, "S1");
+    let names: Vec<&str> = dialog.pilots.iter().map(|it| it.name.as_str()).collect();
+    assert_eq!(names, ["In Game", "Away", "No Location"]);
+    let both = |shortest, safe| Known::Is(Jumps { shortest, safe });
+    // From 4 to 1: through 5 by the shortest route, and back by 3 and 2 through 0.5.. only.
+    assert_eq!(dialog.pilots[0].jumps, both(Some(2), Some(3)));
+    assert_eq!(dialog.pilots[1].jumps, both(Some(2), Some(2)));
+    assert_eq!(
+        dialog.pilots[2].jumps,
+        Known::Unknown("ESI answered 403: --login again".to_string())
+    );
+    let online: Vec<&Known<bool>> = dialog.pilots.iter().map(|it| &it.online).collect();
+    assert_eq!(
+        online,
+        [&Known::Is(true), &Known::Is(false), &Known::Is(true)]
+    );
+    assert!(dialog.pilots[1].away() && !dialog.pilots[0].away());
+    // Each character's requests went with its own token, and none is in the log.
+    for (id, token) in [(11, "access-refresh-11"), (12, "access-refresh-12")] {
+        for request in character_requests(&view, &format!("/characters/{id}/")) {
+            let bearer = format!("Bearer {token}");
+            assert_eq!(request.headers.get("authorization"), Some(&bearer));
+        }
+    }
+    assert!(
+        view.app
+            .log
+            .iter()
+            .any(|line| line.starts_with("No Location: location: ") && line.contains("403")),
+        "{:?}",
+        view.app.log
+    );
+    assert!(view.app.log.iter().all(|line| !line.contains("access-")));
+    // Up and Down select, and stop at the ends.
+    view.press(KeyCode::Up);
+    view.press(KeyCode::Down);
+    view.press(KeyCode::Down);
+    view.press(KeyCode::Down);
+    assert_eq!(view.app.dialog.as_ref().unwrap().selected, 2);
+    assert!(waypoint_requests(&view).is_empty());
+}
+
+#[tokio::test]
+async fn esc_closes_the_dialog_and_sends_nothing() {
+    let (mut view, _sso) = with_three("characters_esc").await;
+    open_dialog(&mut view).await;
+    view.press(KeyCode::Esc);
+    assert_eq!(view.app.overlay, Overlay::None);
+    assert_eq!(view.app.dialog, None);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    view.session.receive(&mut view.app, &mut view.receiver);
+    assert!(waypoint_requests(&view).is_empty());
+    assert!(!view.app.is_waypointing());
+}
+
+#[tokio::test]
+async fn enter_on_a_character_in_game_sends_to_it_alone_and_closes_the_dialog() {
+    let (mut view, _sso) = with_three("characters_enter").await;
+    open_dialog(&mut view).await;
+    // The third: in game, its location unknown.
+    view.press(KeyCode::Down);
+    view.press(KeyCode::Down);
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.overlay, Overlay::None);
+    view.until(|app| !app.is_waypointing()).await;
+    assert_eq!(sent(&view), [(60_000_001, true), (60_000_004, false)]);
+    assert_eq!(bearers(&view), ["Bearer access-refresh-13"; 2]);
+    let said = view.status();
+    assert!(said.ends_with(" for No Location"), "{said}");
+}
+
+#[tokio::test]
+async fn g_on_a_character_not_in_game_asks_again_and_says_when_esi_updates_its_answer() {
+    let (mut view, _sso) = with_three("characters_again").await;
+    open_dialog(&mut view).await;
+    view.press(KeyCode::Down);
+    let asked = character_requests(&view, "/online/").len();
+    view.press(KeyCode::Char('g'));
+    assert_eq!(view.app.overlay, Overlay::Characters, "it stays open");
+    view.until(answered).await;
+    assert_eq!(character_requests(&view, "/online/").len(), asked + 1);
+    let said = view.status();
+    assert!(
+        said.starts_with("ESI's answer is still the one it keeps until ")
+            && said.contains(": Away is not in game. G sets the route anyway"),
+        "{said}"
+    );
+    // A time of the clock, `HH:MM:SS`.
+    let time = said
+        .split("until ")
+        .nth(1)
+        .and_then(|rest| rest.split(':').take(3).collect::<Vec<_>>().get(2).copied())
+        .unwrap_or_default();
+    assert!(time.starts_with(|it: char| it.is_ascii_digit()), "{said}");
+    assert!(view.app.dialog.as_ref().unwrap().pilots[1].away());
+    assert!(waypoint_requests(&view).is_empty());
+    // In game now: g says so, and then sets the route and closes the dialog.
+    view.market
+        .change(|state| _ = state.pilots.insert(12, (3, true)));
+    view.press(KeyCode::Char('g'));
+    view.until(answered).await;
+    assert_eq!(view.status(), "Away is in game now. g sets the route");
+    assert!(!view.app.dialog.as_ref().unwrap().pilots[1].away());
+    view.press(KeyCode::Char('g'));
+    assert_eq!(view.app.overlay, Overlay::None);
+    view.until(|app| !app.is_waypointing()).await;
+    assert_eq!(bearers(&view), ["Bearer access-refresh-12"; 2]);
+}
+
+#[tokio::test]
+async fn shift_g_sends_to_a_character_not_in_game_and_keeps_the_dialog_open() {
+    let (mut view, _sso) = with_three("characters_anyway").await;
+    open_dialog(&mut view).await;
+    view.press(KeyCode::Down);
+    view.press(KeyCode::Char('G'));
+    assert!(view.app.is_waypointing());
+    view.until(|app| !app.is_waypointing()).await;
+    assert_eq!(view.app.overlay, Overlay::Characters);
+    assert_eq!(bearers(&view), ["Bearer access-refresh-12"; 2]);
+    assert_eq!(
+        view.status(),
+        "Set 2 waypoints: Station 60000001, Station 60000004 for Away"
+    );
+    let log: Vec<&String> = view.app.log.iter().collect();
+    assert!(
+        log.iter()
+            .any(|line| *line == "Waypoint set: Station 60000004 (204)"),
+        "{log:?}"
     );
 }

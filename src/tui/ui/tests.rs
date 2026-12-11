@@ -17,6 +17,7 @@ use crate::tui::test_support::{
     NOW, app, checked, control, favorite, key, letter, line, row, settings, with_contract,
     with_favorites,
 };
+use crate::tui::waypoint::{Dialog, Jumps, Known, Pilot};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
@@ -1093,18 +1094,14 @@ fn the_newest_log_lines_are_those_that_fit() {
 fn the_help_has_every_key_and_the_flags() {
     let mut app = app(3);
     app.on_key(letter('?'));
-    let mut seen = String::new();
-    for _ in 0..6 {
-        let (rows, layout) = screen(&app, 80, 24);
-        app.set_layout(layout);
-        seen.push_str(&rows.join("\n"));
-        app.on_key(key(KeyCode::PageDown));
-    }
+    // Tall enough for every row, so that no paragraph is cut between two screens.
+    let seen = text_in(&app, false, 80, 100);
     for part in [
         "f filters",
         "v bids",
         "u scan",
         "r re-check",
+        "g set the autopilot's waypoints",
         "i fetch only the items of interest of the hold, each alone or its whole region",
         "e the selected deal's items as lines to import in multibuy. There, c sends them",
         "Esc stop a scan, a re-check, i, or r on a favorite",
@@ -1142,9 +1139,29 @@ fn the_footer_of_the_page_lists_b_as_the_terminal_does() {
 }
 
 #[test]
+fn g_is_in_the_help_and_in_the_footers_of_the_list_and_of_the_favorites_but_not_in_the_page() {
+    let mut help = app(3);
+    help.on_key(letter('?'));
+    let shown = text_in(&help, false, 120, 100);
+    has(&shown, "g set the autopilot's waypoints");
+    has(&shown, "Without a login it says how to log in");
+    has_not(&text_in(&help, true, 120, 100), "autopilot");
+    let favorites = favorites_of(&[0]);
+    for (name, view) in [("the list", app(3)), ("the favorites", favorites)] {
+        let line = footer_keys(&view, false);
+        assert!(line.contains(" g go "), "{name}: {line}");
+        // Not cut: 80 columns, as before `g` was added.
+        assert!(line.len() <= 80, "{name}: {line}");
+        let drawn = footer_of(&text_in(&view, false, 80, 24));
+        assert!(drawn.contains(&line), "{name}: {drawn}");
+        assert!(!footer_keys(&view, true).contains(" g go"), "{name}, page");
+    }
+}
+
+#[test]
 fn the_footer_has_the_status_and_the_keys() {
     let mut app = app(3);
-    let keys = "f filters v bids u scan r check i items b both m/M fav e order ? help q quit";
+    let keys = "f filter v bids u scan r check i items b both m/M fav e order g go ? help q quit";
     let shown = text(&app, 80, 24);
     has(&shown, "found");
     has(&shown, keys);
@@ -1828,7 +1845,7 @@ fn footers() -> Vec<(&'static str, App, &'static str, bool)> {
     let opening = App::new(settings("60k"));
     let mut opening_scan = App::new(settings("60k"));
     opening_scan.started(Job::Scan, "Scanning".to_string(), 4);
-    let list = "f filters v bids u scan r check i items b both m/M fav e order ? help q quit";
+    let list = "f filter v bids u scan r check i items b both m/M fav e order g go ? help q quit";
     let scroll = "Up, Down, PgUp, PgDn scroll  any other closes";
     vec![
         ("the list", app(3), list, true),
@@ -1928,7 +1945,7 @@ fn footers() -> Vec<(&'static str, App, &'static str, bool)> {
         (
             "the favorites",
             pressed('M'),
-            "M deals Enter in list r check e order c/C name d/m remove K/J move ? help q quit",
+            "M deals Enter list r check e order g go c/C name d/m del K/J move ? help q quit",
             true,
         ),
         (
@@ -1937,7 +1954,175 @@ fn footers() -> Vec<(&'static str, App, &'static str, bool)> {
             "Esc stops the fetch  q quits",
             true,
         ),
+        (
+            "the character dialog",
+            with(&|view| view.open_characters(dialog())),
+            "Up, Down select  g, Enter set the route or ask again  G set it anyway  Esc close",
+            false,
+        ),
     ]
+}
+
+/// A character dialog: one in game with its jumps, one not in game, one whose login could not be
+/// reached, one whose location ESI refused, and one still being asked.
+fn dialog() -> Dialog {
+    let reached = "the login could not be reached, w has the log".to_string();
+    let pilot = |name: &str, jumps, online| Pilot {
+        name: name.to_string(),
+        jumps,
+        online,
+    };
+    let both = |shortest, safe| Known::Is(Jumps { shortest, safe });
+    Dialog {
+        to: "Jita".to_string(),
+        pilots: vec![
+            pilot("In Game", both(Some(2), Some(5)), Known::Is(true)),
+            pilot("Away Pilot", both(Some(12), None), Known::Is(false)),
+            pilot(
+                "Unreached Pilot With A Long Long Name",
+                Known::Unknown(reached.clone()),
+                Known::Unknown(reached),
+            ),
+            pilot(
+                "No Location",
+                Known::Unknown("ESI answered 403: --login again".to_string()),
+                Known::Is(true),
+            ),
+            pilot("Asked", Known::Asking, Known::Asking),
+        ],
+        selected: 1,
+    }
+}
+
+#[test]
+fn the_character_dialog_lists_each_character_with_its_jumps_and_dims_one_not_in_game() {
+    for (width, height) in SIZES {
+        let mut view = app(3);
+        view.open_characters(dialog());
+        let (rows, layout) = screen(&view, width, height);
+        let shown = rows.join("\n");
+        has(&shown, "Characters");
+        // Wrapped, not cut.
+        has(&shown, "Jumps to Jita, the first waypoint's system: by the");
+        has(&shown, "through 0.5.. only.");
+        has(&shown, "# Character Shortest 0.5.. In game");
+        has(&shown, "1 In Game 2 5 yes");
+        has(&shown, "> 2 Away Pilot 12 none no");
+        has(&shown, "5 Asked ... ... ...");
+        // The reasons, whole, within 80 columns; one line where both are the same.
+        has(&shown, "? the login could not be reached, w has the log");
+        has(&shown, "? location: ESI answered 403: --login again");
+        has_not(&shown, "? in game");
+        let reasons = rows
+            .iter()
+            .filter(|row| row.contains("? the") || row.contains("? location"));
+        let cut: Vec<&String> = reasons.filter(|row| row.contains('…')).collect();
+        assert!(cut.is_empty(), "{width}x{height}: {cut:?}");
+        assert!(layout.popup.0 >= 10, "{:?}", layout.popup);
+        // The character not in game is dimmed, in the dark gray of the log.
+        let terminal = {
+            let statics = world(&[(1, 0.9, 1)], &[]);
+            let info = Info {
+                statics: &statics,
+                stats: &stats(),
+                orders_budget: None,
+                orders_error_limit: ErrorLimit::Unanswered,
+                now: NOW,
+                page: false,
+            };
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| _ = draw(frame, &view, &info))
+                .unwrap();
+            terminal
+        };
+        let buffer = terminal.backend().buffer();
+        let style_of = |name: &str| {
+            let y = rows.iter().position(|row| row.contains(name)).unwrap();
+            let x = rows[y]
+                .chars()
+                .position(|letter| letter == name.chars().next().unwrap());
+            buffer[(x.unwrap() as u16, y as u16)].style()
+        };
+        assert_eq!(
+            style_of("Away Pilot").fg,
+            Some(ratatui::style::Color::DarkGray)
+        );
+        assert_ne!(
+            style_of("In Game").fg,
+            Some(ratatui::style::Color::DarkGray)
+        );
+    }
+}
+
+#[test]
+fn the_keys_of_the_character_dialog_select_send_ask_again_and_close() {
+    let mut view = app(3);
+    view.open_characters(dialog());
+    // Enter on the dimmed one asks again, and the dialog stays.
+    assert_eq!(view.on_key(key(KeyCode::Enter)), Action::AskAgain(1));
+    assert_eq!(view.on_key(letter('g')), Action::AskAgain(1));
+    assert_eq!(
+        view.on_key(letter('G')),
+        Action::Route {
+            at: 1,
+            anyway: true
+        }
+    );
+    assert_eq!(view.overlay, Overlay::Characters);
+    // The last is still being asked: g says so and sends nothing.
+    view.on_key(key(KeyCode::End));
+    assert_eq!(view.on_key(letter('g')), Action::None);
+    assert!(
+        view.status
+            .as_ref()
+            .unwrap()
+            .0
+            .starts_with("Still asking ESI whether Asked")
+    );
+    // One whose status could not be read is sent to, as one in game, and the dialog closes.
+    view.on_key(key(KeyCode::Up));
+    view.on_key(key(KeyCode::Up));
+    assert_eq!(
+        view.on_key(letter('g')),
+        Action::Route {
+            at: 2,
+            anyway: false
+        }
+    );
+    assert_eq!(view.overlay, Overlay::None);
+    assert_eq!(view.dialog, None);
+    view.open_characters(dialog());
+    view.on_key(key(KeyCode::Home));
+    assert_eq!(
+        view.on_key(key(KeyCode::Enter)),
+        Action::Route {
+            at: 0,
+            anyway: false
+        }
+    );
+    view.open_characters(dialog());
+    assert_eq!(view.on_key(key(KeyCode::Esc)), Action::CloseCharacters);
+    assert_eq!(view.overlay, Overlay::None);
+}
+
+#[test]
+fn the_help_says_what_the_keys_of_the_character_dialog_do() {
+    let mut help = app(3);
+    help.on_key(letter('?'));
+    let shown = text_in(&help, false, 120, 100);
+    for part in [
+        "It opens a dialog of the characters",
+        "by the shortest route and through 0.5.. only",
+        "one that is not is dimmed",
+        "Up and Down select",
+        "g or Enter sets the route for the character and closes the dialog",
+        "on a dimmed one, asks ESI again",
+        "G sets it whatever ESI says",
+        "Esc closes it and sends nothing",
+    ] {
+        has(&shown, part);
+    }
 }
 
 #[test]
@@ -1983,12 +2168,16 @@ fn every_footer_line_of_the_page_leaves_quitting_out_and_the_terminal_keeps_it()
 }
 
 #[test]
-fn the_page_help_leaves_the_quit_row_and_the_row_of_a_out_and_the_terminal_help_keeps_them() {
+fn the_page_help_leaves_the_quit_row_and_the_rows_of_a_and_g_out_and_the_terminal_help_keeps_them()
+{
     assert_eq!(popups::listed(false).count(), popups::KEYS.len());
-    // The quit row, and `a`, which adds what the fetch between scans found: the page has neither.
-    assert_eq!(popups::listed(true).count(), popups::KEYS.len() - 2);
+    // The quit row, `a`, which adds what the fetch between scans found, and `g`, which sets the
+    // waypoints through a login: the page has none of them.
+    assert_eq!(popups::listed(true).count(), popups::KEYS.len() - 3);
     assert!(popups::listed(false).any(|(keys, _)| *keys == "a"));
     assert!(popups::listed(true).all(|(keys, _)| *keys != "a"));
+    assert!(popups::listed(false).any(|(keys, _)| *keys == "g"));
+    assert!(popups::listed(true).all(|(keys, _)| *keys != "g"));
     assert!(popups::listed(false).any(|row| *row == ("q, Ctrl-C", "quit")));
     assert!(popups::listed(true).all(|(keys, _)| !keys.contains("Ctrl-C")));
     // Drawn, tall enough for every row.

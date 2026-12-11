@@ -5,6 +5,7 @@ use super::form::{Form, FormKind};
 use super::keys::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use super::order;
 use super::row::{self, Answer, Results, Row};
+use super::waypoint::{self, Dialog, Jumps, Known, Said, Stop};
 use crate::deals::SortKey;
 use crate::engine::Step;
 use crate::favorites::{Favorite, Favorites, Finding, Kept, Marked};
@@ -52,6 +53,21 @@ pub enum Action {
     SaveFavorites,
     /// The presets were changed in the filters form: keep them (ADR 0033).
     SavePresets,
+    /// Open the character dialog for the waypoints of the selected deal, or of the favorites in
+    /// their list (ADR 0032): the session builds the stations with [`App::waypoint_stops`].
+    Waypoints,
+    /// Set the waypoints for the character at this position in the dialog. With `anyway`, as `G`
+    /// does, whatever ESI says of it, and the dialog stays open; else the dialog was closed.
+    Route {
+        at: usize,
+        anyway: bool,
+    },
+    /// Ask ESI again whether the character at this position in the dialog is in game.
+    AskAgain(usize),
+    /// The character dialog was closed: stop its checks, and the waypoints being set.
+    CloseCharacters,
+    /// Stop the requests of the waypoints that are being set.
+    StopWaypoints,
 }
 
 /// An end of a deal.
@@ -113,6 +129,8 @@ pub enum Overlay {
     Overwrite(String),
     /// The list of presets, with the position of the selected one.
     Presets(usize),
+    /// The character dialog of the waypoints, which [`App::dialog`] holds (ADR 0032).
+    Characters,
 }
 
 /// The most characters of a preset's name.
@@ -203,6 +221,14 @@ pub struct App {
     /// Whether the view takes `a`, which adds them. The page has no fetch between scans (ADR
     /// 0030) and sets this off.
     pub offers_found: bool,
+    /// Whether the view takes `g`, which sets the waypoints. The page has no login yet (ADR 0032)
+    /// and sets this off.
+    pub offers_waypoints: bool,
+    /// Whether the waypoints are being set. Only [`Self::waypoints_started`] and
+    /// [`Self::waypoints_ended`] change it, which the run of the waypoints calls.
+    waypointing: bool,
+    /// The character dialog's characters and selection, while [`Overlay::Characters`] is open.
+    pub(super) dialog: Option<Dialog>,
     /// Which list the table shows. `selected` and `detail_scroll` are those of that list.
     pub listing: Listing,
     /// Where the other list was left: its position and the scroll of its details.
@@ -221,6 +247,7 @@ impl App {
             form: Some(Form::new(FormKind::Filters, &settings)),
             offers_presets: true,
             offers_found: true,
+            offers_waypoints: true,
             settings,
             ..Self::default()
         }
@@ -249,7 +276,7 @@ impl App {
         self.layout = layout;
     }
 
-    fn say(&mut self, text: impl Into<String>) {
+    pub fn say(&mut self, text: impl Into<String>) {
         self.status = Some((text.into(), false));
     }
 
@@ -539,6 +566,7 @@ impl App {
             Overlay::PresetName(text) => return self.name_key(key.code, control, text),
             Overlay::Overwrite(name) => return self.overwrite_key(key.code, control, &name),
             Overlay::Presets(at) => return self.presets_key(key.code, control, at),
+            Overlay::Characters => return self.characters_key(key.code),
             Overlay::Order(_) if key.code == KeyCode::Char('c') => return Action::Send,
             Overlay::Help | Overlay::Warnings | Overlay::Order(_) => {
                 self.popup_key(key.code);
@@ -869,6 +897,8 @@ impl App {
                 self.selected = self.rows().len().saturating_sub(1 + self.selected);
             }
             KeyCode::Esc if self.is_fetching() => return Action::Cancel,
+            KeyCode::Esc if self.waypointing => return Action::StopWaypoints,
+            KeyCode::Char('g') if self.takes(code) => return self.waypoints_key(),
             KeyCode::Char('f' | 'v' | 'u' | 'r' | 'b' | 'i') if self.job.is_some() => {
                 self.complain(self.busy());
             }
@@ -915,9 +945,153 @@ impl App {
         Action::None
     }
 
-    /// Whether the view takes the key `code`: all but `a` on the page (ADR 0030).
+    /// `g`: the waypoints of the selected deal, or of the favorites where they are shown, unless
+    /// there are none or they are being set.
+    fn waypoints_key(&mut self) -> Action {
+        if self.waypointing {
+            self.complain("The waypoints are being set. Esc stops it");
+        } else if !self.has_waypoints() {
+            self.complain(match self.listing {
+                Listing::Deals => "There is no deal to set as waypoints",
+                Listing::Favorites => "There are no favorites to set as waypoints",
+            });
+        } else {
+            return Action::Waypoints;
+        }
+        Action::None
+    }
+
+    /// Whether there is anything for `g` to set: a deal selected, or a favorite.
+    fn has_waypoints(&self) -> bool {
+        match self.listing {
+            Listing::Deals => self.selected_row().is_some(),
+            Listing::Favorites => !self.favorites.is_empty(),
+        }
+    }
+
+    /// The stations `g` sets as waypoints, in order: the selected deal's source and destination
+    /// in the list, and each favorite's in the favorites (ADR 0032). A station that repeats the
+    /// one before it is left out.
+    // The page sets none.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn waypoint_stops(&self) -> Vec<Stop> {
+        match self.listing {
+            Listing::Deals => self.selected_row().map_or_else(Vec::new, |row| {
+                let (from, to) = (row.deal.from, row.deal.to);
+                waypoint::deal_stops((from, &row.from), (to, &row.to))
+            }),
+            Listing::Favorites => waypoint::favorite_stops(self.favorites.iter()),
+        }
+    }
+
+    /// Whether the view takes the key `code`: all but `a` on the page (ADR 0030), and `g` there
+    /// (ADR 0032).
     fn takes(&self, code: KeyCode) -> bool {
-        code != KeyCode::Char('a') || self.offers_found
+        match code {
+            KeyCode::Char('a') => self.offers_found,
+            KeyCode::Char('g') => self.offers_waypoints,
+            _ => true,
+        }
+    }
+
+    /// The waypoints are being set, which `text` says.
+    // The page sets none.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn waypoints_started(&mut self, text: String) {
+        self.waypointing = true;
+        self.say(text);
+    }
+
+    /// The waypoints are no longer being set, with what to say, if anything.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn waypoints_ended(&mut self, said: Option<Said>) {
+        self.waypointing = false;
+        match said {
+            Some(Said {
+                text,
+                problem: true,
+            }) => self.complain(text),
+            Some(Said { text, .. }) => self.say(text),
+            None => {}
+        }
+    }
+
+    /// Whether the waypoints are being set.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn is_waypointing(&self) -> bool {
+        self.waypointing
+    }
+
+    /// Opens the character dialog (ADR 0032).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn open_characters(&mut self, dialog: Dialog) {
+        self.dialog = Some(dialog);
+        self.open(Overlay::Characters);
+    }
+
+    /// The jumps of the character at `at` in the dialog are known, or why not.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn pilot_jumps(&mut self, at: usize, jumps: Known<Jumps>) {
+        if let Some(pilot) = self.dialog.as_mut().and_then(|it| it.pilots.get_mut(at)) {
+            pilot.jumps = jumps;
+        }
+    }
+
+    /// Whether the character at `at` in the dialog is in game is known, or why not.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn pilot_online(&mut self, at: usize, online: Known<bool>) {
+        if let Some(pilot) = self.dialog.as_mut().and_then(|it| it.pilots.get_mut(at)) {
+            pilot.online = online;
+        }
+    }
+
+    fn close_characters(&mut self) {
+        self.dialog = None;
+        self.overlay = Overlay::None;
+    }
+
+    /// Keys of the character dialog: Up and Down select; `g` or Enter sets the route for a
+    /// character in game, or one whose status could not be read, and closes the dialog, and asks
+    /// ESI again of one that it said is not in game; `G` sets the route whatever ESI says, and
+    /// keeps the dialog open; Esc closes it, and sends nothing.
+    fn characters_key(&mut self, code: KeyCode) -> Action {
+        let Some(dialog) = &self.dialog else {
+            self.overlay = Overlay::None;
+            return Action::None;
+        };
+        let at = dialog.selected;
+        let sends = matches!(code, KeyCode::Char('g') | KeyCode::Enter);
+        // What closes the dialog falls through to the end.
+        let closing = match (code, dialog.pilots.get(at)) {
+            (KeyCode::Esc, _) | (_, None) => Action::CloseCharacters,
+            (_, Some(pilot)) if sends && pilot.away() => return Action::AskAgain(at),
+            (_, Some(pilot)) if sends && pilot.online == Known::Asking => {
+                let text = format!(
+                    "Still asking ESI whether {} is in game. G sets the route anyway",
+                    pilot.name
+                );
+                self.complain(text);
+                return Action::None;
+            }
+            _ if (sends || code == KeyCode::Char('G')) && self.waypointing => {
+                self.complain("The waypoints are being set. Esc stops it");
+                return Action::None;
+            }
+            (KeyCode::Char('G'), _) => return Action::Route { at, anyway: true },
+            _ if sends => Action::Route { at, anyway: false },
+            _ => {
+                let last = dialog.pilots.len().saturating_sub(1);
+                let page = self.layout.popup.1.max(1);
+                if let Some(to) = moved(code, at, last, page, true)
+                    && let Some(dialog) = &mut self.dialog
+                {
+                    dialog.selected = to;
+                }
+                return Action::None;
+            }
+        };
+        self.close_characters();
+        closing
     }
 
     /// Whether a job that fetches runs with the list on screen.

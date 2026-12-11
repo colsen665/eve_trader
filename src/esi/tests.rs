@@ -5,6 +5,7 @@ use super::*;
 fn client(base: &str) -> Arc<EsiClient> {
     Arc::new(EsiClient::new(EsiConfig {
         base_url: base.to_string(),
+        bearer_https_only: false,
         ..EsiConfig::default()
     }))
 }
@@ -13,6 +14,7 @@ fn cached_client(base: &str, dir: &std::path::Path) -> Arc<EsiClient> {
     Arc::new(EsiClient::new(EsiConfig {
         base_url: base.to_string(),
         cache_dir: Some(dir.to_path_buf()),
+        bearer_https_only: false,
         ..EsiConfig::default()
     }))
 }
@@ -263,6 +265,82 @@ async fn a_client_error_is_not_retried() {
     let server = Server::start(|_| Reply::new(400, "bad")).await;
     let error = get(&client(&server.base)).await.unwrap_err();
     assert_eq!(error.to_string(), "ESI error (status 400): bad");
+    assert_eq!(server.requests().len(), 1);
+}
+
+/// The waypoint request, which changes something and so is not sent again when its answer may
+/// have been lost (ADR 0032).
+async fn waypoint(client: &EsiClient) -> Result<u16, EsiError> {
+    client.set_waypoint(60_003_760, true, "the-token").await
+}
+
+#[tokio::test]
+async fn a_waypoint_is_sent_with_the_token_and_its_query_and_nothing_else() {
+    let server = Server::start(|_| Reply::new(204, "")).await;
+    assert_eq!(
+        waypoint(&client(&server.base)).await.unwrap(),
+        204,
+        "its status"
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.method, "POST");
+    assert!(request.target.starts_with("/ui/autopilot/waypoint/?"));
+    assert_eq!(request.query("destination_id").as_deref(), Some("60003760"));
+    assert_eq!(
+        request.query("clear_other_waypoints").as_deref(),
+        Some("true")
+    );
+    assert_eq!(request.query("add_to_beginning").as_deref(), Some("false"));
+    assert_eq!(
+        request.headers.get("authorization").map(String::as_str),
+        Some("Bearer the-token")
+    );
+    assert_eq!(request.body, "");
+}
+
+#[tokio::test]
+async fn a_waypoint_is_not_sent_again_after_a_server_error_or_a_dropped_connection() {
+    for reply in [Reply::new(503, "{}"), Reply::hang_up()] {
+        let again = reply.clone();
+        let server = Server::start(move |request| match request.index {
+            0 => again.clone(),
+            _ => Reply::new(204, ""),
+        })
+        .await;
+        let client = client(&server.base);
+        let error = waypoint(&client).await.unwrap_err();
+        assert!(
+            matches!(error, EsiError::Esi { status: 503, .. } | EsiError::Http(_)),
+            "{error:?}"
+        );
+        assert_eq!(server.requests().len(), 1, "{reply:?}");
+        assert_eq!(client.stats().retries, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_waypoint_is_sent_again_after_a_429_when_esi_has_held_it() {
+    let server = Server::start(|request| match request.index {
+        0 => Reply::new(429, "{}").header("retry-after", 1),
+        _ => Reply::new(204, ""),
+    })
+    .await;
+    waypoint(&client(&server.base)).await.unwrap();
+    assert_eq!(server.requests().len(), 2);
+    let gap = gaps(&server.requests())[0];
+    assert!(gap >= Duration::from_millis(1900), "held first: {gap:?}");
+}
+
+#[tokio::test]
+async fn a_waypoint_refused_is_not_sent_again() {
+    let server = Server::start(|_| Reply::new(403, r#"{"error": "no"}"#)).await;
+    let error = waypoint(&client(&server.base)).await.unwrap_err();
+    assert!(
+        matches!(error, EsiError::Esi { status: 403, .. }),
+        "{error:?}"
+    );
     assert_eq!(server.requests().len(), 1);
 }
 
@@ -775,4 +853,86 @@ async fn a_listing_stops_being_current_when_its_first_page_to_expire_does() {
     let now = unix_now();
     let until = client.cached_until("p/").await.unwrap();
     assert!((until - (now + 300)).abs() <= 2, "{until} against {now}");
+}
+
+/// A character's location and whether it is in game (ADR 0032): asked with the token, and kept in
+/// memory only, never in the cache.
+#[tokio::test]
+async fn a_characters_location_and_online_status_are_asked_with_the_token_and_not_cached() {
+    let server = Server::start(|request| {
+        let at = |seconds: i64| {
+            let time = chrono::Utc::now() + chrono::Duration::seconds(seconds);
+            time.to_rfc2822().replace("+0000", "GMT")
+        };
+        let body = match request.target.as_str() {
+            "/characters/7/location/" => r#"{"solar_system_id": 30000142, "station_id": 60003760}"#,
+            "/characters/7/online/" => r#"{"online": false, "last_login": "2026-12-10T10:00:00Z"}"#,
+            _ => return Reply::new(404, ""),
+        };
+        Reply::new(200, body)
+            .header("date", at(0))
+            .header("expires", at(60))
+    })
+    .await;
+    let dir = scratch_dir("esi_character_not_cached");
+    let client = cached_client(&server.base, &dir);
+    let before = unix_now();
+    let (location, _) = client.location(7, "the-token").await.unwrap();
+    assert_eq!(location.solar_system_id, 30_000_142);
+    assert_eq!(location.station_id, Some(60_003_760));
+    let (online, expires) = client.online(7, "the-token").await.unwrap();
+    assert!(!online.online);
+    assert!(
+        (before + 59..=unix_now() + 61).contains(&expires),
+        "{expires} from Expires"
+    );
+    // Asked again: ESI is asked again, since nothing was kept.
+    client.online(7, "the-token").await.unwrap();
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert_eq!(request.method, "GET");
+        assert_eq!(
+            request.headers.get("authorization").map(String::as_str),
+            Some("Bearer the-token")
+        );
+    }
+    assert!(!dir.exists(), "nothing written to the cache");
+}
+
+/// S2 of P13-5's review: a request with an access token follows no redirect, so that the token
+/// goes to ESI alone; the 3xx is an error.
+#[tokio::test]
+async fn a_request_with_a_token_follows_no_redirect() {
+    let server = Server::start(|request| match request.target.starts_with("/elsewhere/") {
+        true => Reply::new(200, r#"{"solar_system_id": 1}"#),
+        false => Reply::new(302, "").header("location", "/elsewhere/"),
+    })
+    .await;
+    let client = client(&server.base);
+    let location = client.location(1, "the-token").await.unwrap_err();
+    assert!(
+        matches!(location, EsiError::Esi { status: 302, .. }),
+        "{location}"
+    );
+    let waypoint = waypoint(&client).await.unwrap_err();
+    assert!(
+        matches!(waypoint, EsiError::Esi { status: 302, .. }),
+        "{waypoint}"
+    );
+    assert_eq!(server.requests().len(), 2, "neither followed");
+}
+
+/// S2 of P13-5's review: a request with an access token goes over HTTPS alone, but to the local
+/// stand-in that tests opt out for.
+#[tokio::test]
+async fn a_request_with_a_token_is_not_sent_over_http() {
+    let server = Server::start(|_| Reply::new(204, "")).await;
+    let client = EsiClient::new(EsiConfig {
+        base_url: server.base.clone(),
+        ..EsiConfig::default()
+    });
+    assert!(waypoint(&client).await.is_err());
+    assert!(client.online(1, "the-token").await.is_err());
+    assert!(server.requests().is_empty());
 }

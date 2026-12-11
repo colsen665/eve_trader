@@ -273,10 +273,11 @@ Keys of the list, which `?` also shows:
 | `b` | Both ways: sets From to the selected haul's destination system and then its source system, and To to the source and then the destination, by name, and scans from the cache, or searches what is in memory where the places are those in memory, as `f` does. `b` again, while From and To are still what it set, puts the earlier ones back, with no haul selected too |
 | `m` | Mark the selected haul's two stations as a favorite, or take the mark off. It works while a re-check, `i`, or a search in memory runs, since it only changes the favorites |
 | `M` | The favorites in place of the list, and back to the list |
+| `g` | Set the autopilot's waypoints for a character logged in with `--login` (*Waypoints*). In the list: the selected haul's source station with the other waypoints cleared, then its destination. In the favorites: every favorite's source and destination in their order. It opens the character dialog first, which lists each character with its jumps to the first waypoint and whether it is in game. Without a login it says how to log in. `Esc` stops it. Not in the page |
 | `i` | Fetch only the items of interest of the hold, by item or by whole region where that costs fewer tokens, and search again in memory |
 | `e` | The selected haul's items as lines to import into the game's multibuy window, those of its market goods and not of a contract. There, `c` sends them to the clipboard |
 | `c`, `C` | Send the selected haul's source station name to the clipboard, and with `C` its destination station name |
-| `Esc` | Stop a scan, a re-check, `i`, or `r` on a favorite |
+| `Esc` | Stop a scan, a re-check, `i`, or `r` on a favorite. It also stops `g` between two of its requests |
 | `/` | Look for a station, system, or item. `n` goes to the next match and `N` to the one before |
 | `s` | The next sort: profit per jump, profit, return, profit per m³. It searches again in memory |
 | `S` | Turn the list round |
@@ -325,7 +326,8 @@ has found a haul for in this run shows the figures last seen, with `?` for its c
 no items.
 
 The keys that act on a haul work on a favorite's row as on the list's: `Tab`, `e`, `r`, `c`, `C`,
-`/`, `n`, `N`, and the keys that move. `m` and `d` remove the selected favorite, its row going with
+`/`, `n`, `N`, and the keys that move; `g` sets all the favorites as waypoints, not the selected one alone
+(*Waypoints*). `m` and `d` remove the selected favorite, its row going with
 it, and `K` and `J` move it up and down; each change is kept at once. `Enter` selects the favorite's
 haul in the list and goes back to it, where the list has one between the two stations, and
 otherwise says so. `f`, `v`, `u`, `s`, `S`, `F`, `b`, `i`, and `a` where the view offers it go back
@@ -443,6 +445,186 @@ their station owner's trades do not list on that side, which the program takes t
 orders, so that the check of the rule can be run again. That an order over 90 days is an NPC's is
 unverified.
 
+### Login
+
+```sh
+eve_trader --login
+eve_trader --list
+eve_trader --logout N
+eve_trader --logout all
+```
+
+The program logs in to EVE's SSO to set the autopilot's waypoints, which `g` in the terminal view
+does (*Waypoints*); the WASM build has no login. It asks for three scopes, with OAuth 2.0's
+authorization code flow and PKCE, so it holds no secret
+([ADR 0032](docs/decisions/0032-eve-login-and-waypoints.md)): `esi-ui.write_waypoint.v1` to set
+waypoints, and `esi-location.read_location.v1` and `esi-location.read_online.v1` to read where a
+character is and whether it is in game, for the character dialog. Several characters can be logged
+in at once.
+
+It needs an application registered on EVE's developer site,
+<https://developers.eveonline.com/>, by the user, with those three scopes and the callback
+`http://localhost:PORT/callback`, where `PORT` is a free port of your choice, written exactly so. Its client ID and that port go in `sso.json` in the configuration directory (*Files*):
+
+```json
+{"client_id": "the application's client ID", "port": 8642}
+```
+
+The file is not part of the repository, so a build from the published code needs an application of
+its own. Without it, or with a value it cannot use, `--login` says where it looked and how to write
+it, exits with an error, and writes nothing.
+
+`--login` prints the address of EVE's login page for the application and waits up to 5 minutes for
+the browser to come back to the callback. It does not open a browser itself. The callback is
+answered at the port of `sso.json` on `127.0.0.1` and `::1`, the two addresses `localhost` can be
+taken to, and on no other; a host without IPv6 listens on `127.0.0.1` alone, and `::1` taken by
+another program is an error, as `127.0.0.1` is. A browser on another machine reaches it only
+through a forwarded port, such as one of `ssh -L`.
+
+Only a request for `/callback`, naming one of those addresses or `localhost` at the port as its
+host, and carrying the `state` of the printed address, is the login's callback. Any other request
+is answered with an error, said on standard error, and the login goes on waiting; after 32
+requests it ends. A request that has not arrived whole in 10 seconds is answered so too, and holds
+up no other. The callback ends the login: one with an `error`, or without a code, is refused and
+nothing is saved. Otherwise the code is exchanged for tokens, at the token endpoint alone and over
+HTTPS only, with no redirect followed, and the refresh token is kept in `login.json` in the data
+directory with those of the other characters, created readable and writable by the user alone:
+mode 0600, set as the file is created,
+on Linux and other Unix systems; on Windows it has the permissions of the data directory, which was
+not tried. The access token is held in memory only, and refreshed when it is within a minute of
+its expiry; a lifetime under a minute or over a day is taken as the nearer of the two. A refresh
+that EVE refuses with OAuth's `invalid_grant` or `invalid_token` is sent once more after about 2
+seconds, unless the answer was a 429 or had `Retry-After`. Once the program quits, the pause ends
+and no second request starts; one already being sent ends within its 30 seconds, inside the 31 of
+the wait at the end. A refresh token refused for good is not sent again in that run: later uses
+get the refusal at once. A login's code is never sent again (*Waypoints* says what each refusal
+says). The expiry and `Retry-After` count from when the answer came. A new
+refresh token that a refresh hands out replaces, in `login.json`, only the entry that still holds
+the one it replaced, so a character logged out or logged in again meanwhile keeps what the file
+says. A new refresh token that could not be saved is tried again at the login's next use and as
+the program quits; the try at the next use does not wait for another program's lock. Quitting the
+view stops the character dialog's checks and the waypoints being set, starts no refresh, waits for
+one in flight, and saves what was not saved, all within 31 seconds and until Ctrl-C, so that a new
+refresh token is saved; after half a second it says so on standard error. It also says there a
+token that still could not be saved, and, where it ended before all was saved, that a new token
+may be lost and that `--login` logs the character in again if its next use fails. The
+character's name, from the access token, has its control characters replaced and is cut to 64
+characters before it is shown. An answer of the token endpoint over 64 KiB is refused. The browser
+is answered in plain text with the outcome.
+
+Each `--login` logs in one more character and keeps the others. A character logged in again
+replaces its own entry, which keeps its number. The single login that `login.json` held before
+several characters could be logged in is read as character 1, and is written in the new form at
+the next change. A damaged `login.json` is said by the kind of fault and where, never its text;
+the next `--login` replaces it, with the new character alone, and `--logout all` deletes it;
+`--list` says both. A character logged in before the two
+location scopes were asked for has a token without them, and logs in again to grant them.
+
+`--list` prints each character logged in, a line each with its number and its name; the number is
+its place in the order of login, from 1. With none it says how to log in.
+
+`--logout N` logs out the character with the number `N` in that list, and only it, and says which;
+the numbers of those after it go down by one. With the last one it deletes `login.json`. A number
+not in the list is refused and changes nothing, and `--logout` without a number says that `--list`
+gives them. Where `login.json` is damaged, `--logout N` names the file, says that `--logout all`
+deletes it, and changes nothing. `--logout all` logs out every character: it deletes `login.json`
+whatever it holds. Each logout also deletes the temporary files that stopped writes of
+`login.json` left, which may hold a login; a directory of such a name is left, and a link is
+deleted as a link. Where one cannot be deleted, the logout is done and the error names the file,
+with status 1. Neither revokes the login at EVE.
+
+Each takes no other option but `--verbose`, and they are not given together. `--login` and `--logout` were run against EVE's SSO on 2026-12-10; what is
+listed under *Unverified* was not.
+
+#### Waypoints
+
+`g` in the terminal view sets a character's autopilot waypoints from the haul selected in the
+list, or from the favorites where they are shown ([ADR
+0032](docs/decisions/0032-eve-login-and-waypoints.md)). It needs a login of `--login`, and the
+view does not log in itself: run `eve_trader --login` in another terminal, then press `g` again.
+Without `sso.json` or a character in `login.json` it says so in one line and changes nothing else.
+
+`g` opens the character dialog, which lists every character logged in, read from `login.json` each
+time it opens, with its number and name and:
+
+- its jumps from the system it is in to the first waypoint's system (the haul's source, or in the
+  favorites the first favorite's source), by the shortest route and through systems of 0.5 and
+  above only (`0.5..`, as `--route-security` writes it). They are counted from the static data on
+  this machine, as the search counts its routes, with Zarzakh never passed through; `none` where
+  there is no such route;
+- whether it is in game, as ESI says. A character that ESI says is not in game is dimmed.
+
+Where something cannot be read, the dialog shows `?` and a short reason under the character, such
+as a login that could not be reached or a token without the location scopes; the log (`w`) has the
+rest. Each character's location and status are asked once the dialog opens, one request each, off
+the view's own thread, through its own login. The answers are kept in memory only, not in the
+cache.
+
+- Up and Down select a character.
+- `g` or Enter on a character in game, or one whose status could not be read, sets the route for it
+  and closes the dialog.
+- `g` or Enter on a dimmed character asks ESI again whether it is in game. Where ESI still says it
+  is not, the view says so, with the time ESI's answer stops being current (from its `Expires`),
+  and whether the answer is still the one it gave before; where it now says it is, the character is
+  no longer dimmed, and `g` sets the route.
+- `G` sets the route for the selected character whatever ESI says of it, for when ESI's status lags,
+  and the dialog stays open.
+- `Esc` closes the dialog and sends nothing; while waypoints are being set, it stops them too.
+
+A character that leaves the game between the check and `g` gets a route that the game does not set,
+since ESI answers a waypoint with success either way (seen on 2026-12-10); accepted by the user.
+
+- In the list, a request sets the haul's source station with the character's other waypoints
+  cleared, and a second adds its destination station at the end.
+- In the favorites, every favorite's source and then destination, in the favorites' order, are
+  added in turn, the first with the other waypoints cleared. A station that is the same as the one
+  directly before it, such as a favorite's destination that is the next one's source, is left out.
+- The requests go one at a time. One that is refused or fails stops the rest, and the view says
+  which station and why (ESI's status, or the failure), with how many were set before it. The
+  waypoints already set stay set; the next `g` starts over by clearing them. `Esc` stops the rest and
+  drops the request in flight, which ESI may or may not have taken.
+- A waypoint request is not sent again when its answer may have been lost, since it may have been
+  acted on and would be added twice (chosen by the user on 2026-12-10). A timeout, a dropped
+  connection, a body cut off, or a server error (5xx) stops the rest, and the view says the last
+  station may or may not be set. A request that ESI refused before acting, with a 420 or a 429, is
+  sent again after the hold, as any request is; any other 4xx is a refusal and stops the rest.
+- Each request that was answered is in the log (`w`), with the HTTP status of its answer, such as
+  `Waypoint set: Jita IV - Moon 4 - Caldari Navy Assembly Plant (204)`, so that the answers for a
+  character in game and one not in game can be compared. The access token is not. Seen on
+  2026-12-11: both are answered with 204, so the status does not tell them apart.
+- A saved login that EVE refuses to refresh with `invalid_grant` or `invalid_token`, twice as
+  above, or that cannot be read, says to log in again with `--login`, and no waypoint request is
+  sent. Only these ask for a new login (chosen by the user on 2026-12-10). A refusal of the
+  application, `invalid_client` or `unauthorized_client`, says that EVE refused the client ID in
+  `sso.json`. A refused request, `invalid_request` or `invalid_scope`, is a fault that lasts: it
+  says "EVE's login refused the request (code), w has the log", and for `invalid_scope` the log
+  adds that `--login` with the character logs it in with the needed permissions (chosen by the
+  user on 2026-12-10). Any other client error of EVE's login, such as a rate limit (429), a
+  timeout (408), a 403 without an OAuth answer, or `temporarily_unavailable`, says that EVE's login
+  did not answer now, with the status, that `g` tries again, and, where the answer had a
+  `Retry-After` of at most a day, the time after which to try, with its date where that is not
+  today; the dialog says the same under each character. A longer `Retry-After`, or one that
+  cannot be read, is taken as none. A refresh that gets no answer
+  from the SSO, or one that is not understood, says so and points to the log (`w`) for the rest;
+  none of these asks for a new login, since a new login would not mend it.
+
+The request is `POST /ui/autopilot/waypoint/` with `add_to_beginning`, `clear_other_waypoints`, and
+`destination_id` in the query and the access token as a bearer token. That the route takes the
+scope `esi-ui.write_waypoint.v1` and a station as destination, and that waypoints reach the game
+client, were checked in game by the user on 2026-12-10. That it answers exactly 204 with no body, the
+other parameters as recalled from ESI's documentation are **unverified** (*Unverified*). With the
+character not in game, ESI answers with success and the game sets nothing, so the view says the
+waypoints were set (seen on 2026-12-10). The answer is 204 for a character in game and for one not
+in game alike (seen in the log on 2026-12-11).
+
+The dialog's requests are `GET /characters/{character_id}/location/`, answered with
+`solar_system_id` and, where the character is docked, `station_id` or `structure_id`, and
+`GET /characters/{character_id}/online/`, answered with `online`, each with the character's access
+token as a bearer token. A request with an access token, these and the waypoint's, goes over HTTPS
+only and follows no redirect: a redirect is an error. Both are asked at once. These routes, their
+scopes, their answers, and how long ESI keeps them (about 5 seconds for the location and 60 for
+the status) are recalled from ESI's documentation and **unverified** (*Unverified*).
+
 ### Options
 
 | Option | What it sets |
@@ -480,6 +662,9 @@ unverified.
 | `--scan-stats` | Scan, and print what was fetched and what it cost |
 | `--update-static` | Download the static data again. Alone, print what it holds |
 | `--clear-cache` | Delete the cached ESI responses, and nothing else |
+| `--login` | Log in one more EVE character for setting waypoints, with the application in `sso.json`; the others stay (*Login*) |
+| `--list` | Print the EVE characters logged in, each with its number |
+| `--logout N` | Log out the EVE character with the number `N` that `--list` gives, and only it; `--logout all` logs out every one and deletes `login.json`, also a damaged one |
 | `--cache-dir DIR` | Keep the cached ESI responses in `DIR` |
 | `--cache-minutes N` | Use cached responses up to N minutes past their expiry. 0 by default |
 | `--expire` | Ask ESI even when a cached response is current, except for a contract's items |
@@ -531,7 +716,17 @@ used.
 - The data directory holds `static_data.json`, what is kept of the static data; `station_names.json`,
   the names of stations as ESI gives them, kept for good; and `interest.json`, the items of
   interest. A damaged or older `interest.json` is replaced by the next scan, and one of a newer
-  version is left as it is.
+  version is left as it is. After `--login` it holds `login.json`, `{"characters":
+  [{"refresh_token": "...", "character": {"id": ..., "name": "..."}}, ...]}`, the characters
+  logged in in the order of their login, readable and writable by the user alone; `--logout N`
+  takes one out, and the file goes with the last or with `--logout all`. Beside it, the empty
+  `login.lock`, which a change of `login.json` locks while it reads and writes it, so that a
+  view's save of a new refresh token and a `--login` or `--logout` at the same time do not undo
+  each other. A change waits up to 10 seconds for another program's lock, then fails and says so,
+  changing nothing. `character` is `null` where the access token
+  named none. The form of a single login, `{"refresh_token": "...", "character": ...}`, is read as
+  character 1. It is a credential: it lets whoever holds it set the characters' waypoints, and read
+  where they are and whether they are in game, until it is revoked at EVE.
 - The configuration directory holds `settings.json`, the view's settings, with the text as typed
   under each option's name without the dashes and `true` under each of the four flags that is on
   (`structures`, `contracts`, `hide-flagged`, and `include-npc-orders`), and `favorites.json`, the
@@ -546,6 +741,8 @@ used.
   delete; an entry without a name, or that repeats one, is left out; a value of the wrong type is
   left out of its preset, which then keeps the form's value for that field, as a field it lacks
   does.
+  `sso.json` holds the EVE application of the login, `{"client_id": "...", "port": 8642}`, written
+  by the user (*Login*); the program only reads it.
 
 ## How hauls are found
 
@@ -738,6 +935,28 @@ These are assumptions the results depend on that have not been checked in the ga
 - The extra costs: the list, the cost column, the details, `--min-profit`, the re-check, and
   `--report` were seen in a terminal on 2026-12-08. A preset holding `--extra-cost` and
   `--extra-cost-per-jump` is tested against key events only: **unverified**.
+- EVE's SSO (ADR 0032). Checked by the user on 2026-12-10: the login page at
+  `https://login.eveonline.com/v2/oauth/authorize/` and the token endpoint at
+  `https://login.eveonline.com/v2/oauth/token` took PKCE without a secret and the `redirect_uri` in
+  the exchange of the code; the developer site accepted the callback
+  `http://localhost:8642/callback`; the login page listed only the scope asked for; the program
+  named the character from the access token, and wrote `login.json` with mode 0600. Inferred: the
+  token response had an `access_token` and a `refresh_token`, since the first `g` refreshed
+  successfully. Recalled and **unverified**: that the developer site checks the callback exactly,
+  the token's lifetime, and whether a refresh hands out a new refresh token. `--logout` with a real
+  login was run: afterwards `g` said there is no login. Several characters, `--list`,
+  `--logout N`, `--logout all`, and a login with the two location scopes were tested against a
+  local stand-in only: **unverified** against EVE. On 2026-12-10 a refresh with a saved token was
+  answered with a 4xx and worked again in the next view; which answer EVE gave then is not known.
+  Whether EVE's login sends `Retry-After`, and which OAuth codes it answers which fault with, are
+  **unverified**; the sorting of its answers (P13-6) is tested against a local stand-in only.
+- The character dialog (ADR 0032): the routes `GET /characters/{character_id}/location/` and
+  `GET /characters/{character_id}/online/`, the scopes `esi-location.read_location.v1` and
+  `esi-location.read_online.v1` they need, their answers (`solar_system_id`, `station_id`,
+  `structure_id`, `online`), how long ESI keeps them, and what they answer for a character not in
+  game are recalled, not checked: **unverified**. So is whether the dialog's jumps match the
+  game's route lengths, which the user is to compare in game (P13-4). The token's signature is not checked, by design: the token comes straight from the token
+  endpoint over TLS in answer to the program's request, and only its name is shown.
 - The deployed demo: the workflow's concurrency, its timeouts, and the deployment branch rule's
   refusal of another branch are from GitHub's documentation and **unverified**. That it builds and
   deploys from `master`, builds without deploying from another branch, and that the link at the
@@ -777,6 +996,22 @@ The program reads the public, unauthenticated market routes of ESI, CCP's API fo
   minutes and the items for 1 hour by their `Expires`. There were 48,505 public contracts, 33,570
   of them in The Forge; the page size of 1,000 is inferred from those counts, not given by ESI.
   How long a scan with contracts takes has not been measured.
+- **Login.** `--login` and the refresh of its access token go to EVE's SSO at
+  `https://login.eveonline.com`, not to ESI (*Login*).
+- **The character dialog.** `g` asks `GET /characters/{character_id}/location/` and
+  `GET /characters/{character_id}/online/` of ESI for each character logged in, with its access
+  token, and `g` on a dimmed character asks the second again (*Waypoints*). Their answers are not
+  cached, and their rate-limit group and cost were not seen.
+- **Waypoints.** `g` sends `POST /ui/autopilot/waypoint/` to ESI with the access token (*Waypoints*).
+  Checked in game by the user on 2026-12-10: `g` set the waypoints for a deal and for the favorites
+  list, with one "Waypoint set: <station>" line in the log per station, and for a route starting at
+  the station the character was in; so the route with that scope, a station as `destination_id`, and
+  a 2xx answer are observed. Not checked: that the answer is exactly 204 with no body, the other
+  query parameters as recalled, that clearing the other waypoints with the first request and adding
+  the rest at the end gives the route in the game client in order, which rate-limit group the route
+  is in and what it costs. With the character not in game, ESI answered with success and nothing
+  was set in game (seen on 2026-12-10); the answer is 204 in game and out of it alike (seen on
+  2026-12-11).
 - **Other requests.** CCP's average prices, `GET /markets/prices/`, one request for all items, for the
   flags; and station names, `POST /universe/names/`, which are kept on disk for good.
 - **Token budget.** ESI limits requests by tokens per rate-limit group and window, counted per address
@@ -798,7 +1033,8 @@ The program reads the public, unauthenticated market routes of ESI, CCP's API fo
   404, and is the limit when it was a 420, a 429, or a server error. So, by
   inference from those, only the request for the average prices, which a scan makes after its books,
   can start that hold. The progress view shows the error limit of the order requests alone, and
-  says when they send none. Dropped connections and server errors are retried up to 5 times, with a
+  says when they send none. Dropped connections and server errors are retried up to 5 times, except for a
+  waypoint request (*Waypoints*), with a
   growing wait, and the request keeps its place among those in flight while it waits. When 2 of a
   job's first pages have failed so, before any was answered, the job stops: ESI looks unavailable,
   as in its daily downtime. A 404 ends a region's pages from page 2 on, and on page 1 is an error.

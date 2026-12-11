@@ -16,6 +16,9 @@ mod terminal;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod test_support;
 mod ui;
+// The page sets no waypoints yet (ADR 0032), so much of it is not used there.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod waypoint;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 

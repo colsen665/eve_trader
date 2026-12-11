@@ -4,6 +4,8 @@
 use super::app::{Action, App, Job};
 use super::form::FormKind;
 use super::row::{Answer, Results, Row, State};
+#[cfg(not(target_arch = "wasm32"))]
+use super::waypoint;
 use crate::deals::{Deal, Spot};
 use crate::engine::{Engine, Loaded, Plan, Refreshed, Step, blocking, spent_text};
 use crate::esi::markets::{Side, orders_path};
@@ -134,6 +136,16 @@ pub(super) enum Event {
     Unavailable(Unavailable),
     /// What the fetch of contracts' items between scans reports, with the number of that fetch.
     Background(u64, Report),
+    /// A line for the log from the waypoints being set, with the number of that run.
+    #[cfg(not(target_arch = "wasm32"))]
+    WaypointLog(u64, String),
+    /// The waypoints were set, or one was not: what to say.
+    #[cfg(not(target_arch = "wasm32"))]
+    WaypointsDone(u64, waypoint::Said),
+    /// What a check of the character at a position found, with the number of the character
+    /// dialog it was asked for.
+    #[cfg(not(target_arch = "wasm32"))]
+    Pilot(u64, usize, waypoint::Seen),
 }
 
 pub(super) struct Message {
@@ -201,6 +213,9 @@ pub(super) struct Session {
     fetches: u64,
     /// The scan whose fetch stopped on its own, which is not started again until a scan has run.
     stopped_for: Option<Data>,
+    /// The waypoints being set, and the login for them (ADR 0032). The page has none yet.
+    #[cfg(not(target_arch = "wasm32"))]
+    waypoints: waypoint::Run,
 }
 
 impl Session {
@@ -236,7 +251,17 @@ impl Session {
             fetching: None,
             fetches: 0,
             stopped_for: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            waypoints: waypoint::Run::default(),
         }
+    }
+
+    /// The saved login in `paths` is used for the waypoints.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn with_login(mut self, login: waypoint::Login) -> Self {
+        self.waypoints = waypoint::Run::with_login(login);
+        self
     }
 
     /// What is left of the group that order requests belong to.
@@ -254,6 +279,15 @@ impl Session {
     pub fn stop(&mut self) {
         self.stop_job();
         self.pause_fetching();
+    }
+
+    /// As the view quits: stops what [`Self::stop`] does, and the character dialog's checks and
+    /// the waypoints being set, so that none of them starts a refresh of a login while the
+    /// program waits for those in flight.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn quit(&mut self) {
+        self.stop();
+        self.waypoints.quit();
     }
 
     fn stop_job(&mut self) {
@@ -412,6 +446,24 @@ impl Session {
                     app.unavailable(&unavailable);
                 }
                 Event::Background(id, report) => self.fetched(app, id, report),
+                #[cfg(not(target_arch = "wasm32"))]
+                Event::WaypointLog(id, line) => {
+                    if self.waypoints.current(id) {
+                        app.push_log(line);
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                Event::WaypointsDone(id, said) => {
+                    if self.waypoints.current(id) {
+                        self.waypoints.finish(app, said);
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                Event::Pilot(id, at, seen) => {
+                    if self.waypoints.shows(id) {
+                        self.waypoints.seen(app, at, seen);
+                    }
+                }
             }
         }
         self.tend_fetching(app);
@@ -522,6 +574,56 @@ impl Session {
                 self.forget_pairs(app);
             }
             Action::SavePresets => self.keep_presets(app),
+            // The page has no login yet, and does not offer the key (ADR 0032).
+            #[cfg(target_arch = "wasm32")]
+            Action::Waypoints
+            | Action::Route { .. }
+            | Action::AskAgain(_)
+            | Action::CloseCharacters
+            | Action::StopWaypoints => {}
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::Waypoints => {
+                let (client, sender) = (self.engine.client.clone(), self.sender.clone());
+                let route = app.waypoint_stops();
+                let statics = &self.engine.statics;
+                let to = route.first().map_or_else(String::new, |stop| {
+                    statics.system(stop.system).map_or_else(
+                        || format!("system {}", stop.system),
+                        |system| crate::format::printable(&system.name),
+                    )
+                });
+                let graph = self.engine.graph.clone();
+                self.waypoints.open(app, client, sender, graph, route, to);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::Route { at, anyway } => {
+                let (client, sender) = (self.engine.client.clone(), self.sender.clone());
+                self.waypoints.start(app, client, sender, at, anyway);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::AskAgain(at) => {
+                let (client, sender) = (self.engine.client.clone(), self.sender.clone());
+                self.waypoints.ask_again(app, client, sender, at);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::CloseCharacters => {
+                self.waypoints.close();
+                if app.is_waypointing() {
+                    let said = waypoint::Said {
+                        text: "Stopped. The waypoints already sent stay set".to_string(),
+                        problem: true,
+                    };
+                    self.waypoints.stop(app, Some(said));
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::StopWaypoints => {
+                let said = waypoint::Said {
+                    text: "Stopped. The waypoints already sent stay set".to_string(),
+                    problem: true,
+                };
+                self.waypoints.stop(app, Some(said));
+            }
             Action::Apply => self.apply(app),
             Action::Scan => self.rescan(app),
             Action::Search => self.search(app),
@@ -531,6 +633,8 @@ impl Session {
             Action::AddFound => self.add_found(app),
             Action::Cancel => {
                 self.stop();
+                #[cfg(not(target_arch = "wasm32"))]
+                self.waypoints.stop(app, None);
                 app.stopped("Stopped".to_string(), false);
             }
         }

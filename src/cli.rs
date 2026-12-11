@@ -6,6 +6,8 @@ use crate::format::parse_whole;
 struct Spec {
     name: &'static str,
     value: Option<&'static str>,
+    /// Whether the value may be left out, as `--logout` without a number.
+    optional: bool,
     help: &'static str,
 }
 
@@ -13,6 +15,7 @@ const fn flag(name: &'static str, help: &'static str) -> Spec {
     Spec {
         name,
         value: None,
+        optional: false,
         help,
     }
 }
@@ -21,6 +24,17 @@ const fn with(name: &'static str, value: &'static str, help: &'static str) -> Sp
     Spec {
         name,
         value: Some(value),
+        optional: false,
+        help,
+    }
+}
+
+/// An option whose value may be left out. `value` is shown in the help as it is, such as `[N]`.
+const fn maybe(name: &'static str, value: &'static str, help: &'static str) -> Spec {
+    Spec {
+        name,
+        value: Some(value),
+        optional: true,
         help,
     }
 }
@@ -187,6 +201,22 @@ const OPTIONS: &[Spec] = &[
         "--clear-cache",
         "Delete the cached ESI responses, and nothing else",
     ),
+    flag(
+        "--login",
+        "Log in one more EVE character, for setting waypoints: print the address of EVE's login \
+         page, and wait for its answer on 127.0.0.1 and ::1. The characters logged in before stay. \
+         Needs the application's client ID and port in sso.json in the configuration directory",
+    ),
+    flag(
+        "--list",
+        "Print the EVE characters logged in, each with its number",
+    ),
+    maybe(
+        "--logout",
+        "N",
+        "Log out the EVE character with the number N that --list gives, and only it; \
+         --logout all logs out every one and deletes login.json, also a damaged one",
+    ),
     with("--cache-dir", "DIR", "Keep the cached ESI responses in DIR"),
     with(
         "--cache-minutes",
@@ -209,6 +239,11 @@ const OPTIONS: &[Spec] = &[
     flag("--version", "Print the version"),
     flag("--help", "Print this help"),
 ];
+
+/// The names of every option, in the order of the help.
+pub fn names() -> impl Iterator<Item = &'static str> {
+    OPTIONS.iter().map(|spec| spec.name)
+}
 
 /// The options given, in the form they were written.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -238,6 +273,7 @@ impl Args {
                     continue;
                 }
                 (Some(_), Some(value)) => Some(value),
+                (Some(_), None) if spec.optional => args.next_if(|next| !next.starts_with("--")),
                 // A value may start with a dash, such as a security of -0.5..0, but an option
                 // name is never one.
                 (Some(meta), None) => match args.next_if(|next| !next.starts_with("--")) {
@@ -296,10 +332,10 @@ const HELP_WIDTH: usize = 80;
 
 /// What `--help` says before the options, a paragraph each.
 const PREAMBLE: &[&str] = &[
-    "Without --report, --scan-stats, --update-static, --clear-cache, --version, or --help, it \
-     opens the view, where ? lists the keys. The view keeps its settings, and the options given \
-     here go over them. In the filters, Ctrl-S saves the fields under a name and Ctrl-O loads \
-     one.",
+    "Without --report, --scan-stats, --update-static, --clear-cache, --login, --list, --logout, \
+     --version, or --help, it opens the view, where ? lists the keys. The view keeps its \
+     settings, and the options given here go over them. In the filters, Ctrl-S saves the \
+     fields under a name and Ctrl-O loads one.",
 ];
 
 /// What `--help` says after the options, a paragraph each. The legend of the flags follows.
@@ -335,9 +371,10 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 pub fn help() -> String {
-    let left = |spec: &Spec| match spec.value {
-        Some(value) => format!("{} {value}", spec.name),
-        None => spec.name.to_string(),
+    let left = |spec: &Spec| match (spec.value, spec.optional) {
+        (Some(value), false) => format!("{} {value}", spec.name),
+        (Some(value), true) => format!("{} [{value}]", spec.name),
+        (None, _) => spec.name.to_string(),
     };
     let width = OPTIONS
         .iter()
@@ -441,7 +478,13 @@ mod tests {
             let lines: Vec<&str> = help.lines().collect();
             let at = lines.iter().position(|line| {
                 let words: Vec<&str> = line.split_whitespace().collect();
-                let value = spec.value.is_none_or(|value| words.get(1) == Some(&value));
+                let value = spec.value.is_none_or(|value| {
+                    let shown = match spec.optional {
+                        true => format!("[{value}]"),
+                        false => value.to_string(),
+                    };
+                    words.get(1) == Some(&shown.as_str())
+                });
                 words.first() == Some(&spec.name) && value
             });
             let indent = " ".repeat(help_column(&help));

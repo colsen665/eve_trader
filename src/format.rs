@@ -107,6 +107,19 @@ pub fn age(seconds: i64) -> String {
     }
 }
 
+/// The error's text followed by those of its sources. reqwest leaves the cause out of its own
+/// text, such as a timeout or a refused `http://` address.
+pub fn with_sources(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
 /// Text from outside, such as ESI's, with every control character replaced, so that a terminal
 /// it is printed to obeys none of it and no line breaks in it. So is every character that reorders
 /// the text around it, the left-to-right and right-to-left marks, embeddings, overrides and
@@ -123,6 +136,14 @@ pub fn printable(text: &str) -> String {
         |letter: char| letter.is_control() || reorders(letter),
         "\u{fffd}",
     )
+}
+
+/// `text` cut to `most` characters, with `...` where it was cut.
+pub fn cut(text: &str, most: usize) -> String {
+    match text.char_indices().nth(most) {
+        Some((at, _)) => format!("{}...", &text[..at]),
+        None => text.to_string(),
+    }
 }
 
 #[cfg(test)]

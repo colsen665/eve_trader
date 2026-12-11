@@ -44,6 +44,12 @@ pub(crate) struct State {
     /// How many seconds the contract listing is current by its `Expires`, against its `Date`.
     /// `None` leaves both out, and the client takes its default.
     pub listing_lifetime: Option<i64>,
+    /// The characters by their ID: the system each is in, and whether it is in game, as the
+    /// routes of a character's location and online status answer (ADR 0032). A character not
+    /// here is answered 404.
+    pub pilots: std::collections::HashMap<u64, (i32, bool)>,
+    /// Parts of the targets that are answered 403, as for a login without the scope.
+    pub forbidden: Vec<&'static str>,
 }
 
 /// A public item exchange at a station, in ESI's shape as P11-2 read it: issued at `issued` and
@@ -160,6 +166,8 @@ impl TestMarket {
             items: std::collections::HashMap::new(),
             error_limit: (100, 55),
             listing_lifetime: None,
+            pilots: std::collections::HashMap::new(),
+            forbidden: Vec::new(),
         }));
         let shared = state.clone();
         let server = Server::start(move |request| answer(&shared.lock().unwrap(), request)).await;
@@ -197,6 +205,34 @@ fn answer(state: &State, request: &Request) -> Reply {
     if state.refused.iter().any(|part| target.contains(part)) {
         return Reply::new(400, "refused")
             .header("x-ratelimit-used", 5)
+            .delay(delay);
+    }
+    // The route that sets an autopilot waypoint answers 204 with nothing (recalled, ADR 0032).
+    if target.starts_with("/ui/autopilot/waypoint/") {
+        return Reply::new(204, "").delay(delay);
+    }
+    if state.forbidden.iter().any(|part| target.contains(part)) {
+        return Reply::new(403, r#"{"error":"token not valid for scope"}"#).delay(delay);
+    }
+    // A character's location, cached about 5 s, and whether it is in game, about 60 s (recalled,
+    // ADR 0032).
+    if let Some(rest) = target.strip_prefix("/characters/") {
+        let (id, route) = rest.split_once('/').unwrap();
+        let Some(&(system, online)) = state.pilots.get(&id.parse().unwrap()) else {
+            return Reply::new(404, r#"{"error":"Character not found"}"#).delay(delay);
+        };
+        let (body, lifetime) = match route {
+            "location/" => (serde_json::json!({"solar_system_id": system}), 5),
+            "online/" => (serde_json::json!({"online": online, "logins": 7}), 60),
+            _ => return Reply::new(404, "").delay(delay),
+        };
+        let at = |seconds: i64| {
+            let time = chrono::Utc::now() + chrono::Duration::seconds(seconds);
+            time.to_rfc2822().replace("+0000", "GMT")
+        };
+        return Reply::new(200, body.to_string())
+            .header("date", at(0))
+            .header("expires", at(lifetime))
             .delay(delay);
     }
     if let Some(rest) = target.strip_prefix("/contracts/public/items/") {

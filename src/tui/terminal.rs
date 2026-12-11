@@ -6,6 +6,7 @@ use super::act;
 use super::app::{Action, App};
 use super::session::{Event, Message, Session};
 use super::ui;
+use super::waypoint::Login;
 use crate::engine::Engine;
 use crate::esi::unix_now;
 use crate::favorites;
@@ -58,7 +59,8 @@ pub async fn run(
         ..config
     });
     let engine = Engine::new(statics, Arc::new(client), &paths.data);
-    let session = Session::new(Arc::new(engine), paths.config.clone(), sender);
+    let session = Session::new(Arc::new(engine), paths.config.clone(), sender)
+        .with_login(Login::Files(paths.clone()));
     tokio::spawn(async {
         if tokio::signal::ctrl_c().await.is_ok() {
             INTERRUPTED.store(true, Ordering::Relaxed);
@@ -104,7 +106,7 @@ fn show(
         }
     }));
     let result = ui_loop(&mut terminal, &mut app, &mut session, &mut receiver);
-    session.stop();
+    session.quit();
     ratatui::restore();
     drop(std::panic::take_hook());
     result

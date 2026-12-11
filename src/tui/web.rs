@@ -73,6 +73,8 @@ impl View {
         app.offers_presets = false;
         // It has no fetch between scans, so nothing for `a` to add (ADR 0030).
         app.offers_found = false;
+        // It has no login yet (ADR 0032).
+        app.offers_waypoints = false;
         let (sender, receiver) = mpsc::unbounded_channel();
         let log = sender.clone();
         let client = EsiClient::new(EsiConfig {
