@@ -361,16 +361,27 @@ async fn it_stops_after_two_server_errors_in_a_row_and_asks_for_no_more() {
         panic!("{stopped:?}")
     };
     assert!(left >= 29 - ITEMS_AT_ONCE - 1, "{left}");
-    let asked = asked(&market, before).len();
-    assert!(asked <= ITEMS_AT_ONCE + 1, "{asked}");
-    // It ended on its own, and nothing is asked for afterwards.
+    let at_stop = asked(&market, before).len();
+    assert!(at_stop <= ITEMS_AT_ONCE + 1, "{at_stop}");
+    // It ended on its own, and nothing is asked for afterwards. The requests in flight at the
+    // stop are dropped, but one already sent can reach the server after it returned, so what
+    // comes later is held to those it had started: the first ITEMS_AT_ONCE and the one after the
+    // first failure, the newest of the 29 not known, each once.
     tokio::time::timeout(Duration::from_secs(5), &mut fetching.task)
         .await
         .expect("it returns")
         .unwrap();
-    let before = market.server.requests().len();
+    let returned = market.server.requests().len();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(market.server.requests().len(), before);
+    let started: Vec<i64> = (0..=ITEMS_AT_ONCE as i64).map(|newer| 29 - newer).collect();
+    let all = asked(&market, before);
+    let mut once = all.clone();
+    once.sort_unstable();
+    once.dedup();
+    assert_eq!(once.len(), all.len(), "{all:?}");
+    assert!(all.iter().all(|id| started.contains(id)), "{all:?}");
+    let late = market.targets(returned);
+    assert_eq!(asked(&market, returned).len(), late.len(), "{late:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
