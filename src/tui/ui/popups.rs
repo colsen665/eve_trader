@@ -128,6 +128,13 @@ const PRESETS: &str = "In the filters (f), Ctrl-S asks for a name and saves the 
      types the selected one into the form, which Enter then runs, d deletes it, and Esc closes the \
      list. The bids (v) are not part of a preset. --preset NAME starts with one.";
 
+/// CCP's notice, as the README's section *EVE Online* has it: the last paragraphs of the help.
+pub(super) const NOTICE: [&str; 2] = [
+    "\u{a9} 2014 CCP hf. All rights reserved. \"EVE\", \"EVE Online\", \"CCP\", and all related logos and \
+     images are trademarks or registered trademarks of CCP hf.",
+    "eve_trader is not made by, affiliated with, or endorsed by CCP hf.",
+];
+
 pub(super) fn help(
     frame: &mut Frame,
     area: Rect,
@@ -149,7 +156,8 @@ pub(super) fn help(
     let paragraphs = [MARKS, COLUMNS, INTEREST]
         .into_iter()
         .chain(presets)
-        .chain([flags.as_str()]);
+        .chain([flags.as_str()])
+        .chain(NOTICE);
     for text in paragraphs {
         lines.push((String::new(), Style::new()));
         let rows = wrap(text, width, 0);

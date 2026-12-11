@@ -1091,6 +1091,41 @@ fn the_newest_log_lines_are_those_that_fit() {
 }
 
 #[test]
+fn the_readme_has_ccps_notice_as_the_help_does() {
+    let readme =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
+    let readme = flat(&readme);
+    for text in popups::NOTICE {
+        assert!(readme.contains(text), "the README lacks: {text}");
+    }
+}
+
+#[test]
+fn the_help_ends_with_ccps_notice_within_its_width() {
+    let mut app = app(3);
+    app.on_key(letter('?'));
+    let notice = popups::NOTICE.join(" ");
+    for (page, width) in [(false, 80), (false, 120), (true, 80), (true, 120)] {
+        // Tall enough for every row, so that the whole help is on one screen.
+        let seen = text_in(&app, page, width, 100);
+        // The frame's top and bottom rows hold no text of the help.
+        let rows: Vec<&str> = seen.lines().filter(|row| row.starts_with('│')).collect();
+        for row in &rows {
+            let inner = row.trim_matches('│').trim_end();
+            assert!(
+                text::width_of(inner) <= usize::from(width) - 2,
+                "page {page}, width {width}: '{row}'"
+            );
+        }
+        let help = flat(&rows.join("\n"));
+        assert!(
+            help.ends_with(&notice),
+            "page {page}, width {width}: {help}"
+        );
+    }
+}
+
+#[test]
 fn the_help_has_every_key_and_the_flags() {
     let mut app = app(3);
     app.on_key(letter('?'));

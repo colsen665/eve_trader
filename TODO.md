@@ -1303,3 +1303,34 @@ the filters form, counted in each haul's profit and return (0034).
       5.21 / 6.25 = 83.4%. Each other place paid its own jumps: 11 jumps 5.06M, 12 jumps 4.91M, 13
       jumps 4.76M. With the extras, 540 pairs could be profitable against 2,857 without, and 3 items
       paid alone in the hold against 1,229.
+
+### Phase 17: CCP's notice in the views
+
+Chosen by the user on 2026-12-10: the page shows EVE data in public and carries no notice of CCP's
+rights, which the README does (section 7.1 of EVE's developer license agreement asks for it).
+
+- [x] P17-1 CCP's notice in the help of the page and the terminal
+      Depends on: none. Areas: `src/tui/ui/popups.rs` (the help), `src/tui/ui/tests.rs`,
+      `README.md` (*The page*). Model: Sonnet/medium.
+      Acceptance: a test that the help, in the terminal and in the page, ends with the notice as
+      the README gives it ("© 2014 CCP hf. All rights reserved. "EVE", "EVE Online", "CCP", and all
+      related logos and images are trademarks or registered trademarks of CCP hf."), wrapped to
+      the help's width; the Quick CI row; the page built with `trunk`.
+      Drive: two, named in the Done record.
+      Marks: full CI. Decision: none.
+      The notice is CCP's text, copied as the README has it.
+      Done 2026-12-10. The help ends with both paragraphs of the README's *EVE Online* section:
+      CCP's notice and "eve_trader is not made by, affiliated with, or endorsed by CCP hf.", the
+      second added by the orchestrator beyond the plan's quote, from the same README section. One
+      constant in `src/tui/ui/popups.rs`; a test keeps the README and the help's text equal, another
+      checks that the help ends with the notice within its width in the terminal and the page at
+      80 and 120 columns. Reviews: `/code-review low` returned no findings; the simplify review
+      (one Sonnet/medium agent) changed only the tests. Full CI on the integrated commit: 1015
+      passed, 1 ignored, clippy, fmt and wasm clean. Driven by a drive agent (Haiku/medium) on
+      release builds of the task and of `e272ec2` (80x24 and 120x40, the user's order data, `?`
+      and PageDown to the end), judged by the orchestrator from its captures: `--verbose` showed
+      the three scratch paths; the last help page ends with the notice whole, wrapped in 2 rows
+      plus 1, no row past the frame, and the only rows not in the base's help are the notice's 3
+      (compared as sets of rows, not in order); the help has 87 rows at 80x24 and 64 at 120x40.
+      The page, built with `trunk build --release` and served on 127.0.0.1: the user reported the
+      notice shown whole at the end of the help.
