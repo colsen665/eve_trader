@@ -1,7 +1,7 @@
 //! The way from what is asked for to the deals: fetching, searching, and re-checking. The report
 //! and the view both go through it.
 
-use crate::deals::search::{Found, Market, alone, between, between_each, search, search_with};
+use crate::deals::search::{Found, Market, alone, between_each, between_for, search, search_with};
 use crate::deals::steady::BidFilter;
 use crate::deals::tax::{STATIONS, StationTax};
 use crate::deals::{Deal, Params, SortKey, Spot};
@@ -31,6 +31,14 @@ use std::sync::{Arc, Mutex, RwLock};
 pub const NOTHING_MATCHES: &str = "no system passes the filters at both ends with a route between them. \
                                    Widen the places, the security filters, or --max-jumps";
 
+/// Why a scan with no source on asks ESI for nothing: *Market* is off and so are the contracts and
+/// the assets (ADR 0037).
+pub const NO_SOURCE: &str = "no source is on: the market is off, and contracts and assets are not \
+                             asked for. Leave out --no-market, or add --contracts or --assets";
+
+/// The view's status where a search in memory has no source on, which is short for the status line.
+pub const NO_SOURCE_SAID: &str = "No source is on: Market, Contracts and Assets are off";
+
 /// What stays the same from one scan to the next.
 pub struct Engine {
     pub statics: StaticData,
@@ -48,6 +56,8 @@ pub struct Engine {
     /// a time, so that no contract is asked for by both and what is asked for is in
     /// `known_items` before the other looks (ADR 0030).
     fetching: tokio::sync::Mutex<()>,
+    /// Where a scan with assets finds the characters logged in (ADR 0037).
+    logins: Logins,
 }
 
 /// What has to be downloaded for a query.
@@ -91,6 +101,9 @@ pub struct Loaded {
     pub wanted: Option<Wanted>,
     /// What the fetch between scans found since the scan, which `a` adds to `snapshot` (ADR 0030).
     pub found: Finds,
+    /// What the scan did with the characters' assets, with [`Query::assets`] (ADR 0037). A search
+    /// in memory with assets is answered from it only where it is `Some`.
+    pub assets: Option<AssetScan>,
 }
 
 /// Where the download of a query stands.
@@ -102,6 +115,8 @@ pub enum Step {
         done: usize,
         total: usize,
     },
+    /// The characters' assets were read and placed: what was read and what failed (ADR 0037).
+    Assets(AssetScan),
     /// Reading CCP's average prices.
     Averages,
     /// Sorting the orders by type.
@@ -212,6 +227,9 @@ pub struct Rechecked {
     pub replaced: bool,
     /// The types with a listing that could not be replaced.
     pub unreplaced: BTreeSet<i32>,
+    /// Why the assets of the deal's character could not be read again, for a deal with assets
+    /// (ADR 0037); they are then as the scan read them.
+    pub assets_problem: Option<String>,
 }
 
 /// What each item earns alone in the hold, in the books a scan fetched in full.
@@ -291,6 +309,7 @@ impl Engine {
             taxes: &STATIONS,
             known_items: Mutex::default(),
             fetching: tokio::sync::Mutex::new(()),
+            logins: Logins::None,
             statics,
             graph,
             client,
@@ -331,16 +350,39 @@ impl Engine {
     ) -> Result<Loaded, Unavailable> {
         // A region's first page of contracts is a first page of the job, as a book's is.
         let watch = Watch::new(plan.books.len() + plan.contracts.len());
-        // The contracts are listed while the books are fetched; their requests share the client.
+        // The contracts are listed and the assets read while the books are fetched; their requests
+        // share the client.
         let fetch = async {
             let books = scan(&self.client, &plan.books, freshness, &watch, |progress| {
                 on(Step::Scan(progress));
             });
             let listed = listed(&self.client, &plan.contracts, freshness, &watch);
-            tokio::join!(books, listed)
+            let assets = async {
+                match query.assets {
+                    true => Some(self.read_assets(freshness).await),
+                    false => None,
+                }
+            };
+            tokio::join!(books, listed, assets)
         };
-        let (mut books, listed) = watch.run(fetch).await?;
+        let (mut books, listed, assets) = watch.run(fetch).await?;
         let mut snapshot = Snapshot::new(&books, query.structures, &self.statics);
+        let assets = match assets {
+            Some((scan, read)) => Some(
+                self.assets(
+                    &mut snapshot,
+                    &mut books,
+                    scan,
+                    read,
+                    &query,
+                    &plan,
+                    freshness,
+                    &mut on,
+                )
+                .await?,
+            ),
+            None => None,
+        };
         let (contracts, wanted) = match plan.contracts.is_empty() {
             true => (None, None),
             false => {
@@ -365,7 +407,48 @@ impl Engine {
             contracts,
             wanted,
             found: Finds::default(),
+            assets,
         })
+    }
+
+    /// Puts the assets read into `snapshot`, after fetching the buy orders of the source regions
+    /// where they are that the plan did not fetch, so that each is valued at the best bid where it
+    /// is (ADR 0037). Those books join `books`.
+    #[allow(clippy::too_many_arguments)]
+    async fn assets(
+        &self,
+        snapshot: &mut Snapshot,
+        books: &mut Vec<RegionBook>,
+        mut said: AssetScan,
+        read: Vec<assets::Read>,
+        query: &Query,
+        plan: &Plan,
+        freshness: Freshness,
+        on: &mut impl FnMut(Step),
+    ) -> Result<AssetScan, Unavailable> {
+        let structures = query.structures.then(|| snapshot.structure_systems());
+        let held_buys: BTreeSet<i32> = (plan.books.iter())
+            .filter(|(_, side)| *side == Side::Buy)
+            .map(|(region, _)| *region)
+            .collect();
+        let sources = &plan.ends.sources;
+        let regions = self.asset_regions(&read, sources, structures.as_ref(), &held_buys);
+        if !regions.is_empty() {
+            let wanted: Vec<(i32, Side)> =
+                regions.iter().map(|&region| (region, Side::Buy)).collect();
+            let watch = Watch::new(wanted.len());
+            let fetch = scan(&self.client, &wanted, freshness, &watch, |progress| {
+                on(Step::Scan(progress));
+            });
+            let extra = watch.run(fetch).await?;
+            snapshot.add(&extra, query.structures, &self.statics);
+            books.extend(extra);
+            books.sort_by_key(|book| (book.region, book.side));
+            said.regions = regions.len();
+        }
+        self.put_assets(snapshot, read, sources, structures.as_ref(), &mut said);
+        on(Step::Assets(said.clone()));
+        Ok(said)
     }
 
     /// Puts the listed contracts whose items are known into `snapshot`, after asking for the
@@ -530,6 +613,10 @@ impl Engine {
             depth: PAIRS,
             min_profit: 0.0,
             min_roi: f64::NEG_INFINITY,
+            // The items of interest measure the market, whatever sources a search uses, and its
+            // orders are downloaded in any case (ADR 0037).
+            market: true,
+            assets: false,
             ..*params
         };
         let covered = fetched_in_full(&loaded.books);
@@ -876,6 +963,7 @@ impl Engine {
             contracts: None,
             wanted: None,
             found: Finds::default(),
+            assets: None,
         };
         let mut problems = Vec::new();
         for (type_id, book) in &listings {
@@ -961,7 +1049,8 @@ impl Engine {
     }
 
     /// The listings a re-check of `deal` fetches: its items where they are bought and where they
-    /// are sold, and the sell orders there when a bid filter compares with them.
+    /// are sold, the sell orders there when a bid filter compares with them, and the buy orders
+    /// where a character's assets are, which value them (ADR 0037).
     pub fn listings(&self, deal: &Deal, params: &Params) -> BTreeSet<(i32, Side, i32)> {
         let region = |system| Some(self.graph.region(self.graph.number(system)?));
         let mut books = Vec::new();
@@ -978,7 +1067,15 @@ impl Engine {
         // A contract's items sold are re-checked as market goods are. The contract is not: what it
         // gives cannot change, and whether it is still open is not asked here.
         let types = deal.carried_types();
-        types.into_iter().flat_map(of_line).collect()
+        let mut listings: BTreeSet<(i32, Side, i32)> =
+            types.into_iter().flat_map(of_line).collect();
+        let held = deal.assets.iter().flat_map(|assets| &assets.lines);
+        let valued = region(deal.from.system).into_iter().flat_map(|region| {
+            held.clone()
+                .map(move |line| (region, Side::Buy, line.type_id))
+        });
+        listings.extend(valued);
+        listings
     }
 
     /// Fetches the items of `deal` again, replaces their orders in `loaded`, and fills the haul
@@ -1000,13 +1097,21 @@ impl Engine {
             .map(|number| self.graph.region(number))
             .into_iter()
             .collect();
+        // A deal with a character's assets reads that character's assets again (ADR 0037).
+        let character = deal.character();
         let watch = Watch::new(listings.len() + regions.len());
         let fetch = async {
             let books = self.listings_of(listings, Freshness::Revalidate, &watch, on);
             let contracts = listed(&self.client, &regions, Freshness::Revalidate, &watch);
-            tokio::join!(books, contracts)
+            let assets = async {
+                match character {
+                    Some(character) => Some(self.reread_assets(character).await),
+                    None => None,
+                }
+            };
+            tokio::join!(books, contracts, assets)
         };
-        let (fetched, contracts) = watch.run(fetch).await?;
+        let (fetched, contracts, reread) = watch.run(fetch).await?;
 
         let (engine, loaded) = (self.clone(), loaded.clone());
         // Filled under the least return of each unit that the deal was found with, which can be
@@ -1017,10 +1122,13 @@ impl Engine {
             ..*params
         };
         let (from, to) = (deal.from, deal.to);
+        // A deal with a character's assets is filled again for that character, from the assets
+        // just read (ADR 0037).
         let rechecked = blocking(move || {
             let mut problems = Vec::new();
             let mut replaced = false;
             let mut unreplaced = BTreeSet::new();
+            let mut assets_problem = None;
             let mut held = loaded.write().unwrap();
             for (type_id, book) in &fetched {
                 match held.replace(*type_id, book, &engine.statics) {
@@ -1036,10 +1144,32 @@ impl Engine {
                     problems.push(problem);
                 }
             }
+            if let (Some(character), Some(reread)) = (character, reread) {
+                let name = held.snapshot.characters.get(&character).cloned();
+                match reread {
+                    // A re-check that replaced no listing is not taken for one: the row keeps the
+                    // deal it had, so the assets it was found with stay as they were.
+                    Ok(read) if replaced => {
+                        let structures = held.query.structures;
+                        let structures = structures.then(|| held.snapshot.structure_systems());
+                        let sources = held.ends.sources.clone();
+                        let snapshot = &mut held.snapshot;
+                        engine.replace_assets(snapshot, read, &sources, structures.as_ref());
+                    }
+                    Ok(_) => {}
+                    Err(problem) => {
+                        let name = name.unwrap_or_else(|| "the character".to_string());
+                        assets_problem = Some(format!(
+                            "The assets of {name} could not be read again: {problem}"
+                        ));
+                    }
+                }
+            }
             drop(held);
             let held = loaded.read().unwrap();
             let market = engine.market(&held, unix_now());
-            let fill = |params: &Params| between(&market, &held.query, params, from, to);
+            let fill =
+                |params: &Params| between_for(&market, &held.query, params, (from, to), character);
             let deal = fill(&without_minimums(params));
             Rechecked {
                 left_out: left_out(deal.as_ref(), &params, &fill),
@@ -1047,6 +1177,7 @@ impl Engine {
                 problems,
                 replaced,
                 unreplaced,
+                assets_problem,
             }
         })
         .await;
@@ -1304,7 +1435,10 @@ fn drop_orders(book: &mut RegionBook) {
     book.orders = Vec::new();
 }
 
+mod assets;
 mod background;
+
+pub use assets::{AssetScan, CharacterRead, Logins, NO_CHARACTER};
 
 // Native only: tokio's runtime, the local test server, and files.
 #[cfg(all(test, not(target_arch = "wasm32")))]

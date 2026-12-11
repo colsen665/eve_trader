@@ -25,12 +25,13 @@ checked on 2026-12-10 for the callback and for PKCE with no secret, see Conseque
 
 ## Decision
 - The program logs in to EVE's SSO with PKCE. P13-1 asked for the waypoint scope only; since P13-5
-  it asks for that and the two location scopes (below). In the terminal, the browser is sent to
-  the login page and the callback is answered on a loopback port fixed by the registration (plan).
-  The application is registered by the user. Its client ID is kept in a local file, not in the
-  repository (chosen by the user on 2026-12-08): `sso.json` in the program's configuration
-  directory (chosen by the user on 2026-12-09, below), so a build from the published code needs an
-  application of its own.
+  it asks for that and the two location scopes (below), and since P19-2 also for
+  `esi-assets.read_assets.v1`, and keeps with each login the scopes its token names (ADR 0037). In
+  the terminal, the browser is sent to the login page and the callback is answered on a loopback
+  port fixed by the registration (plan). The application is registered by the user. Its client ID
+  is kept in a local file, not in the repository (chosen by the user on 2026-12-08): `sso.json` in
+  the program's configuration directory (chosen by the user on 2026-12-09, below), so a build from
+  the published code needs an application of its own.
 - The refresh token is kept in the data directory, readable by the user alone, and a key or option
   logs out and deletes it (plan). The access token is held in memory only.
 - A key in the list sets the selected deal as one entry: its source station, clearing the other

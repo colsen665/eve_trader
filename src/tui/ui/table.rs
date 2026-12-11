@@ -125,6 +125,9 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, app: &App, results: &Results, 
             Some(State::BelowMinimum) => Style::new().red(),
             // Purple where no other colour says something (ADR 0030).
             _ if !row.deal.lots.is_empty() => Style::new().magenta(),
+            // Cyan for a deal of a character's assets where nothing else colours it, and a
+            // contract's purple wins where it has both (ADR 0037, proposed).
+            _ if row.deal.assets.is_some() => Style::new().cyan(),
             _ => Style::new(),
         };
         // In the favorites, one that a search found gone, and one it did not cover (ADR 0031).

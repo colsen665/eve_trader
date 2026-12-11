@@ -44,6 +44,7 @@ implements, in `docs/decisions/`.
 | [0034](docs/decisions/0034-extra-costs.md) | Extra costs of a haul | user on 2026-12-08 for `--extra-cost` and `--extra-cost-per-jump` on the filters form, in the profit and return but not the budget, over the haul's jumps, the cost column with the extra, and both in a preset; plan for the rest | Accepted |
 | [0035](docs/decisions/0035-minimum-return-per-unit.md) | A minimum return for each unit carried | user on 2026-12-09 for a minimum per unit, `--min-item-roi`, a contract held to it as a whole, the field on the filters form and in a preset, and the form's notes made shorter to fit 80x24 (replaced by forms that scroll, P15-2); after P11-13, for a deal that fails the minimum return filled again under a minimum per unit searched between the two, with or without `--min-item-roi`; the details of P11-13 and P11-14 by the implementing agent's proposals, accepted by the user | Accepted |
 | [0036](docs/decisions/0036-space-menu.md) | A space menu | user on 2026-12-10 for the menu on space, its reach (the bids dialog, the filters form, their fields, opening and storing a preset), the letter tree by concept, regrouped by narrowing domains with Tab back one level, the key popup with no timeout, and Enter applying and searching again; plan for the rest | Accepted |
+| [0037](docs/decisions/0037-assets-and-a-choice-of-sources.md) | Character assets as a source, and a choice of sources | user on 2026-12-11 for assets as a source, a checkbox each for market, contracts and assets with none scanning nothing, assets at the best bid at their station, every character with one a deal, the item hangar and its containers, and *Market* on by default with `--no-market`; plan for the rest | Accepted |
 
 ## To verify against ESI
 
@@ -101,6 +102,15 @@ depends on.
       token's lifetime, a refresh token handed out anew, the route's rate-limit group and cost.
       Seen by the user on 2026-12-11 (P13-4): the `w` log gave `Waypoint set: … (204)` for `G` to a
       character not in game and for `g` to one in game, so the status does not tell them apart.
+- [ ] A character's assets through ESI (0037): `GET /characters/{character_id}/assets/` with the
+      scope `esi-assets.read_assets.v1`, its pages, its cache time, its rate-limit group and token
+      cost, the `location_flag` of the item hangar and of a container's contents, `is_singleton`
+      on stacked items, and the `location_type` and `location_id` of items at a structure.
+      Recalled, not checked. Partly checked by P19-3, by the user on 2026-12-11, one character:
+      the route answered 200 with the scope, one page of 84 records, `Expires` an hour after
+      `Last-Modified`, group `char-asset` `1800/15m`, 2 tokens a 200; item hangar `Hangar`, a
+      container's contents `Unlocked`, ships at a station `Hangar`. Still open: structures,
+      several pages, the cost of a 304
 
 ## To verify in game
 
@@ -191,6 +201,15 @@ These need a person at the client. Each is an assumption the results depend on.
       m³ and the route of 1 jump at 0.9 match. Buying 1 unit cost the order's price with no fee;
       selling 1 unit was booked with the fraction of the price dropped and the tax of level 5 with
       its fraction dropped. The journal shows whole ISK only, and no broker's fee or Safety tax
+- [x] A haul of a character's own assets (0037): that the items the program counts as in the item
+      hangar and its containers are those the game lets the character move into a ship there, and
+      that their sale at the destination matches the deal. Checked by P19-6 in part, 2026-12-11:
+      a deal with items both in containers and loose in the item hangar was shown with costs and
+      a sale that agree (the user, figures checked by the orchestrator); the step of following it
+      in game was accepted by the user without the move, haul and sale reported, so the item
+      itself stays open. Closed as accepted by the user on 2026-12-11, not checked: the move into
+      a ship, the haul and the sale stay **unverified** where they are documented (README, ADR
+      0037).
 
 ## Phases
 
@@ -1531,3 +1550,269 @@ P18-0 comes first: a tracked drive helper, so that drive agents run scenarios as
       selected; Tab in the costs group to Extra per jump, with no `Tab back` there; Tab from a
       dialog over the favorites back to the menu over the favorites, and Esc to a screen identical
       to before Space. Not run: the WASM build in a browser for this key.
+
+### Phase 19: Character assets, and a choice of sources
+
+Chosen by the user on 2026-12-11: the logged-in characters' assets as a source, and a checkbox for
+each of *Market*, *Contracts* and *Assets* next to one another, so that a scan takes any
+combination of them and none scans nothing (0037). Assets are valued at the best bid at their own
+station, every logged-in character's assets are read with one character a deal, the items counted
+are those in the item hangar and in containers there, and *Market* is on by default, a positive
+checkbox, with `--no-market` on the command line. Needs from the user before P19-3: the scope
+`esi-assets.read_assets.v1` added to the application on EVE's developer site, and a new `--login`
+with each character. The space menu's *sources* level (ADR 0036) holds the three checkboxes. Tasks
+follow `docs/orchestration.md`; P19-1 and P19-2 can run side by side. The design, with what each
+task built, is in ADR 0037; the entries below hold what was chosen, reviewed, driven and measured.
+
+- [x] P19-1 *Market* as a source, and a scan with no source (0037, 0033, 0036)
+      Depends on: none. Drive model: Haiku/medium (a field on an existing form).
+      Areas: the CLI, options, saved settings, presets, the form (*Market* just before
+      *Contracts*), the space menu (`m` in *sources*), the engine, the search, `--report`, the WASM
+      form's field list, `README.md`, ADR 0037. Model: Sonnet/high.
+      Acceptance: tests of the default, the place before *Contracts* on the form and in *sources*,
+      toggling, storage in settings and presets, and reading as on without it; `--no-market` in
+      `--help` and the README before `--contracts`; Market off with Contracts on finds contract
+      deals with no market line; Market off on the form searches in memory with no request; with
+      no source a scan and `--report` send no request and say so; Quick CI; the WASM build with
+      `trunk`.
+      Marks: full CI. Decision: none (0037); its wording and the exit status of `--report` with
+      no source go into it.
+      Done 2026-12-11, as ADR 0037 (*Implemented in P19-1*) records. Chosen by the user on
+      2026-12-11: the stored `"market": false` (not at all when on) over the agent's first
+      `no-market` key; a preset without it marked as ADR 0033 marks a missing field, keeping the
+      form's value (correction to the plan's "reads as on", which holds for the settings file
+      only); the no-source refusal of `i` and `r` on a favorite not in memory; the results
+      header's ", without the market", `--report` leaving out the column header of a deal with no
+      market lines, and a warning that `--scan-stats` does not apply `--no-market`. Market off
+      builds no sell offers; buy orders, bids, the bound and contracts are unchanged.
+      Reviews: a correctness review (Sonnet/high) in place of `/code-review low` found one
+      important fault, observed with a throwaway test: a scan with Market off rescored the items
+      of interest from no sell offers and wiped every stored pair it covered (3 to 0); fixed by
+      scoring them with the sell orders whatever the checkbox says, with a test; and an in-memory
+      search could fetch the ask books a bid filter needs with no source on, fixed. The simplify
+      review's test duplicates removed. Full CI on the integrated tree: 1170 passed, 1 ignored,
+      the two examples 4 each, clippy, fmt and wasm clean. Driven by a drive agent
+      (Haiku/medium) on `adcf9c6`, judged by the orchestrator from its captures, with the drive
+      line's `f` left out since the form is open at start (correction to the drive line) and,
+      after a first run without it, `--cargo 60k` added: at 80x24 and 120x40 the form differs
+      from `b8166e7`'s only by *Market*'s row (`[x] yes`, before *Contracts*) and the scroll
+      ("↓ 2 more" at 80x24); after a search (5 deals of 65 pairs), `Space f s m`, space, Enter
+      gave ", without the market", "0 deals of 0 pairs" and the no-source status; `i` was
+      refused with the no-source message; the log showed no request after the search;
+      `settings.json` held `"market": false`; `--report --no-market` printed the error, nothing
+      on standard output, exit 1. WASM build of `adcf9c6` served on 127.0.0.1: the user saw
+      *Market* on just before *Contracts*, toggled by space (the first serving lacked
+      `static_data.json`, which is not tracked and was copied in). Unverified: none beyond the
+      live scans, which the drives do not make.
+- [x] P19-2 The assets scope and a reader of a character's assets (0037, 0032)
+      Depends on: none. Drive model: Haiku/medium (the command line only).
+      Areas: `src/sso.rs`, new `src/esi/assets.rs`, new `src/market/assets.rs`,
+      `src/esi/test_server.rs`, new `examples/count_assets.rs`, `README.md` (*Login*,
+      *Unverified*), ADR 0037. Model: Opus/high.
+      Acceptance: tests against local stand-ins for the SSO and ESI of the four scopes in the
+      authorize URL, a login without the scope reported with the `--login` that grants it, every
+      page read and a failed page said, the item hangar and its containers kept and everything
+      else left out each with its reason, a structure's ID kept, loops and deep chains left out,
+      the answer's size bounded; Quick CI. The example is for the user to run in P19-3.
+      Marks: full CI, security review (an authorized route and untrusted answers that name
+      locations). Decision: may need one, 0037 updated.
+      No request goes to the real SSO or ESI in tests. The example sends requests to the live ESI,
+      so it is not run by an agent.
+      Done 2026-12-11, as ADR 0037 (*The scope and the reader*) records. One wording of what
+      grants the scope serves `--list`, `--login` and `SsoError::LacksScope` (`sso::GRANTS_SCOPE`);
+      the `scp` claim goes through one filter that drops control, bidi and non-ASCII text. Chosen
+      by the user on 2026-12-11: asset answers in memory only, never in the cache directory.
+      `examples/count_assets.rs` has no `--base-url`. Correction to the task text: other ESI
+      answers have no byte bound, so the bound is the 100-page cap. Reviews: a correctness review
+      (Sonnet/high) in place of `/code-review low`, whose two runs returned no text here, found no
+      defect; the security review (Fable/high, executed probes) found no high, one medium (cached
+      asset pages mode 644, closed by memory only), five low (IDs in the example's errors, item
+      IDs in parse errors, `--base-url` sending tokens to any host, one bad `scopes` value failing
+      the whole file and a following `--login` losing the other characters, observed) and three
+      info findings, all fixed; the simplify review's four changes made. Full CI on the
+      integrated tree: 1157 passed, 1 ignored, the two examples 4 each, clippy, fmt and wasm
+      clean. Driven by a drive agent (Haiku/medium) on `bf46daa`, judged by the orchestrator from
+      its captures: no `sso.json`, `--login` exits 1 listing the four scopes and writes nothing;
+      with a made-up client ID the URL's scope holds the four and the login listens on
+      `127.0.0.1` and `[::1]` only, nothing written (the login left waiting was ended by PID); a
+      saved login without scopes is marked by `--list`. Unverified until P19-3: the route, its
+      fields and flags, the `scp` claim, structure locations (a reviewer recalled `location_type`
+      `other` for them, which the resolver would leave out), the pages, cache time and rate-limit
+      group.
+- [x] P19-3 A character's assets measured against ESI (0037)
+      Depends on: P19-2. Drive model: none. Areas: `TODO.md`. Model: n/a.
+      Acceptance: the counts `examples/count_assets.rs` printed, recorded under *To verify
+      against ESI* and in ADR 0037; contradictions with ADR 0037 or P19-2's rules corrected, and
+      P19-4's text changed before it starts. Drive: none; the task is the user's run.
+      Marks: user-run, the scope added to the application on EVE's developer site, `--login` with
+      each character again, and `cargo run --release --example count_assets` with at least one
+      character that has items in a station's item hangar, in a container there, and in a ship.
+      Decision: may need one, 0037 updated.
+      On 2026-12-11 the user reported the application's scopes on EVE's developer site as
+      `esi-location.read_location.v1`, `esi-assets.read_assets.v1`, `esi-ui.write_waypoint.v1`
+      and `esi-location.read_online.v1`, the four P19-2's login asks for.
+      Done 2026-12-11, user-run with the release build of `32d4b91`. EVE's login page first
+      seemed to omit the assets permission; that login did not complete (`login.json` was still
+      of 2026-12-10). A second `--login` showed four permissions and completed; `--list` then
+      showed Havanice Day without the "without the scope" note, so the token's `scp` claim named
+      the scope (observed). `--list` after it showed one character where it had shown two (Master
+      jacob gone); whether the user removed it or the login dropped it was not established. The
+      counts for Havanice Day, the correction (ships at a station flagged `Hangar`, not
+      `ShipHangar`) and what was not seen are in ADR 0037 (*Context*). Nothing contradicts P19-2's
+      rules or P19-4's text; the structure assets, deliveries, asset safety, several pages and a
+      second character stay unverified for P19-4 and P19-6.
+- [x] P19-4 Assets in the search and in `--report` (0037, 0013, 0012, 0011, 0019, 0030)
+      Depends on: P19-1, P19-3. Drive model: Haiku/medium (the command line only).
+      Areas: the CLI (`--assets`), options, saved settings, presets, the engine, `src/market/`,
+      `src/deals/` (fill, bound, a deal's character, merging), `src/report.rs`, `README.md`, ADR
+      0037. Model: Opus/high.
+      Acceptance: tests of an asset's cost (the best usable bid at its station after the tax, 0
+      with none), its units as asks ranked with the sell orders and limited to the character's
+      quantity, no count against `--budget` and a count in the cost, the return,
+      `--min-item-roi` and the collateral, a deal for each character with assets at the source
+      and none carrying two characters' assets, structures only with `--structures` and an order
+      there, a character lacking the scope skipped with a warning, the bound and pruning random
+      test of ADR 0030 extended to assets, `--assets` in `--help` and the README, *Assets* only,
+      *Market* only and all three over the local test server, `--report` listing asset lines;
+      Quick CI.
+      Marks: full CI. Decision: may need one, 0037 updated.
+      Deals with real assets are seen only in P19-6, since a drive cannot reach ESI.
+      Done 2026-12-11, as ADR 0037 (*Assets in the search and the report*) records. `--assets`
+      sits after `--contract-scan-count` in `--help`, the README and `Field::ALL` (correction to
+      the plan's "after `--contracts`"). A scan with assets reads every character whose login
+      holds the scope through one `sso::SavedLogins` shared with the waypoints. The presets and
+      the form row moved to P19-5 (chosen by the orchestrator on the agent's question), since
+      presets hold exactly the form's fields. Chosen by the user on 2026-12-11: separate rows,
+      the extra buy books, the wording, and exit 0 without a login ("no character is logged in.
+      eve_trader --login logs one in, with the scope that reads its assets; the scan goes on
+      without assets"). The no-source rule names all three sources. Reviews: a correctness
+      review (Sonnet/high) found no important defect and three nits (the fill that a paid sell
+      order ended, observed; the re-check's valuing bids; the lone-bid rule in the value), all
+      fixed with tests; the simplify review's changes made, among them skipping characters that
+      cannot earn (`held_pays`: a pair's fill is skipped where its assets cannot earn in the
+      pair's system) and keeping the existing `Held` name. The random bound and pruning test runs
+      with assets in 70% of rounds: every bound held (the counts are in the ADR). Full CI on the
+      integrated tree: 1193 passed, 1 ignored, the two examples 4 each, clippy, fmt and wasm
+      clean. Driven by a drive agent (Haiku/medium) on `7ea963f`, judged by the orchestrator from
+      its captures: no login, `--report --assets` warns and its standard output equals the run
+      without `--assets`, exit 0; two made-up characters with `--assets --no-market`, each failed
+      refresh named, "read for 0 of 2 characters", no deal, exit 0, `login.json` unchanged by
+      hash; a login without the scope skipped with the `--login` hint; without `--assets` the
+      output equals that of `eb84d3d`. Unverified: every deal with real assets (P19-6), assets
+      at structures, several pages, and that an asset's best bid is what it would fetch there.
+      User-run on 2026-12-11 with the release build of `9bdbb21`: `--report --assets --cargo 60k
+      --from "The Forge" --to Domain`, one character, Havanice Day. Observed: its assets read for
+      2 tokens, 19 units at 2 places in The Forge and 631 elsewhere, The Forge's buy orders
+      fetched to value them; the best deal was Havanice Day's (Jita 4-4 to Amarr VIII (Oris)),
+      66.2M against 63.5M for the same pair without assets, listed next; the assets' 34 m3 took
+      the place of 34 units of Photonic Metamaterials, the hold full at 60,000 m3. One line
+      checked by the orchestrator: Ocular Filter - Standard, 17,820,000 less 3.75% = 17,151,750,
+      less its cost at the source 16,187,500 = 964,250, shown as 964k; that cost is a Jita bid of
+      17.5M less 7.5% (inferred from the figure, the bid not looked up). Two report faults, to
+      P19-5 by the user's choice: "the buy orders of 1 more regions", and the held column
+      repeating the units column.
+- [x] P19-5 Assets in the view (0037, 0036, 0023, 0021)
+      Depends on: P19-4. Drive model: Sonnet/medium with observations (new lines in the details
+      and the scan screen).
+      Areas: the form, presets (moved from P19-4), the space menu (`a` in *sources*), the row's
+      mark, the details, the scan screen, the order window, a re-check reading the assets again
+      (`src/deals/change.rs`, `src/tui/session.rs`), the help, the legend and the footer,
+      `README.md`, ADR 0037. Model: Sonnet/high.
+      Acceptance: tests of *Assets*' place just after *Contracts* on the form and in *sources*,
+      its default off, its keeping in presets with ADR 0033's mark, its absence from the WASM
+      form; the mark in the flags column at 80 columns with every other letter; the details
+      naming the character and each asset's units, cost at the source and sale; the scan screen
+      and the log saying how many characters' assets were read and which failed; `e` and `c`
+      leaving assets out and saying so, a deal of only assets opening no window; `r` reporting
+      assets gone or fewer as for a contract's items; the legend, help and footer; Quick CI; the
+      WASM build with `trunk`.
+      Marks: full CI. Decision: may need one, 0037 updated (the mark and the row's colour).
+      Also, from the user's run under P19-4: the plural in "the buy orders of 1 more regions",
+      and `--report`'s asset table showing *held* only where it differs from *units*.
+      Done 2026-12-11, as ADR 0037 (*Assets in the view*) records. Chosen by the user on
+      2026-12-11: the mark `A` after the flag letters, the row cyan where nothing else colours
+      it, the legend "A: carries a character's assets, which are not bought. The mark is no
+      warning." (reworded from the agent's), and the details and report layouts (units as
+      "3 of 1,200", no *held* column). One noun-agreement helper in `src/format.rs`; "1 more
+      region", "1 item", "1 request" now agree. Exact-text tests with counts of 0, 1 and several
+      for the asset lines (the profile's rule of 2026-12-11).
+      Reviews: the correctness review (Sonnet/high) found one important fault, inferred from
+      the code: a partial re-read replaced the holdings and reported the missing types as no
+      longer carried; fixed, with a test of page 2 of 3 failing; and two nits, fixed. The
+      orchestrator read the asserted sentences and found the legend's "are no warning". The
+      simplify review's changes made. Full CI on the integrated tree: 1227 passed, 1 ignored,
+      the two examples 4 each, clippy, fmt and wasm clean. Driven by a drive agent
+      (Sonnet/medium, with observations) on `f124719`, judged by the orchestrator from its
+      captures, with the drive lines corrected (the form is open at start; `--cargo` needed;
+      `?` only after a search): the form differs from `5e31a0a`'s only by *Assets* and the
+      scroll; with no login, ", with assets", the warning, and the same 5 deals; with two made-up
+      characters, both failed refreshes in the warnings and the log, "read for 0 of 2
+      characters", the scan going on; the help's new rows are the legend, `a assets`, and `e`
+      and `r`, none over 80 columns. Not drivable: the scan screen's own *Assets* step, which a
+      scan from the cache passes too fast (covered by a UI test). WASM build of `f124719`
+      served on 127.0.0.1: the user saw no *Assets* row and no `a` in the sources level.
+      Observed in the drives and older than this task: the one-field dialog drawn over the
+      list, and log lines repeated after a second scan. Unverified: real assets on screen
+      (P19-6), ESI's cache at a re-check. Both accepted by the user on 2026-12-11 without a
+      check, and still marked unverified in the README and ADR 0037.
+- [x] P19-7 An asset's value without the bid filters (0037, 0020)
+      Depends on: P19-5. Drive model: none.
+      Chosen by the user on 2026-12-11, after the view of P19-6 valued every asset at 0: an asset
+      costs the best bid at its own station that the flag toggle shows there (NPCs' only when let
+      in, no lone bid, no flagged one, none at a structure), after the sales tax there, and 0 with
+      none, but the bid filters of ADR 0020 (`--skip-bids`, `--min-bids`, `--min-bid-volume`,
+      `--max-spread`, `--min-imbalance`) no longer apply to it. They guard against a bid that
+      leaves while the cargo travels; a sale at the source is the alternative now.
+      Areas: `src/deals/search.rs` (`held_value`), its tests, `README.md` (the valuing paragraph),
+      ADR 0037 (*Valuing*, with the correction). Model: Sonnet/medium.
+      Acceptance: tests that an asset at a station with 3 bids keeps the best bid's value after
+      tax with `--skip-bids 2`, with `--min-bids 5`, and with a spread or imbalance threshold it
+      fails; that the lone bid and a flagged bid still give 0; that the deal's cost and ROI use
+      that value (exact figures); that a re-check (`r`) values the same way; the Quick CI row.
+      Drive: none; no drive can read a character's assets (no login), and the change has no new
+      text. Checked by the user in P19-6.
+      Marks: none. Decision: none (ADR 0037 updated).
+      Done 2026-12-11. `held_value` values with no bid filter; the flag toggle's rules, the NPC
+      rule and the tax stay. Three tests replace the old one: 3 bids at 30, 29 and 28 give
+      27.0 (30 less 10% tax) under `skip: 2`, `min_bids: 5`, and a spread and imbalance limit;
+      a lone bid gives 0 and a flagged best bid is passed over for the next (10.8); a deal costs
+      108 for a profit of 72 under `skip: 1`. All three failed with the old line restored (run
+      by the agent). A re-check values the same way through the same index (inferred from the
+      code, no test of its own). `--help`, the README and ADR 0037 say the bid filters do not
+      touch an asset's value, with the correction. Reviewed by the orchestrator (one line of
+      code; `--help` within 80 columns, run). Full CI on the integrated tree: 1229 passed, 1
+      ignored, the examples 4 each, clippy, fmt and wasm clean. Not yet seen live: nonzero costs
+      in the user's view (P19-6).
+- [x] P19-6 Assets in game (0037)
+      Depends on: P19-5. Drive model: none. Areas: `TODO.md`. Model: n/a.
+      Acceptance: what was seen, recorded here and under *To verify in game*.
+      Drive: none; the task is the user's run in game, as its marks say.
+      Marks: exit; user-run, a scan with *Assets* on and two characters, one asset deal followed
+      in game (the items moved from the hangar and a container into the ship, sold at the
+      destination, against the details), and a scan with each combination of the three sources.
+      Decision: none.
+      Partly, 2026-12-11, user-run on a release build of `179428d`, from the `w` log: with six
+      characters logged in, "Assets: read for 6 of 6 characters, 1,272,761 units at 113 places at
+      the sources, 351,707 units elsewhere, 2 units at structures left out", no warnings. Then
+      a view of assets only, `any` to `any` with `--no-market`, bid filters `--skip-bids 2` and at
+      least 5 bids near the best: shown as expected (the user). Observed by the orchestrator in
+      the capture: each of the 10 deals costs exactly its extras (7M plus 2M a jump), and every
+      asset row's cost at the source is 0.00, so returns reach 3,817%. Inferred from
+      `held_value`, not tested: the bid filters left no bid at the sources. Taken to P19-7.
+      On the release build of `94e78bb` (P19-7), same filters: the deal Heorah VI - Moon 14 to
+      Jita IV - Moon 4, Saulc Neslo's assets only, which holds items both in containers and loose
+      in the item hangar (the user), cost 17.0M, the sum of its assets' costs at the source;
+      most rows have a cost, 0.00 where no bid is shown (as `Republic Fleet Phased Plasma L`),
+      and `Navy Cap Booster 400`, 14 units, 20.29, a bid of about 1.6 ISK a unit (inferred from
+      the figure). The figures agree (checked by the orchestrator): profit 279M = 306M less
+      17.0M less about 3.4% tax at Jita, and per row, as 55.6M less 2.44M less tax = 51.2M.
+      Step 3, the deal followed in game, accepted by the user on 2026-12-11 on the view above;
+      moving the items into a ship, the haul and the sale were not reported, so whether they
+      match the details stays unverified. Step 4, all three sources on: a deal Podion VIII -
+      Moon 15 to Jita IV - Moon 4, 31 jumps, flags `NCA`, with market goods, Saulc Neslo's
+      assets (2 Navy Cap Booster 800 at a cost of 0.02, the best bid there after tax) and one
+      contract, in that order in the details, the hold full at 845,000.0 m3; profit 321M from a
+      sale of 3.02B and a cost of 2.60B, which agrees within rounding with about 3.4% tax at Jita
+      (checked by the orchestrator). Assets only was seen in step 2. The other five
+      combinations, and none, accepted by the user on 2026-12-11 without being reported; they
+      rest on the tests and drives of P19-1 and P19-4. Closed 2026-12-11.

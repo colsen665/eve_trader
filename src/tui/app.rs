@@ -8,7 +8,7 @@ use super::order;
 use super::row::{self, Answer, Results, Row};
 use super::waypoint::{self, Dialog, Jumps, Known, Said, Stop};
 use crate::deals::SortKey;
-use crate::engine::Step;
+use crate::engine::{AssetScan, Step};
 use crate::favorites::{Favorite, Favorites, Finding, Kept, Marked};
 use crate::market::fetch::Progress;
 use crate::market::outage::Unavailable;
@@ -152,6 +152,8 @@ pub struct Scan {
     pub again: Vec<Progress>,
     /// Contracts whose items were asked for, and how many are (ADR 0030).
     pub contracts: Option<(usize, usize)>,
+    /// What was read of the characters' assets, once it is (ADR 0037).
+    pub assets: Option<AssetScan>,
     pub step: Option<Step>,
 }
 
@@ -166,6 +168,7 @@ impl Scan {
             Step::Scan(Progress::Fetching { done, total }) => self.pages = (*done, *total),
             Step::Scan(again @ Progress::Again { .. }) => self.again.push(again.clone()),
             Step::Contracts { done, total } => self.contracts = Some((*done, *total)),
+            Step::Assets(assets) => self.assets = Some(assets.clone()),
             Step::Averages | Step::Grouping => {}
         }
         self.step = Some(step);
@@ -1258,13 +1261,15 @@ impl App {
             .selected_favorite()
             .is_some_and(|favorite| favorite.gone);
         let refusal = match self.selected_row() {
-            None => Some("There is no deal to order"),
-            Some(_) if gone => {
-                Some("Not exported: the last search found it gone, and its figures are from before")
-            }
-            Some(row) if !row.has_deal() => {
-                Some("No deal between these two stations is in memory. r fetches what it lacks")
-            }
+            None => Some("There is no deal to order".to_string()),
+            Some(_) if gone => Some(
+                "Not exported: the last search found it gone, and its figures are from before"
+                    .to_string(),
+            ),
+            Some(row) if !row.has_deal() => Some(
+                "No deal between these two stations is in memory. r fetches what it lacks"
+                    .to_string(),
+            ),
             Some(row) => order::refusal(row),
         };
         match refusal {

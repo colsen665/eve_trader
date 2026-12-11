@@ -101,6 +101,52 @@ async fn contracts_are_off_unless_asked_for() {
 }
 
 #[tokio::test]
+async fn with_the_market_off_the_contracts_are_the_only_source_and_no_deal_has_a_market_line() {
+    let market = TestMarket::start().await;
+    contracts(&market, 2);
+    let dir = scratch_dir("engine_contracts_no_market");
+    let engine = engine_on(&market, &dir, 0);
+    let loaded = scan(&engine, &with_contracts(), f64::INFINITY).await;
+    // The market alone has a deal with a line and the contracts' deal too, as before.
+    let both = engine.search(&loaded, &params(), TAKEN).deals;
+    assert!(both.iter().any(|deal| !deal.lines.is_empty()), "{both:?}");
+    let none = scan(&engine, &Query::default(), f64::INFINITY).await;
+    let before = market.server.requests().len();
+    let off = Params {
+        market: false,
+        ..params()
+    };
+    let found = engine.search(&loaded, &off, TAKEN);
+    assert!(!found.deals.is_empty(), "the contracts still give deals");
+    for deal in &found.deals {
+        assert!(deal.lines.is_empty(), "a market line in {deal:?}");
+        assert_eq!(lot_ids(deal), [1, 2]);
+    }
+    assert_eq!(market.server.requests().len(), before, "searched in memory");
+    // The report heads no table of market goods where a deal has none, and lists the contracts.
+    let options = crate::options::Options {
+        query: loaded.query.clone(),
+        params: off,
+    };
+    let names = engine.names.lock().unwrap();
+    let text = crate::report::Report {
+        found: &found,
+        options: &options,
+        books: &loaded.books,
+        statics: &engine.statics,
+        graph: &engine.graph,
+        names: &names,
+        now: TAKEN,
+    }
+    .text();
+    assert!(!text.contains("buy up to"), "{text}");
+    assert!(text.contains("Contract 1 for"), "{text}");
+    drop(names);
+    // Without contracts too, no source is on and nothing is found.
+    assert!(engine.search(&none, &off, TAKEN).deals.is_empty());
+}
+
+#[tokio::test]
 async fn a_scan_asks_for_the_newest_up_to_the_cap_and_the_next_scan_for_the_next() {
     let market = TestMarket::start().await;
     contracts(&market, 5);
@@ -529,4 +575,29 @@ async fn the_count_is_per_query_and_the_default_asks_for_up_to_500() {
     assert_eq!(items_asked(&market, 0), [5]);
     let said = loaded.contracts.unwrap();
     assert_eq!((said.asked, said.waiting), (1, 4));
+}
+
+#[tokio::test]
+async fn a_scan_with_the_market_off_scores_the_items_of_interest_as_with_it_on() {
+    let market = TestMarket::start().await;
+    contracts(&market, 2);
+    let on = params();
+    let off = Params {
+        market: false,
+        ..on
+    };
+    let engine = engine_on(&market, &scratch_dir("engine_interest_on"), 0);
+    let loaded = scan(&engine, &with_contracts(), f64::INFINITY).await;
+    engine.rescore(&loaded, &on, TAKEN);
+    let kept = engine.interest_types(1000.0);
+    assert!(!kept.is_empty(), "the market has an item that pays");
+    // Another scan of the same books, scored with the market off, leaves them as they were.
+    let (said, problem) = engine.rescore(&loaded, &off, TAKEN);
+    assert!(!problem, "{said}");
+    assert_eq!(engine.interest_types(1000.0), kept, "{said}");
+    // And so does a first scan with it off.
+    let fresh = engine_on(&market, &scratch_dir("engine_interest_off"), 0);
+    let loaded = scan(&fresh, &with_contracts(), f64::INFINITY).await;
+    fresh.rescore(&loaded, &off, TAKEN);
+    assert_eq!(fresh.interest_types(1000.0), kept);
 }

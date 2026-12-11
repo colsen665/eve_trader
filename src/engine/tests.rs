@@ -25,6 +25,8 @@ fn params() -> Params {
         hide_flagged: false,
         bids: BidFilter::default(),
         include_npc: false,
+        market: true,
+        assets: false,
     }
 }
 
@@ -2241,6 +2243,7 @@ async fn a_search_answers_for_the_pairs_it_covers() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+mod assets;
 mod background;
 mod contracts;
 

@@ -2,8 +2,8 @@
 
 use crate::deals::flags::LEGEND;
 use crate::deals::search::Found;
-use crate::deals::{Deal, Line, Lot, LotItem};
-use crate::format::{age, format_number, printable, short};
+use crate::deals::{Assets, Deal, Line, Lot, LotItem};
+use crate::format::{age, format_number, plural, printable, short};
 use crate::graph::Graph;
 use crate::market::snapshot::RegionBook;
 use crate::names::StationNames;
@@ -150,11 +150,14 @@ impl Report<'_> {
             .max()
             .unwrap_or(0)
             .max(4);
-        let _ = writeln!(
-            text,
-            "   {:>11}  {:<width$} {:>14} {:>14} {:>8} {:>9}  flags",
-            "units", "item", "buy up to", "sell down to", "profit", "m3"
-        );
+        // A deal of contracts alone, as with the market off (ADR 0037), has no market goods to head.
+        if !deal.lines.is_empty() {
+            let _ = writeln!(
+                text,
+                "   {:>11}  {:<width$} {:>14} {:>14} {:>8} {:>9}  flags",
+                "units", "item", "buy up to", "sell down to", "profit", "m3"
+            );
+        }
         for line in deal.lines.iter().take(ITEMS) {
             self.line(text, line, width);
         }
@@ -163,10 +166,13 @@ impl Report<'_> {
             let profit: f64 = rest.iter().map(|line| line.profit).sum();
             let _ = writeln!(
                 text,
-                "   and {} more items with a profit of {}",
-                rest.len(),
+                "   and {} with a profit of {}",
+                plural(rest.len(), "more item"),
                 short(profit)
             );
+        }
+        if let Some(assets) = &deal.assets {
+            self.assets(text, assets);
         }
         // A deal filled again under a least return has its contracts held to it too.
         let least = self.options.params.min_item_roi > 0.0 || deal.min_item_roi > 0.0;
@@ -235,6 +241,60 @@ impl Report<'_> {
         }
     }
 
+    /// A character's assets carried (ADR 0037): whose they are, what they count as costing, and
+    /// each type with the units carried, followed by `of` and the units held at the source where
+    /// those are more, the cost of a unit there, the price to sell down to, the profit and the
+    /// volume, the first [`ITEMS`] of them.
+    fn assets(&self, text: &mut String, assets: &Assets) {
+        let _ = writeln!(
+            text,
+            "   Assets of {}, from their hangar at the source: cost {} at the best bid there after \
+             tax, not paid",
+            printable(&assets.name),
+            short(assets.cost())
+        );
+        let shown = assets.lines.iter().take(ITEMS);
+        let width = shown
+            .clone()
+            .map(|line| self.item_name(line.type_id).chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(4);
+        let units: Vec<String> = shown
+            .clone()
+            .map(|line| asset_units(line.units, line.held))
+            .collect();
+        let wide = units.iter().map(|units| units.chars().count()).max();
+        let wide = wide.unwrap_or(0).max(11);
+        let _ = writeln!(
+            text,
+            "   {:>wide$}  {:<width$} {:>14} {:>14} {:>8} {:>9}  flags",
+            "units", "item", "cost at source", "sell down to", "profit", "m3"
+        );
+        for (line, units) in shown.zip(&units) {
+            let _ = writeln!(
+                text,
+                "   {units:>wide$}  {:<width$} {:>14} {:>14} {:>8} {:>9}  {}",
+                self.item_name(line.type_id),
+                format_number(line.value, 2),
+                format_number(line.lowest_bid, 2),
+                short(line.profit),
+                format_number(line.volume, 1),
+                line.flags.letters()
+            );
+        }
+        let rest = &assets.lines[assets.lines.len().min(ITEMS)..];
+        if !rest.is_empty() {
+            let profit: f64 = rest.iter().map(|line| line.profit).sum();
+            let _ = writeln!(
+                text,
+                "   and {} with a profit of {}",
+                plural(rest.len(), "more asset"),
+                short(profit)
+            );
+        }
+    }
+
     /// Never cut: two thousand names are the same as another in their first 40 letters.
     fn item_name(&self, type_id: i32) -> String {
         self.statics
@@ -264,6 +324,16 @@ impl Report<'_> {
             .graph
             .route(from, to, self.options.query.route_security)?;
         self.graph.lowest_security(&route)
+    }
+}
+
+/// The units of an asset line: those carried, and where the character holds more of the type at
+/// the source, `of` and the units held. So the held units show only where they differ.
+pub(crate) fn asset_units(units: u64, held: u64) -> String {
+    let carried = format_number(units as f64, 0);
+    match held == units {
+        true => carried,
+        false => format!("{carried} of {}", format_number(held as f64, 0)),
     }
 }
 

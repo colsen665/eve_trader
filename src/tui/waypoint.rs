@@ -186,7 +186,6 @@ pub(super) use native::{Login, Run, Seen};
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::{Dialog, Known, Pilot, Said, Stop, cut, jumps, may_have_acted, route_text, shown};
-    use crate::Paths;
     use crate::esi::{EsiClient, EsiError};
     use crate::graph::Graph;
     use crate::rt::{self, Task};
@@ -295,9 +294,10 @@ mod native {
 
     /// Where the logins for the waypoints come from.
     pub(in crate::tui) enum Login {
-        /// The saved logins in these directories, read each time the dialog opens. A character
-        /// whose login is read again as it was keeps the login in use, and its access token.
-        Files(Paths),
+        /// The saved logins, read each time the dialog opens. A character whose login is read again
+        /// as it was keeps the login in use, and its access token. Shared with the scans that read
+        /// assets (ADR 0037).
+        Files(Arc<sso::SavedLogins>),
         /// These logins, in this order. Tests give theirs so.
         #[cfg_attr(not(test), allow(dead_code))]
         Open(Vec<Login1>),
@@ -316,8 +316,6 @@ mod native {
     #[derive(Default)]
     pub(in crate::tui) struct Run {
         login: Option<Login>,
-        /// The logins read last from the files, kept for their access tokens.
-        kept: Vec<Login1>,
         dialog: Option<Open>,
         /// How many dialogs were opened, which numbers them so that what a closed one's checks
         /// report is ignored.
@@ -379,10 +377,7 @@ mod native {
             match &self.login {
                 None => Err(SsoError::NotLoggedIn),
                 Some(Login::Open(logins)) => Ok(logins.clone()),
-                Some(Login::Files(paths)) => {
-                    self.kept = sso::open(paths, &self.kept)?;
-                    Ok(self.kept.clone())
-                }
+                Some(Login::Files(saved)) => saved.open(),
             }
         }
 
@@ -935,6 +930,7 @@ mod tests {
                 Saved {
                     refresh_token: "refresh-1".to_string(),
                     character: None,
+                    scopes: None,
                 },
                 crate::sso::client(false),
             );
@@ -1163,9 +1159,11 @@ mod tests {
                 id,
                 name: name.to_string(),
             }),
+            scopes: None,
         };
         store.save(&pilot(1, "First"), None).unwrap();
-        let mut run = Run::with_login(Login::Files(paths.clone()));
+        let saved = std::sync::Arc::new(crate::sso::SavedLogins::new(paths.clone()));
+        let mut run = Run::with_login(Login::Files(saved));
         let first = run.logins().unwrap();
         assert_eq!(first.len(), 1);
         store.save(&pilot(2, "Second"), None).unwrap();

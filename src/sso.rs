@@ -1,6 +1,7 @@
 //! The login to EVE's SSO (ADR 0032): OAuth 2.0's authorization code flow with PKCE, for a program
-//! that keeps no secret, and the scopes that set waypoints and read a character's location and
-//! whether it is in game. Several characters can be logged in at once ([`Logins`]).
+//! that keeps no secret, and the scopes that set waypoints, read a character's location and
+//! whether it is in game, and read its assets (ADR 0037). Several characters can be logged in at
+//! once ([`Logins`]).
 //!
 //! What is here builds for the page too: the settings file's form, PKCE, the authorize address,
 //! the callback's check, the token requests, and a [`Session`] that hands out a current access
@@ -25,8 +26,8 @@ use std::time::Duration;
 mod native;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    Event, Listener, TokenFile, finish_refreshes, list, load_config, login, login_with, logout,
-    open,
+    Event, Listener, SavedLogins, TokenFile, finish_refreshes, list, load_config, login,
+    login_with, logout, open,
 };
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
@@ -35,14 +36,21 @@ mod tests;
 pub const AUTHORIZE_URL: &str = "https://login.eveonline.com/v2/oauth/authorize/";
 /// Where a code or a refresh token is exchanged for tokens. Recalled, not checked.
 pub const TOKEN_URL: &str = "https://login.eveonline.com/v2/oauth/token";
-/// The scopes asked for: setting the autopilot's waypoints, and reading the character's location
-/// and whether it is in game, for the character dialog (P13-5). The two location scopes are
-/// recalled, not checked.
-pub const SCOPES: [&str; 3] = [
+/// The scopes asked for: setting the autopilot's waypoints, reading the character's location and
+/// whether it is in game, for the character dialog (P13-5), and reading its assets (ADR 0037,
+/// P19-2). The two location scopes and the assets scope are recalled, not checked.
+pub const SCOPES: [&str; 4] = [
     "esi-ui.write_waypoint.v1",
     "esi-location.read_location.v1",
     "esi-location.read_online.v1",
+    ASSETS_SCOPE,
 ];
+/// The scope that reading a character's assets needs (ADR 0037). Recalled, not checked.
+pub const ASSETS_SCOPE: &str = "esi-assets.read_assets.v1";
+/// What grants a scope that a login lacks, as `--login`, `--list` and [`SsoError::LacksScope`]
+/// say it.
+pub const GRANTS_SCOPE: &str = "--login with the character again grants it, once the application \
+                                on EVE's developer site has the scope";
 /// The file in the configuration directory with the application's client ID and callback port.
 pub const CONFIG_FILE: &str = "sso.json";
 /// The file in the data directory with the refresh token.
@@ -273,11 +281,62 @@ pub fn character_of(access_token: &str) -> Option<Character> {
     )
 }
 
+/// The scopes an access token was granted, from its `scp` claim: one scope as a string, or a
+/// list of them, as recalled of EVE's tokens and not checked (ADR 0037). `None` where the token has
+/// no such claim or it reads as neither. A scope that is not printable text, or one too long, is
+/// left out, so that what is kept can be shown.
+pub fn scopes_of(access_token: &str) -> Option<Vec<String>> {
+    let scopes = match claims(access_token)?.scp? {
+        Granted::One(scope) => vec![scope],
+        Granted::Several(scopes) => scopes,
+    };
+    Some(fit_scopes(scopes))
+}
+
+/// The scopes that can be shown as they are, at most [`MOST_SCOPES`] of at most [`SCOPE_CHARS`]
+/// printable ASCII characters each, sorted, each once: of a token's claim, and of a login read back
+/// from a file that could have been edited.
+fn fit_scopes(scopes: Vec<String>) -> Vec<String> {
+    let fit = |scope: &String| {
+        !scope.is_empty()
+            && scope.len() <= SCOPE_CHARS
+            && scope.chars().all(|c| c.is_ascii_graphic())
+    };
+    let mut scopes: Vec<String> = scopes.into_iter().filter(fit).take(MOST_SCOPES).collect();
+    scopes.sort();
+    scopes.dedup();
+    scopes
+}
+
+/// The most scopes of a token that are kept, and the most characters of each: EVE's scopes are a
+/// few dozen, each under 64 characters (recalled).
+const MOST_SCOPES: usize = 100;
+const SCOPE_CHARS: usize = 100;
+
 #[derive(Deserialize)]
 struct Claims {
     sub: Option<String>,
     name: Option<String>,
     exp: Option<i64>,
+    /// Read leniently: a claim of another shape is no claim, not a token that does not read.
+    #[serde(default, deserialize_with = "lenient")]
+    scp: Option<Granted>,
+}
+
+/// The `scp` claim's two recalled shapes.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Granted {
+    One(String),
+    Several(Vec<String>),
+}
+
+/// `Some` where the value reads as a `T`, else `None`, never an error.
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 fn claims(token: &str) -> Option<Claims> {
@@ -286,20 +345,52 @@ fn claims(token: &str) -> Option<Claims> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// What is kept of a login: the refresh token, and the character it is for where the access
-/// token named one.
+/// What is kept of a login: the refresh token, the character it is for where the access token
+/// named one, and the scopes the access token was granted where it named them (ADR 0037).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Saved {
     pub refresh_token: String,
     #[serde(default)]
     pub character: Option<Character>,
+    /// The `scp` claim of the access token of the login, or of its latest refresh that handed out
+    /// a new refresh token. `None` for a login kept before the program read the claim, before
+    /// P19-2, or one whose token had no such claim. Left out of the file where `None`, and read
+    /// as `None` where it is not a list of texts, so that a damaged value loses no login.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub scopes: Option<Vec<String>>,
 }
 
 impl Saved {
-    /// A login read back, which could have been edited: its name made fit to show.
+    /// A login read back, which could have been edited: its name made fit to show, and its scopes
+    /// those of them a token's claim keeps.
     pub fn shown(mut self) -> Self {
         self.character = self.character.map(Character::shown);
+        self.scopes = self.scopes.map(fit_scopes);
         self
+    }
+
+    /// Whether the login holds `scope`, as its token's scopes say. A login whose scopes are not
+    /// known is taken not to: every login kept before the scopes were read was asked for the
+    /// three of P13-5 alone (inferred from the code of that time), and a token without the claim
+    /// is not as recalled.
+    pub fn holds_scope(&self, scope: &str) -> bool {
+        self.scopes
+            .as_ref()
+            .is_some_and(|scopes| scopes.iter().any(|held| held == scope))
+    }
+
+    /// Why the login cannot be used for what needs `scope`, where it lacks it: the error says
+    /// which character and that a new `--login` with it grants the scope.
+    pub fn lacking(&self, scope: &'static str) -> Option<SsoError> {
+        (!self.holds_scope(scope)).then(|| SsoError::LacksScope {
+            name: name_of(self.character.as_ref()).to_string(),
+            scope,
+            unnamed: self.scopes.is_none(),
+        })
     }
 }
 
@@ -308,6 +399,7 @@ impl std::fmt::Debug for Saved {
         f.debug_struct("Saved")
             .field("refresh_token", &"(hidden)")
             .field("character", &self.character)
+            .field("scopes", &self.scopes)
             .finish()
     }
 }
@@ -435,6 +527,20 @@ pub enum SsoError {
     BadConfig { path: PathBuf, problem: String },
     #[error("not logged in to EVE. Log in with --login")]
     NotLoggedIn,
+    /// The login of a character does not hold a scope that a request needs, as its token's
+    /// scopes say; `unnamed` where the login kept none, as one from before they were read.
+    #[error(
+        "the login of {name} does not hold the scope {scope}{}: {GRANTS_SCOPE}",
+        match unnamed {
+            true => " (its login names no scopes, as one from before it was asked for)",
+            false => "",
+        }
+    )]
+    LacksScope {
+        name: String,
+        scope: &'static str,
+        unnamed: bool,
+    },
     #[error(
         "--logout takes the number of the character to log out, such as --logout 1. --list gives \
          the numbers, and --logout all logs out every character"
@@ -551,7 +657,10 @@ impl SsoError {
     pub fn needs_login(&self) -> bool {
         matches!(
             self,
-            Self::NotLoggedIn | Self::BadTokenFile { .. } | Self::Refused { .. }
+            Self::NotLoggedIn
+                | Self::BadTokenFile { .. }
+                | Self::Refused { .. }
+                | Self::LacksScope { .. }
         )
     }
 }
@@ -954,6 +1063,13 @@ impl<S: RefreshStore + Send + Sync + 'static> Session<S> {
         self.named.as_ref()
     }
 
+    /// Why the login cannot be used for what needs `scope`, where it lacks it, as
+    /// [`Saved::lacking`] says of the login as the session holds it: after a refresh, with the
+    /// scopes of the latest access token where it named them.
+    pub async fn lacking(&self, scope: &'static str) -> Option<SsoError> {
+        self.kept.held.lock().await.saved.lacking(scope)
+    }
+
     /// Whether `saved`, as the file holds it, is this session's login as last saved: its
     /// character's, with the same refresh token, so that a login of the character made since, as
     /// after a logout, is not taken for it. A session whose last new refresh token could not be
@@ -1146,6 +1262,10 @@ async fn refresh_held<S: RefreshStore + Send + Sync + 'static>(
     }
     let tokens = answer?;
     held.access = Some((tokens.access_token.clone(), tokens.expires_at));
+    // The scopes of the latest access token, where it names them, for what the session lacks; a
+    // file is written with them only along with a new refresh token, below.
+    let scopes = scopes_of(&tokens.access_token).or_else(|| held.saved.scopes.clone());
+    held.saved.scopes = scopes.clone();
     // The SSO may hand out a new refresh token with each refresh (recalled). The session
     // keeps it even where it cannot be saved, says so, and tries again at its next use and as
     // the program quits; a failure of that try is not said again.
@@ -1158,6 +1278,7 @@ async fn refresh_held<S: RefreshStore + Send + Sync + 'static>(
         held.saved = Saved {
             refresh_token: rotated,
             character,
+            scopes,
         };
     }
     let saved = save_off(kept, held.saved.clone(), None).await;

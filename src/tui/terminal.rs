@@ -7,7 +7,7 @@ use super::app::{Action, App};
 use super::session::{Event, Message, Session};
 use super::ui;
 use super::waypoint::Login;
-use crate::engine::Engine;
+use crate::engine::{Engine, Logins};
 use crate::esi::unix_now;
 use crate::favorites;
 use crate::options::Settings;
@@ -58,9 +58,12 @@ pub async fn run(
         })),
         ..config
     });
-    let engine = Engine::new(statics, Arc::new(client), &paths.data);
+    // One set of sessions for the waypoints and the scans that read assets (ADR 0037).
+    let logins = Arc::new(crate::sso::SavedLogins::new(paths.clone()));
+    let engine = Engine::new(statics, Arc::new(client), &paths.data)
+        .with_logins(Logins::Saved(logins.clone()));
     let session = Session::new(Arc::new(engine), paths.config.clone(), sender)
-        .with_login(Login::Files(paths.clone()));
+        .with_login(Login::Files(logins));
     tokio::spawn(async {
         if tokio::signal::ctrl_c().await.is_ok() {
             INTERRUPTED.store(true, Ordering::Relaxed);

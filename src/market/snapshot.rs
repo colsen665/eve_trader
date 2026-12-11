@@ -46,7 +46,20 @@ pub struct Snapshot {
     pub contracts: BTreeMap<i64, Vec<OpenContract>>,
     /// When ESI took each region's contracts.
     pub contracts_as_of: BTreeMap<i32, i64>,
+    /// The characters' assets a scan read with Assets on, by station or structure (ADR 0037).
+    pub assets: BTreeMap<i64, HeldAt>,
+    /// The names of the characters whose assets were read, by ID, printable.
+    pub characters: BTreeMap<u64, String>,
     pub left_out: LeftOut,
+}
+
+/// What the characters hold at one station or structure (ADR 0037).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldAt {
+    /// Its system.
+    pub system: i32,
+    /// The units by character and type.
+    pub units: BTreeMap<(u64, i32), u64>,
 }
 
 /// A public item exchange that anyone can accept and that asks for nothing, with its items (ADR

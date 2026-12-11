@@ -15,8 +15,8 @@ use crate::tui::keys::{KeyCode, KeyEvent};
 use crate::tui::menu::{Leaf, Then};
 use crate::tui::row::{Answer, Checked, Without};
 use crate::tui::test_support::{
-    NOW, app, checked, control, favorite, key, letter, line, row, settings, with_contract,
-    with_favorites,
+    NOW, app, checked, control, favorite, key, letter, line, row, settings, with_assets,
+    with_contract, with_favorites,
 };
 use crate::tui::waypoint::{Dialog, Jumps, Known, Pilot};
 use ratatui::Terminal;
@@ -872,13 +872,20 @@ fn a_failed_book_does_not_look_like_an_empty_market() {
 fn the_filters_fit_with_their_hints_and_a_mistake() {
     let statics = world(&[(1, 0.9, 1)], &[]);
     let mut app = App::new(settings("60k"));
+    let fields = FormKind::Filters.fields();
     for (width, height) in SIZES {
         let shown = text(&app, width, height);
-        for &field in FormKind::Filters.fields() {
+        // At 80x24 the 20 fields and the hint do not fit: the last three are below (P19-5).
+        let below = if height == 24 { 3 } else { 0 };
+        for &field in &fields[..fields.len() - below] {
             let name = crate::tui::form::label(field);
             has(&shown, name);
             let hint = crate::tui::form::hint(field);
             assert!(flat(&shown).contains(hint), "{hint} is cut at {width}");
+        }
+        match below {
+            0 => has_not(&shown, "more"),
+            _ => has(&shown, "↓ 3 more"),
         }
         has(&shown, "60k");
         has(&shown, "[ ] no");
@@ -1139,7 +1146,9 @@ fn the_help_has_every_key_and_the_flags() {
         "r re-check",
         "g set the autopilot's waypoints",
         "i fetch only the items of interest of the hold, each alone or its whole region",
-        "e the selected deal's items as lines to import in multibuy. There, c sends them",
+        "e the selected deal's items as lines to import in multibuy, which leaves out contracts \
+         and a character's assets. There, c sends them",
+        "reads that character's assets again as well",
         "Esc stop a scan, a re-check, i, or r on a favorite",
         "An item marked i in the details is of interest",
         "scores halve every 7 days. Only a scan finds new ones.",
@@ -1158,6 +1167,8 @@ fn the_help_has_every_key_and_the_flags() {
         "not guaranteed to be the best mix",
         "S: a player structure.",
         "C: buys a public contract",
+        "A: carries a character's assets, which are not bought. The mark is no warning.",
+        "s structures, m market, c contracts, a assets, n contract count",
         "x it is gone",
         "= nothing changed, ~ nothing changed in the items that could be re-checked and some \
          could not, * it changed",
@@ -2700,7 +2711,7 @@ fn the_name_prompt_shows_what_is_typed_over_the_form() {
         has(&shown, "Name: _");
         has(
             &shown,
-            "Saves the 18 fields of the filters as they are typed",
+            "Saves the 20 fields of the filters as they are typed",
         );
         has(&shown, "Filters: what is fetched and carried");
         for it in "Jita run".chars() {
@@ -2779,10 +2790,10 @@ fn the_fields_a_preset_lacks_have_red_labels_and_a_note_at_80_by_24_and_120_by_4
             assert_eq!(at("saves them into it."), Some(19), "{rows:#?}");
             assert_eq!(at("From: any"), Some(20), "{rows:#?}");
             assert!(rows[21].starts_with('└'), "{rows:#?}");
-            assert!(at("↓ 3 more").is_some(), "{rows:#?}");
+            assert!(at("↓ 5 more").is_some(), "{rows:#?}");
             continue;
         }
-        assert_eq!(at("Contract count"), Some(18), "{rows:#?}");
+        assert_eq!(at("Contract count"), Some(20), "{rows:#?}");
         for (label, red) in [
             ("Min item ROI %", true),
             ("Contract count", true),
@@ -3902,12 +3913,12 @@ fn the_filters_form_scrolls_at_80_by_24_with_a_note_and_a_mistake() {
         match name {
             "the first" => {
                 assert_eq!(field_row(&rows, focus), Some(1), "{rows:#?}");
-                assert_eq!(at(&rows, "↓ 2 more"), Some(17), "{rows:#?}");
+                assert_eq!(at(&rows, "↓ 4 more"), Some(17), "{rows:#?}");
                 assert!(at(&rows, "↑").is_none());
             }
             "the last" => {
                 assert_eq!(field_row(&rows, focus), Some(17), "{rows:#?}");
-                assert_eq!(at(&rows, "↑ 2 more"), Some(1), "{rows:#?}");
+                assert_eq!(at(&rows, "↑ 4 more"), Some(1), "{rows:#?}");
                 assert!(at(&rows, "↓").is_none());
             }
             _ => {
@@ -3945,7 +3956,7 @@ fn moving_the_focus_keeps_it_in_view_and_wraps_round_both_ways() {
     app.on_key(key(KeyCode::BackTab));
     let (rows, _) = screen(&app, 80, 24);
     assert!(rows[17].contains("> Contract count"), "{rows:#?}");
-    assert!(rows[1].contains("↑ 2 more"), "{rows:#?}");
+    assert!(rows[1].contains("↑ 4 more"), "{rows:#?}");
 }
 
 #[test]
@@ -4009,12 +4020,16 @@ fn nothing_scrolls_at_120_by_40_and_the_empty_row_and_hint_are_shown() {
     for focus in [fields[0], Field::MinProfit, *fields.last().unwrap()] {
         view.form.as_mut().unwrap().focus = focus;
         let (rows, _) = screen(&view, 120, 40);
-        assert_eq!(shown_and_hidden(&rows, FormKind::Filters), (18, 0, 0));
+        let count = fields.len();
+        assert_eq!(shown_and_hidden(&rows, FormKind::Filters), (count, 0, 0));
         assert!(!rows.join("\n").contains("more"), "{rows:#?}");
-        assert!(rows[19].trim_matches(['│', ' ']).is_empty(), "{rows:#?}");
-        assert!(rows[20].contains("The saved settings"), "{rows:#?}");
         assert!(
-            rows[22].starts_with(&format!("│{}: ", crate::tui::form::label(focus))),
+            rows[count + 1].trim_matches(['│', ' ']).is_empty(),
+            "{rows:#?}"
+        );
+        assert!(rows[count + 2].contains("The saved settings"), "{rows:#?}");
+        assert!(
+            rows[count + 4].starts_with(&format!("│{}: ", crate::tui::form::label(focus))),
             "{rows:#?}"
         );
     }
@@ -4143,7 +4158,9 @@ fn a_field_leaf_opens_a_dialog_with_its_field_alone() {
         (" fri", FormKind::Filters, Field::MinItemRoi),
         (" fca", FormKind::Filters, Field::Accounting),
         (" fss", FormKind::Filters, Field::Structures),
+        (" fsm", FormKind::Filters, Field::Market),
         (" fsc", FormKind::Filters, Field::Contracts),
+        (" fsa", FormKind::Filters, Field::Assets),
         (" fsn", FormKind::Filters, Field::ContractScanCount),
         (" vbs", FormKind::Display, Field::SkipBids),
         (" vbn", FormKind::Display, Field::IncludeNpcOrders),
@@ -4167,7 +4184,7 @@ fn every_field_leaf_is_titled_with_its_label_and_shows_its_note_at_both_sizes() 
             }
         }
     }
-    assert_eq!(leaves.len(), 25);
+    assert_eq!(leaves.len(), 27);
     for (keys, field) in leaves {
         let view = pressed_keys(app(3), &keys);
         let form = view.form.as_ref().unwrap_or_else(|| panic!("{keys:?}"));
@@ -4313,6 +4330,23 @@ fn a_flag_dialog_toggles_with_space_as_its_form_does() {
         view.on_key(letter(' '));
         assert!(!view.form.as_ref().unwrap().is_on(field), "{keys:?}");
     }
+}
+
+#[test]
+fn the_market_dialog_starts_on_and_toggles_with_space() {
+    let mut view = pressed_keys(app(3), " fsm");
+    assert_eq!(
+        footer_keys(&view, false),
+        "Tab back  Space toggles  Enter applies and searches  Esc discards"
+    );
+    has(&text(&view, 80, 24), "[x] yes");
+    view.on_key(letter('x'));
+    assert!(view.form.as_ref().unwrap().is_on(Field::Market));
+    view.on_key(letter(' '));
+    assert!(!view.form.as_ref().unwrap().is_on(Field::Market));
+    has(&text(&view, 80, 24), "[ ] no");
+    view.on_key(letter(' '));
+    assert!(view.form.as_ref().unwrap().is_on(Field::Market));
 }
 
 #[test]
@@ -4884,17 +4918,17 @@ fn the_search_has_its_own_footer_and_it_fits_80_columns() {
 
 #[test]
 fn a_long_list_scrolls_to_keep_the_selected_entry_in_view() {
-    // 27 actions and the query line do not fit in 22 rows at 80x24.
+    // 29 actions and the query line do not fit in 22 rows at 80x24.
     let mut view = searching("");
     has(&text(&view, 80, 24), "> spc f filters > f from > p place");
-    for _ in 0..26 {
+    for _ in 0..28 {
         view.on_key(key(KeyCode::Down));
     }
-    assert_eq!(selected_of(&view), Some(26));
+    assert_eq!(selected_of(&view), Some(28));
     let (rows, _) = screen(&view, 80, 24);
     let shown = rows.join("\n");
     has(&shown, "> spc p presets > s store");
-    has(&shown, "27 of 27");
+    has(&shown, "29 of 29");
     has(&shown, "/ _");
     assert!(rows.iter().all(|row| width_of(row) <= 80));
     has_not(&shown, "spc f filters > f from > p place");
@@ -4933,4 +4967,304 @@ fn the_search_opens_from_the_favorites_as_the_letters_do() {
 fn the_help_row_of_space_reads_open_menu() {
     let space = popups::KEYS.iter().find(|(keys, _)| *keys == "Space");
     assert_eq!(space.map(|(_, text)| *text), Some("open menu >"));
+}
+
+/// A list whose first row is a deal with the market goods and a character's assets.
+fn assets_list(selected: usize) -> App {
+    let mut view = app(3);
+    *first_row(&mut view) = with_assets();
+    view.selected = selected;
+    view
+}
+
+#[test]
+fn the_list_marks_a_deal_with_assets_with_a_after_every_other_letter_at_80_and_120_columns() {
+    // Alone, after the flags' letters, and after C where the deal buys a contract too.
+    let mut view = assets_list(1);
+    first_row(&mut view).deal.flags = Flags {
+        price: true,
+        new: true,
+        ..Flags::default()
+    };
+    for (width, height) in SIZES {
+        let (rows, _) = screen(&view, width, height);
+        let listed: Vec<&String> = rows.iter().filter(|row| row.contains("1.23k")).collect();
+        assert_eq!(listed.len(), 3, "{rows:#?}");
+        assert!(listed[0].trim_end().ends_with("PNA  1m"), "{}", listed[0]);
+        // The other deals have no letter of it, and the station names have an A of their own.
+        let letters = |row: &str| row.rsplit('%').next().unwrap().trim().to_string();
+        assert_eq!(letters(listed[1]), "2m");
+    }
+    // Every letter at once: the four flags, C and A fit the column at 80 columns, whole.
+    let mut view = assets_list(1);
+    let row = first_row(&mut view);
+    row.deal.lots = with_contract().deal.lots;
+    row.lot_items = with_contract().lot_items;
+    row.deal.flags = Flags {
+        price: true,
+        single: true,
+        new: true,
+        structure: true,
+    };
+    assert_eq!(row.deal.letters(), "P1NSCA");
+    for (width, height) in SIZES {
+        let (rows, _) = screen(&view, width, height);
+        let head = rows.iter().find(|row| row.contains("flags")).unwrap();
+        let listed = rows.iter().find(|row| row.contains("P1NSCA")).unwrap();
+        // The title and the six letters end at the same column, and the age follows.
+        let at = head.find("flags").unwrap();
+        assert!(listed[..].contains("P1NSCA  1m"), "{listed}");
+        assert!(listed.len() >= at, "{listed}");
+        assert!(rows.iter().all(|row| width_of(row) <= usize::from(width)));
+    }
+}
+
+#[test]
+fn the_row_of_a_deal_with_assets_is_cyan_where_nothing_else_colours_it_and_a_contracts_purple_wins()
+{
+    use ratatui::style::{Color, Modifier};
+    let view = assets_list(1);
+    let buffer = buffer_in(&view, false, 120, 40);
+    let marked = cells_of(&buffer, "   From0 ");
+    assert!(marked.len() > 30, "{}", marked.len());
+    assert!(marked.iter().all(|cell| cell.fg == Color::Cyan));
+    for other in ["   From1 ", "   From2 "] {
+        let cells = cells_of(&buffer, other);
+        assert!(cells.iter().all(|cell| cell.fg != Color::Cyan), "{other}");
+    }
+    // Selected, it is reversed and cyan.
+    let view = assets_list(0);
+    let cells = cells_of(&buffer_in(&view, false, 120, 40), "   From0 ");
+    assert!(
+        cells
+            .iter()
+            .all(|cell| { cell.fg == Color::Cyan && cell.modifier.contains(Modifier::REVERSED) })
+    );
+    // A colour the row has for another reason wins over cyan, as it does over purple.
+    for (state, mark, colour) in [
+        (State::Gone, "x", Color::DarkGray),
+        (State::Filtered, "f", Color::Yellow),
+        (State::BelowMinimum, "-", Color::Red),
+    ] {
+        let mut view = assets_list(1);
+        first_row(&mut view).checked = Some(checked(state));
+        let text = format!("{mark}  From0 ");
+        let cells = cells_of(&buffer_in(&view, false, 120, 40), &text);
+        assert!(cells.iter().all(|cell| cell.fg == colour), "{state:?}");
+    }
+    // A re-check that found it the same leaves it cyan.
+    let mut view = assets_list(1);
+    first_row(&mut view).checked = Some(checked(State::Same));
+    let cells = cells_of(&buffer_in(&view, false, 120, 40), "=  From0 ");
+    assert!(cells.iter().all(|cell| cell.fg == Color::Cyan));
+    // With a contract as well, purple wins.
+    let mut view = assets_list(1);
+    first_row(&mut view).deal.lots = with_contract().deal.lots;
+    let cells = cells_of(&buffer_in(&view, false, 120, 40), "   From0 ");
+    assert!(cells.iter().all(|cell| cell.fg == Color::Magenta));
+}
+
+#[test]
+fn the_details_name_the_character_and_list_each_asset_with_its_units_cost_and_sale() {
+    let row = with_assets();
+    let shown = all_details(&row, 120);
+    let at = shown.find("Assets of Pilot").expect(&shown);
+    let block: Vec<&str> = shown[at..].lines().take(5).collect();
+    // The first line of the block is the heading, wrapped at the width.
+    // 650 at 12.50, 3 of 1,200 at 0, and 1 at 7.25; sold at 20 each: 13,000, 60, 20.
+    assert_eq!(
+        block,
+        [
+            "Assets of Pilot, held at the source and not bought. They count as costing 8.13k, the best bid there after tax, which is",
+            "  not paid, and sell for 13.1k, profit 4.95k",
+            "item                units cost at source sells for profit    m3 flags",
+            "Gamma Rig             650          8.12k     13.0k  4.88k 325.0      ",
+            "Delta Ore      3 of 1,200           0.00     60.00  60.00   1.5      ",
+        ]
+    );
+}
+
+#[test]
+fn the_details_of_assets_fit_80_columns_and_flag_what_a_line_is_flagged_with() {
+    let mut row = with_assets();
+    row.deal.assets.as_mut().unwrap().lines[2].flags.price = true;
+    let shown = all_details(&row, 80);
+    for part in [
+        "Assets of Pilot, held at the source and not bought.",
+        "Gamma Rig",
+        "3 of 1,200",
+        "Epsilon Filter",
+    ] {
+        has(&shown, part);
+    }
+    let rows: Vec<&str> = shown.lines().collect();
+    let flagged = rows
+        .iter()
+        .find(|row| row.trim_end().ends_with(" P"))
+        .unwrap();
+    assert!(flagged.contains("1  "), "{flagged}");
+    // A deal without assets has none of it.
+    has_not(&all_details(&row_without_assets(), 80), "Assets of");
+}
+
+fn row_without_assets() -> Row {
+    row(0)
+}
+
+#[test]
+fn a_recheck_says_what_changed_in_the_assets_whether_fewer_gone_or_new() {
+    use crate::deals::change::{AssetChange, AssetFigures};
+    let figures = |units: u64, held: u64, value: f64| AssetFigures {
+        units,
+        held,
+        value,
+        lowest_bid: 20.0,
+        profit: 1_000.0,
+    };
+    let mut view = with_assets();
+    let mut found = checked(State::Changed);
+    found.assets = vec![
+        (
+            "Gamma Rig".to_string(),
+            AssetChange {
+                type_id: 21,
+                before: Some(figures(650, 650, 12.5)),
+                after: Some(AssetFigures {
+                    profit: 300.0,
+                    ..figures(100, 100, 12.5)
+                }),
+            },
+        ),
+        (
+            "Delta Ore".to_string(),
+            AssetChange {
+                type_id: 22,
+                before: Some(figures(3, 1_200, 0.0)),
+                after: None,
+            },
+        ),
+        (
+            "Epsilon Filter".to_string(),
+            AssetChange {
+                type_id: 23,
+                before: None,
+                after: Some(figures(1, 1, 7.25)),
+            },
+        ),
+        (
+            "Zeta".to_string(),
+            AssetChange {
+                type_id: 24,
+                before: Some(figures(2, 2, 1.0)),
+                after: Some(figures(2, 2, 1.001)),
+            },
+        ),
+    ];
+    view.checked = Some(found);
+    let shown = all_details(&view, 200);
+    for line in [
+        "Asset Gamma Rig: units 650 to 100, held 650 to 100, profit 1.00k to 300",
+        "Asset Delta Ore: no longer carried, was 3 of 1,200 units, cost at source 0.00, sell down to 20.00, profit 1.00k",
+        "Asset Epsilon Filter: new, 1 unit, cost at source 7.25, sell down to 20.00, profit 1.00k",
+        "Asset Zeta: by less than is shown",
+    ] {
+        assert!(
+            shown.lines().any(|row| row.contains(line)),
+            "{line}\n{shown}"
+        );
+    }
+}
+
+#[test]
+fn assets_that_could_not_be_read_again_are_a_problem_line_of_the_details() {
+    let mut view = with_assets();
+    let mut found = checked(State::Partly);
+    found.assets_problem = Some("The assets of Pilot could not be read again: refused".to_string());
+    view.checked = Some(found);
+    has(
+        &all_details(&view, 120),
+        "! The assets of Pilot could not be read again: refused",
+    );
+}
+
+#[test]
+fn the_scan_screen_says_how_many_characters_assets_were_read_and_which_failed() {
+    use crate::engine::{AssetScan, CharacterRead};
+    let read = |name: &str| (name.to_string(), Ok(CharacterRead::default()));
+    let failed = |name: &str| (name.to_string(), Err("it was refused".to_string()));
+    let mut view = App::new(settings("60k"));
+    view.started(Job::Scan, "Scanning 80 region books".to_string(), 4);
+    for (width, height) in SIZES {
+        has_not(&text(&view, width, height), "Assets");
+    }
+    let mut scan = AssetScan {
+        characters: vec![read("Alpha"), failed("Beta")],
+        units: 650,
+        places: 2,
+        ..AssetScan::default()
+    };
+    view.on_step(Step::Assets(scan.clone()));
+    for (width, height) in SIZES {
+        let shown = text(&view, width, height);
+        has(
+            &shown,
+            "Assets read for 1 of 2 characters, 650 units at 2 places at the sources",
+        );
+        has(&shown, "the assets of Beta were not read: it was refused");
+        has_not(&shown, "Alpha");
+    }
+    // One character, one failed: 0 of 1.
+    scan.characters = vec![failed("Beta")];
+    scan.units = 0;
+    scan.places = 0;
+    view.on_step(Step::Assets(scan));
+    has(
+        &text(&view, 120, 40),
+        "Assets read for 0 of 1 character, 0 units at 0 places at the sources",
+    );
+    // No character logged in: none were read, and why.
+    let none = AssetScan {
+        no_login: Some(crate::engine::NO_CHARACTER.to_string()),
+        ..AssetScan::default()
+    };
+    view.on_step(Step::Assets(none));
+    let shown = text(&view, 120, 40);
+    has(&shown, "Assets none were read");
+    has(
+        &shown,
+        "no character is logged in. eve_trader --login logs one in",
+    );
+    // A scan after it starts with none.
+    view.started(Job::Scan, "Scanning 2 region books".to_string(), 2);
+    has_not(&text(&view, 80, 24), "Assets");
+}
+
+#[test]
+fn the_settings_line_says_with_assets() {
+    let mut app = app(1);
+    has_not(&text(&app, 120, 40), "with assets");
+    let results = app.results.as_mut().unwrap();
+    results.settings.set_flag(Field::Assets, true);
+    has(&text(&app, 120, 40), "route 0.5, with assets");
+    let results = app.results.as_mut().unwrap();
+    results.settings.set_flag(Field::Contracts, true);
+    has(
+        &text(&app, 120, 40),
+        "route 0.5, with contracts, with assets",
+    );
+}
+
+#[test]
+fn the_order_window_of_a_deal_with_assets_says_it_left_them_out() {
+    let mut view = app(1);
+    view.results.as_mut().unwrap().rows[0] = with_assets();
+    view.on_key(letter('e'));
+    assert_eq!(view.overlay, Overlay::Order(None));
+    for (width, height) in SIZES {
+        has(
+            &text(&view, width, height),
+            "3 assets are left out: multibuy cannot buy what a character holds. The details \
+             list them",
+        );
+    }
 }

@@ -247,7 +247,7 @@ fn a_deal_that_was_found_not_to_be_there_is_refused_and_no_other() {
         row.checked = Some(crate::tui::test_support::checked(state));
         let earlier = earlier.map(|it| Box::new(crate::tui::test_support::checked(it)));
         row.checked.as_mut().unwrap().earlier = earlier;
-        assert_eq!(refusal(&row), why, "{state:?}");
+        assert_eq!(refusal(&row).as_deref(), why, "{state:?}");
     }
 }
 
@@ -406,7 +406,117 @@ fn the_window_names_the_cost_of_its_lines_and_not_the_contracts_price() {
 #[test]
 fn a_deal_with_neither_goods_nor_contracts_is_not_refused_for_having_only_contracts() {
     let mut row = only_a_contract();
-    assert_eq!(refusal(&row), Some(ONLY_CONTRACTS));
+    let only = "Not exported: the deal has only contracts, which multibuy cannot buy. The details list \
+                them";
+    assert_eq!(refusal(&row).as_deref(), Some(only));
     row.deal.lots.clear();
     assert_eq!(refusal(&row), None);
+}
+
+/// The three items of [`three`], and the assets of a character: `types` lines of them.
+fn three_and_assets(types: usize) -> Row {
+    let mut row = three();
+    let with = crate::tui::test_support::with_assets();
+    row.deal.assets = with.deal.assets;
+    row.asset_items = with.asset_items;
+    let assets = row.deal.assets.as_mut().unwrap();
+    assets.lines.truncate(types);
+    row.asset_items.truncate(types);
+    row
+}
+
+#[test]
+fn assets_are_left_out_of_the_lines_and_the_window_and_c_say_so_for_1_and_several() {
+    // Neither their items nor their units are among the lines.
+    assert_eq!(text(&three_and_assets(2)), THREE);
+    assert_eq!(left_out(&three()), None);
+    let one =
+        "1 asset is left out: multibuy cannot buy what a character holds. The details list it";
+    assert_eq!(left_out(&three_and_assets(1)).as_deref(), Some(one));
+    let two = "2 assets are left out: multibuy cannot buy what a character holds. The details \
+               list them";
+    assert_eq!(left_out(&three_and_assets(2)).as_deref(), Some(two));
+    let three_of_them = "3 assets are left out: multibuy cannot buy what a character holds. The \
+                         details list them";
+    assert_eq!(
+        left_out(&three_and_assets(3)).as_deref(),
+        Some(three_of_them)
+    );
+    // With contracts as well, in one sentence for both, whatever the counts.
+    let mut both = three_and_assets(1);
+    both.deal.lots = crate::tui::test_support::with_contract().deal.lots;
+    let said = "1 contract and 1 asset are left out: multibuy cannot buy them. The details list \
+                them";
+    assert_eq!(left_out(&both).as_deref(), Some(said));
+    both.deal.lots.push(both.deal.lots[0].clone());
+    both.deal
+        .assets
+        .as_mut()
+        .unwrap()
+        .lines
+        .push(three_and_assets(3).deal.assets.unwrap().lines[1].clone());
+    let said = "2 contracts and 2 assets are left out: multibuy cannot buy them. The details list \
+                them";
+    assert_eq!(left_out(&both).as_deref(), Some(said));
+
+    let mut view = view_of(three_and_assets(2));
+    let before = rows(&view)
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(before.contains(two), "{before}");
+    let mut out = Vec::new();
+    send(&mut out, &mut view);
+    assert_eq!(clipboard(&out), [THREE]);
+    let sent = "Sent 3 lines to the clipboard through the terminal, which may block it";
+    match &view.overlay {
+        Overlay::Order(Some((text, false))) => assert_eq!(text, &format!("{sent}. {two}")),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A deal of the assets of a character and no market goods, and one of contracts as well.
+fn only_assets() -> Row {
+    let mut row = three_and_assets(3);
+    row.deal.lines.clear();
+    row.items.clear();
+    row
+}
+
+#[test]
+fn a_deal_of_only_assets_has_no_order_window_and_c_never_sends_an_empty_sequence() {
+    let mut view = app(1);
+    view.results.as_mut().unwrap().rows[0] = only_assets();
+    view.on_key(letter('e'));
+    assert_eq!(view.overlay, Overlay::None);
+    let said = "Not exported: the deal has only assets, which multibuy cannot buy. The details \
+                list them";
+    assert_eq!(view.status, Some((said.to_string(), true)));
+    // With contracts too, it says so.
+    let mut both = only_assets();
+    both.deal.lots = crate::tui::test_support::with_contract().deal.lots;
+    assert_eq!(
+        refusal(&both).as_deref(),
+        Some(
+            "Not exported: the deal has only contracts and assets, which multibuy cannot buy. \
+             The details list them"
+        )
+    );
+    // `c` in a window that was open writes nothing.
+    let mut view = app(1);
+    view.results.as_mut().unwrap().rows[0] = only_assets();
+    view.overlay = Overlay::Order(None);
+    let mut out = Vec::new();
+    send(&mut out, &mut view);
+    assert_eq!(out, b"");
+    match &view.overlay {
+        Overlay::Order(Some((text, true))) => assert!(text.contains("only assets"), "{text}"),
+        other => panic!("{other:?}"),
+    }
+    // Goods as well, and it opens.
+    let mut view = app(1);
+    view.results.as_mut().unwrap().rows[0] = three_and_assets(1);
+    view.on_key(letter('e'));
+    assert_eq!(view.overlay, Overlay::Order(None));
 }

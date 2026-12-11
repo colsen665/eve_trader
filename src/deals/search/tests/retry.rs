@@ -239,6 +239,8 @@ fn near_params(rng: &mut StdRng, round: usize) -> Params {
             false => BidFilter::default(),
         },
         include_npc: true,
+        market: true,
+        assets: false,
     }
 }
 
@@ -393,13 +395,13 @@ fn the_retry_is_compared_with_every_hundredth_of_a_percent() {
                 min_roi: f64::NEG_INFINITY,
                 ..params
             };
-            index.between(&market, &query, &lifted, from, to)
+            index.between(&market, &query, &lifted, (from, to), None)
         };
         let meets = |deal: &Deal| deal.meets_minimums(&params);
         for from in sources {
             for &to in places.iter().filter(|&&to| to != from) {
                 let pair = (from, to);
-                let found = index.between(&market, &query, &params, from, to);
+                let found = index.between(&market, &query, &params, (from, to), None);
                 let Some(first) = fill(params.min_item_roi, pair) else {
                     assert_eq!(found, None, "round {round}");
                     continue;

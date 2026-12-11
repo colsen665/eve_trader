@@ -22,7 +22,8 @@ pub(in crate::tui) const KEYS: &[(&str, &str)] = &[
     ),
     (
         "r",
-        "re-check the selected deal: fetch only its items, and show what changed",
+        "re-check the selected deal: fetch only its items, and show what changed. For a deal with a \
+         character's assets, it reads that character's assets again as well",
     ),
     (
         "b",
@@ -64,8 +65,8 @@ pub(in crate::tui) const KEYS: &[(&str, &str)] = &[
     ),
     (
         "e",
-        "the selected deal's items as lines to import in multibuy. There, c sends them to the \
-         clipboard",
+        "the selected deal's items as lines to import in multibuy, which leaves out contracts and a \
+         character's assets. There, c sends them to the clipboard",
     ),
     (
         "c, C",

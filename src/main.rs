@@ -1,5 +1,5 @@
 use eve_trader::cli::{self, Args};
-use eve_trader::engine::{Engine, NOTHING_MATCHES, Step, spent_text};
+use eve_trader::engine::{Engine, Logins, NO_SOURCE, NOTHING_MATCHES, Step, spent_by, spent_text};
 use eve_trader::esi::cache::Cache;
 use eve_trader::esi::markets::{MarketOrder, Side};
 use eve_trader::esi::{Freshness, LogSink, unix_now};
@@ -238,8 +238,13 @@ async fn report(
         &Settings::default(),
     );
     let options = options(&settings, &statics, true)?;
+    if !options.has_source() {
+        return Err(NO_SOURCE.to_string());
+    }
     let client = Arc::new(EsiClient::new(config(args, paths)?));
-    let engine = Engine::new(statics, client, &paths.data);
+    // The characters logged in, whose assets a scan with --assets reads (ADR 0037).
+    let logins = Arc::new(eve_trader::sso::SavedLogins::new(paths.clone()));
+    let engine = Engine::new(statics, client, &paths.data).with_logins(Logins::Saved(logins));
     let plan = engine.plan(&options.query, options.params.bids.needs_asks())?;
     let plan = plan.within(options.params.limits.budget);
     let note = engine.interest.lock().unwrap().note.clone();
@@ -250,7 +255,11 @@ async fn report(
     if interest && options.query.contracts {
         eprintln!("warning: --contracts does not apply with --interest: no contracts are fetched");
     }
+    if interest && options.query.assets {
+        eprintln!("warning: --assets does not apply with --interest: no assets are read");
+    }
     let before = engine.order_tokens();
+    let assets_before = engine.asset_tokens();
     let loaded = match interest {
         true => load_interest(&engine, &options, plan).await,
         false => engine
@@ -279,6 +288,15 @@ async fn report(
         eprintln!("{}", contracts.text());
         for warning in contracts.warnings() {
             eprintln!("warning: {warning}");
+        }
+    }
+    if let Some(assets) = &loaded.assets {
+        for line in assets.lines() {
+            eprintln!("{line}");
+        }
+        let spent = engine.asset_tokens().since(assets_before);
+        if spent.responses > 0 {
+            eprintln!("{}", spent_by("The asset requests", spent));
         }
     }
     let now = unix_now();
@@ -377,8 +395,14 @@ async fn load_interest(
 async fn scan_stats(args: &Args, paths: &Paths, statics: &StaticData) -> Result<(), String> {
     let options = options(&Settings::from_args(args), statics, false)?;
     let query = options.query;
+    if !options.params.market {
+        eprintln!("warning: --no-market does not apply to --scan-stats: it searches nothing");
+    }
     if query.contracts {
         eprintln!("warning: --contracts does not apply to --scan-stats: no contracts are fetched");
+    }
+    if query.assets {
+        eprintln!("warning: --assets does not apply to --scan-stats: no assets are read");
     }
     let client = Arc::new(EsiClient::new(config(args, paths)?));
     let graph = Graph::new(statics);

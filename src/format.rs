@@ -97,6 +97,20 @@ pub fn parse_whole(text: &str, least: u64) -> Result<u64, String> {
     }
 }
 
+/// `noun` in the form that agrees with `count`: as it is for one, with an `s` after it
+/// otherwise (`unit`, `units`).
+pub fn agree(count: u64, noun: &str) -> String {
+    match count {
+        1 => noun.to_string(),
+        _ => format!("{noun}s"),
+    }
+}
+
+/// `count` and `noun` in the form that agrees with it: `1 item`, `0 items`, `12 items`.
+pub fn plural(count: usize, noun: &str) -> String {
+    format!("{count} {}", agree(count as u64, noun))
+}
+
 /// A time span in its largest unit, such as `4m`.
 pub fn age(seconds: i64) -> String {
     match seconds.max(0) {
@@ -118,6 +132,18 @@ pub fn with_sources(error: &dyn std::error::Error) -> String {
         source = cause.source();
     }
     text
+}
+
+/// What is wrong with a JSON text, without any of the text: its kind and where.
+pub fn json_problem(error: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    let kind = match error.classify() {
+        Category::Io => "it could not be read",
+        Category::Syntax => "it is not JSON",
+        Category::Data => "a field is missing or of the wrong kind",
+        Category::Eof => "it ends too soon",
+    };
+    format!("{kind}, at line {} column {}", error.line(), error.column())
 }
 
 /// Text from outside, such as ESI's, with every control character replaced, so that a terminal
@@ -149,6 +175,15 @@ pub fn cut(text: &str, most: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_noun_agrees_with_its_count() {
+        assert_eq!(agree(0, "unit"), "units");
+        assert_eq!(agree(1, "unit"), "unit");
+        assert_eq!(agree(2, "unit"), "units");
+        let counted: Vec<String> = [0, 1, 2, 1200].map(|count| plural(count, "item")).into();
+        assert_eq!(counted, ["0 items", "1 item", "2 items", "1200 items"]);
+    }
 
     #[test]
     fn control_characters_are_replaced() {

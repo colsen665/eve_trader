@@ -12,7 +12,7 @@ collateral, the extra cost and the extra cost per jump, the maximum jumps, the m
 ROI, the least return of each unit, the accounting, the structures, the contracts, and the contract
 count. It had 13 when this was decided; ADR 0034 added the two extra costs on 2026-12-08, ADR
 0030's `--contracts` made it 16, its `--contract-scan-count` (P11-10) made it 17, and ADR 0035's
-`--min-item-roi` (P11-13) made it 18. The view keeps
+`--min-item-roi` (P11-13) made it 18, and ADR 0037's *Market* (P19-1) made it 19. The view keeps
 the last values used (`settings.json`), but going between a few searches the user runs often, such
 as one ship's hold and budget from one hub and another's from another, means typing them again each
 time.

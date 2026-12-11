@@ -18,6 +18,9 @@ pub struct Options {
 /// Without a minimum, a sort by return or per m³ is led by hauls of a few ISK (ADR 0011).
 pub const DEFAULT_MIN_PROFIT: f64 = 1e6;
 
+/// What a flag that is on by default is set to where it is off.
+const OFF: &str = "false";
+
 const DEFAULT_DEPTH: usize = 10;
 
 /// The most deals that are listed.
@@ -50,14 +53,19 @@ pub enum Field {
     SkipBids,
     MinBids,
     Structures,
+    /// Whether the market's sell orders are a source (ADR 0037). On where nothing is set; set, it
+    /// is off (`Settings::flag`). On the command line only `--no-market` exists, which sets it.
+    Market,
     Contracts,
     ContractScanCount,
+    /// Whether the logged-in characters' assets are a source (ADR 0037). Off by default.
+    Assets,
     HideFlagged,
 }
 
 impl Field {
     /// In the order mistakes are reported.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 29] = [
         Self::From,
         Self::To,
         Self::FromSecurity,
@@ -82,8 +90,10 @@ impl Field {
         Self::SkipBids,
         Self::MinBids,
         Self::Structures,
+        Self::Market,
         Self::Contracts,
         Self::ContractScanCount,
+        Self::Assets,
         Self::HideFlagged,
     ];
 
@@ -114,7 +124,9 @@ impl Field {
             Self::SkipBids => "--skip-bids",
             Self::MinBids => "--min-bids",
             Self::Structures => "--structures",
+            Self::Market => "--no-market",
             Self::Contracts => "--contracts",
+            Self::Assets => "--assets",
             Self::ContractScanCount => "--contract-scan-count",
             Self::HideFlagged => "--hide-flagged",
         }
@@ -124,13 +136,36 @@ impl Field {
     pub fn is_flag(self) -> bool {
         matches!(
             self,
-            Self::Structures | Self::Contracts | Self::HideFlagged | Self::IncludeNpcOrders
+            Self::Structures
+                | Self::Market
+                | Self::Contracts
+                | Self::Assets
+                | Self::HideFlagged
+                | Self::IncludeNpcOrders
         )
     }
 
-    /// Its name in the files that keep settings: its option without the dashes.
+    /// Whether a flag is on where nothing says: it is then stored only where it is off, as the
+    /// text `false`.
+    pub fn is_on_by_default(self) -> bool {
+        self == Self::Market
+    }
+
+    /// What the command line's option sets the flag to: its text in the settings.
+    fn given_text(self) -> &'static str {
+        match self.is_on_by_default() {
+            true => OFF,
+            false => "",
+        }
+    }
+
+    /// Its name in the files that keep settings: its option without the dashes, but for *Market*,
+    /// whose option `--no-market` turns it off and whose key is positive.
     pub fn key(self) -> &'static str {
-        self.option().trim_start_matches('-')
+        match self {
+            Self::Market => "market",
+            _ => self.option().trim_start_matches('-'),
+        }
     }
 
     /// What a file's value says of this field: nothing where it is missing or null, text for a
@@ -162,7 +197,9 @@ impl Settings {
     /// Those given on the command line.
     pub fn from_args(args: &Args) -> Self {
         let given = |field: Field| match field.is_flag() {
-            true => args.has(field.option()).then(String::new),
+            true => args
+                .has(field.option())
+                .then(|| field.given_text().to_string()),
             false => args.value(field.option()).map(str::to_string),
         };
         Self(
@@ -194,8 +231,17 @@ impl Settings {
         self.0.get(&field).map(String::as_str)
     }
 
+    /// Whether a field is set at all, which for a flag that is on by default is where it is off.
     pub fn has(&self, field: Field) -> bool {
         self.0.contains_key(&field)
+    }
+
+    /// Whether a flag is on: set, or for one that is on by default, not turned off.
+    pub fn flag(&self, field: Field) -> bool {
+        match field.is_on_by_default() {
+            true => self.get(field) != Some(OFF),
+            false => self.has(field),
+        }
     }
 
     /// Sets a field from what is typed for it: trimmed, and a text field that is blank is at its
@@ -217,7 +263,10 @@ impl Settings {
     }
 
     pub fn set_flag(&mut self, field: Field, on: bool) {
-        self.set(field, on.then_some(""));
+        match field.is_on_by_default() {
+            true => self.set(field, (!on).then_some(OFF)),
+            false => self.set(field, on.then_some("")),
+        }
     }
 
     /// These settings, and those of `under` for every field not set here.
@@ -267,6 +316,12 @@ impl Mistake {
 }
 
 impl Options {
+    /// Whether a scan has a source to buy from: the market's sell orders, contracts, or the
+    /// characters' assets (ADR 0037).
+    pub fn has_source(&self) -> bool {
+        self.params.market || self.query.contracts || self.params.assets
+    }
+
     /// Reads every option, or says everything that is wrong. A hold's size is needed only where
     /// deals are searched for.
     pub fn read(args: &Args, statics: &StaticData, needs_cargo: bool) -> Result<Self, Vec<String>> {
@@ -308,6 +363,8 @@ impl Options {
                 hide_flagged: false,
                 bids: BidFilter::default(),
                 include_npc: false,
+                market: true,
+                assets: false,
             },
         };
         let mut mistakes: Vec<Mistake> = Field::ALL
@@ -384,8 +441,17 @@ impl Options {
                 query.structures = true;
                 Ok(())
             }
+            Field::Market => {
+                params.market = text != OFF;
+                Ok(())
+            }
             Field::Contracts => {
                 query.contracts = true;
+                Ok(())
+            }
+            Field::Assets => {
+                query.assets = true;
+                params.assets = true;
                 Ok(())
             }
             Field::ContractScanCount => {
@@ -523,6 +589,50 @@ mod tests {
     }
 
     #[test]
+    fn the_market_is_a_source_unless_no_market_is_given_and_is_a_flag_without_a_value() {
+        let on = read(&["--cargo", "1"]).unwrap();
+        assert!(on.params.market, "on by default");
+        assert!(on.has_source());
+        let off = read(&["--cargo", "1", "--no-market"]).unwrap();
+        assert!(!off.params.market);
+        // Only the market changes: the query and the rest of the parameters stay.
+        assert_eq!(on.query, off.query);
+        assert_eq!(
+            Params {
+                market: true,
+                ..off.params
+            },
+            on.params
+        );
+        // The option turns it off; its key and the settings are positive.
+        assert!(Field::Market.is_flag() && Field::Market.is_on_by_default());
+        assert!(!Field::Contracts.is_on_by_default());
+        assert_eq!(Field::Market.option(), "--no-market");
+        assert_eq!(Field::Market.key(), "market");
+        // Just before --contracts, in the order mistakes are reported too.
+        let at = |field| Field::ALL.iter().position(|it| *it == field).unwrap();
+        assert_eq!(at(Field::Market) + 1, at(Field::Contracts));
+        // On where nothing is set, off where set to off, and turned on again it is set to nothing.
+        let mut settings = Settings::default();
+        assert!(settings.flag(Field::Market) && !settings.has(Field::Market));
+        settings.set_flag(Field::Market, false);
+        assert!(!settings.flag(Field::Market) && settings.has(Field::Market));
+        settings.set_flag(Field::Market, false);
+        assert!(!settings.flag(Field::Market), "off twice is off");
+        settings.set_flag(Field::Market, true);
+        assert!(settings.flag(Field::Market) && !settings.has(Field::Market));
+        let given = Settings::from_args(&Args::parse(["--no-market".to_string()]).unwrap());
+        assert!(!given.flag(Field::Market));
+        // The other flags are set where they are on.
+        settings.set_flag(Field::Contracts, true);
+        assert!(settings.flag(Field::Contracts) && settings.has(Field::Contracts));
+        // A source is on while either is: only both off leave none.
+        assert!(!off.has_source());
+        let both = read(&["--cargo", "1", "--no-market", "--contracts"]).unwrap();
+        assert!(!both.params.market && both.has_source());
+    }
+
+    #[test]
     fn contracts_are_off_unless_asked_for_and_are_a_flag_without_a_value() {
         assert!(!read(&["--cargo", "1"]).unwrap().query.contracts);
         let on = read(&["--cargo", "1", "--contracts"]).unwrap();
@@ -540,6 +650,37 @@ mod tests {
         let mut settings = Settings::default();
         settings.set_flag(Field::Contracts, true);
         assert_eq!(settings.get(Field::Contracts), Some(""));
+    }
+
+    #[test]
+    fn assets_are_off_unless_asked_for_are_a_flag_and_are_a_source() {
+        let off = read(&["--cargo", "1"]).unwrap();
+        assert!(!off.query.assets && !off.params.assets);
+        let on = read(&["--cargo", "1", "--assets"]).unwrap();
+        // The scan reads them and the search carries them; nothing else changes.
+        assert!(on.query.assets && on.params.assets);
+        assert_eq!(
+            Query {
+                assets: false,
+                ..on.query.clone()
+            },
+            off.query
+        );
+        assert_eq!(
+            Params {
+                assets: false,
+                ..on.params
+            },
+            off.params
+        );
+        // After the count of contracts, in the order mistakes are reported too.
+        let at = |field| Field::ALL.iter().position(|it| *it == field).unwrap();
+        assert_eq!(at(Field::ContractScanCount) + 1, at(Field::Assets));
+        // With the market off, the assets alone are a source.
+        let alone = read(&["--cargo", "1", "--no-market", "--assets"]).unwrap();
+        assert!(!alone.params.market && alone.has_source());
+        let given = Settings::from_args(&Args::parse(["--assets".to_string()]).unwrap());
+        assert!(given.flag(Field::Assets) && given.has(Field::Assets));
     }
 
     #[test]
@@ -885,7 +1026,12 @@ mod tests {
                 args.push("1".to_string());
             }
             let settings = Settings::from_args(&Args::parse(args).unwrap());
-            let expected = if field.is_flag() { "" } else { "1" };
+            // Each option sets its field; --no-market sets the market's to off.
+            let expected = match (field.is_flag(), field) {
+                (false, _) => "1",
+                (true, Field::Market) => "false",
+                (true, _) => "",
+            };
             assert_eq!(settings.get(field), Some(expected), "{field:?}");
         }
     }

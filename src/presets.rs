@@ -1,6 +1,6 @@
 //! The filters form's fields kept under a name, to load again instead of typing them (ADR 0033).
 //!
-//! A [`Preset`] is a name and the text of each of the form's eighteen [`FIELDS`] as it was typed,
+//! A [`Preset`] is a name and the text of each of the form's twenty [`FIELDS`] as it was typed,
 //! an empty field included, so that loading one gives the same form. The bids form is not part of
 //! it. The file is `presets.json`, read and written through a [`TextStore`] as `settings.json` is,
 //! by name and in the order saved. The page does not read it: it offers no presets.
@@ -14,7 +14,7 @@ use std::io;
 const FILE: &str = "presets.json";
 
 /// The fields of the filters form, in its order. A preset has these and no others.
-pub const FIELDS: [Field; 18] = [
+pub const FIELDS: [Field; 20] = [
     Field::From,
     Field::To,
     Field::FromSecurity,
@@ -31,7 +31,9 @@ pub const FIELDS: [Field; 18] = [
     Field::MinItemRoi,
     Field::Accounting,
     Field::Structures,
+    Field::Market,
     Field::Contracts,
+    Field::Assets,
     Field::ContractScanCount,
 ];
 
@@ -82,11 +84,10 @@ impl Preset {
     pub fn over(&self, base: &Settings) -> Settings {
         let mut settings = base.clone();
         for (&field, value) in &self.values {
-            let typed = match value {
-                Value::Flag(on) => on.then_some(""),
-                Value::Text(text) => Some(text.as_str()),
-            };
-            settings.set_typed(field, typed);
+            match value {
+                Value::Flag(on) => settings.set_flag(field, *on),
+                Value::Text(text) => settings.set_typed(field, Some(text)),
+            }
         }
         settings
     }

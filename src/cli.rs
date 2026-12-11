@@ -76,6 +76,12 @@ const OPTIONS: &[Spec] = &[
         "Include player structures, flagged. Whether you can dock there is not known",
     ),
     flag(
+        "--no-market",
+        "Leave the market's sell orders out of the sources, so that goods come from contracts or \
+         assets only. With neither --contracts nor --assets a scan asks ESI for nothing. The \
+         market is a source by default",
+    ),
+    flag(
         "--contracts",
         "Buy public item-exchange contracts too, asking ESI for the items of up to \
          --contract-scan-count of them a scan, and the view the rest between scans. Off by default",
@@ -85,6 +91,12 @@ const OPTIONS: &[Spec] = &[
         "N",
         "How many contracts a scan asks the items of with --contracts, newest first: 1 to 50000. \
          500 by default",
+    ),
+    flag(
+        "--assets",
+        "Haul the items in the logged-in characters' hangars too, valued at what the best bid \
+         where they are pays after tax. A deal carries one character's assets. Needs --login with \
+         the assets scope. The view has it as the Assets checkbox. Off by default",
     ),
     with(
         "--cargo",
@@ -203,13 +215,15 @@ const OPTIONS: &[Spec] = &[
     ),
     flag(
         "--login",
-        "Log in one more EVE character, for setting waypoints: print the address of EVE's login \
-         page, and wait for its answer on 127.0.0.1 and ::1. The characters logged in before stay. \
-         Needs the application's client ID and port in sso.json in the configuration directory",
+        "Log in one more EVE character, for setting waypoints and reading its assets: print the \
+         address of EVE's login page, and wait for its answer on 127.0.0.1 and ::1. The \
+         characters logged in before stay. Needs the application's client ID and port in \
+         sso.json in the configuration directory",
     ),
     flag(
         "--list",
-        "Print the EVE characters logged in, each with its number",
+        "Print the EVE characters logged in, each with its number, and whether its login lacks \
+         the assets scope",
     ),
     maybe(
         "--logout",
@@ -345,7 +359,7 @@ const NOTES: &[&str] = &[
      level, and half of it at Amarr VIII (Oris) - Emperor Family Academy before 2027-05-10, by \
      CCP's notes and not verified in game.",
     "The bid filters leave a best bid out of the prices until the ones behind it pass, and never \
-     look at what is bought. Each is off unless set. NPC buy orders are left out, entirely, unless \
+     look at what is bought, nor at the value of an asset. Each is off unless set. NPC buy orders are left out, entirely, unless \
      --include-npc-orders is given: an order lasting over 90 days at a station whose owning \
      corporation lists its type as demand is taken to be one, which is not verified in game \
      outside The Forge. With the flag they are never filtered and count towards the figures of \
@@ -648,7 +662,60 @@ mod tests {
         ] {
             assert!(row.contains(part), "{part} in {row}");
         }
-        // Its row follows --structures, as the help's does.
+    }
+
+    #[test]
+    fn assets_are_a_flag_after_the_contracts_in_the_help_and_the_readme_and_off_by_default() {
+        let spec = OPTIONS.iter().find(|spec| spec.name == "--assets").unwrap();
+        assert!(spec.value.is_none(), "a flag takes no value");
+        let args = Args::parse(["--assets".to_string()]).unwrap();
+        assert!(args.has("--assets"));
+        let help: String = help().split_whitespace().collect::<Vec<_>>().join(" ");
+        for part in [
+            "--assets Haul the items in the logged-in characters' hangars too",
+            "A deal carries one character's assets",
+            "Off by default",
+        ] {
+            assert!(help.contains(part), "{part} in {help}");
+        }
+        let readme = include_str!("../README.md");
+        let row = readme.lines().find(|line| line.starts_with("| `--assets`"));
+        let row = row.expect("a row for --assets");
+        for part in ["Off by default", "`--login`", "best bid", "`--budget`"] {
+            assert!(row.contains(part), "{part} in {row}");
+        }
+        // After the contracts and their count in the help (ADR 0037).
+        let names: Vec<&str> = OPTIONS.iter().map(|spec| spec.name).collect();
+        let at = |name: &str| names.iter().position(|it| *it == name).unwrap();
+        assert_eq!(at("--assets"), at("--contract-scan-count") + 1);
+    }
+
+    #[test]
+    fn no_market_is_a_flag_in_the_help_and_the_readme_that_say_the_market_is_on_by_default() {
+        let spec = OPTIONS
+            .iter()
+            .find(|spec| spec.name == "--no-market")
+            .unwrap();
+        assert!(spec.value.is_none(), "a flag takes no value");
+        let args = Args::parse(["--no-market".to_string()]).unwrap();
+        assert!(args.has("--no-market"));
+        let help: String = help().split_whitespace().collect::<Vec<_>>().join(" ");
+        for part in [
+            "--no-market Leave the market's sell orders out of the sources",
+            "a scan asks ESI for nothing",
+            "The market is a source by default",
+        ] {
+            assert!(help.contains(part), "{part} in {help}");
+        }
+        let readme = include_str!("../README.md");
+        let row = readme
+            .lines()
+            .find(|line| line.starts_with("| `--no-market`"));
+        let row = row.expect("a row for --no-market");
+        for part in ["sell orders", "`--contracts`", "On by default"] {
+            assert!(row.contains(part), "{part} in {row}");
+        }
+        // Its row follows --structures and comes before --contracts, in the help as in the README.
         let rows: Vec<&str> = readme
             .lines()
             .filter(|line| line.starts_with("| `--"))
@@ -657,10 +724,12 @@ mod tests {
             rows.iter()
                 .position(|row| row.starts_with(&format!("| `{name}")))
         };
-        assert_eq!(at("--contracts"), at("--structures").map(|at| at + 1));
+        assert_eq!(at("--no-market"), at("--structures").map(|at| at + 1));
+        assert_eq!(at("--contracts"), at("--no-market").map(|at| at + 1));
         let names: Vec<&str> = OPTIONS.iter().map(|spec| spec.name).collect();
         let at = |name: &str| names.iter().position(|it| *it == name).unwrap();
-        assert_eq!(at("--contracts"), at("--structures") + 1);
+        assert_eq!(at("--no-market"), at("--structures") + 1);
+        assert_eq!(at("--contracts"), at("--no-market") + 1);
     }
 
     #[test]

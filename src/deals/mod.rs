@@ -119,6 +119,14 @@ pub struct Params {
     /// Lets NPC buy orders take part (ADR 0029). Without it they are neither sold to nor counted
     /// by the bid filters. NPC sell orders are always used.
     pub include_npc: bool,
+    /// Whether the market's sell orders are a source (ADR 0037). Without it, goods are bought
+    /// only from contracts; the buy orders are used as before, and so are the sell orders that
+    /// the bid filters compare with.
+    pub market: bool,
+    /// Whether the characters' assets that the scan read are a source (ADR 0037): each
+    /// character's are filled with the market goods and contracts on their own, beside the deal
+    /// without assets.
+    pub assets: bool,
 }
 
 impl Params {
@@ -200,6 +208,47 @@ pub struct LotItem {
     /// Of the units, those of a ship, which ESI cannot say is assembled: an assembled one takes
     /// more room than its packaged volume says and has to be repackaged at the source (ADR 0030).
     pub assembled: u64,
+    /// What is sold into each buy order.
+    pub bids: Vec<Sold>,
+    pub flags: Flags,
+}
+
+/// A character's assets carried in a deal (ADR 0037): one character a deal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Assets {
+    pub character: u64,
+    /// As the login named it, printable.
+    pub name: String,
+    /// The most profitable first.
+    pub lines: Vec<AssetLine>,
+}
+
+impl Assets {
+    /// What the assets carried count as costing, at the source's best bid after tax: part of the
+    /// deal's cost, and not paid.
+    pub fn cost(&self) -> f64 {
+        self.lines.iter().map(|line| line.cost).sum()
+    }
+}
+
+/// The units of one type a character holds at the source and carries (ADR 0037).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssetLine {
+    pub type_id: i32,
+    /// What the character holds of it at the source, of which `units` are carried.
+    pub held: u64,
+    pub units: u64,
+    /// What a unit counts as costing: the best usable bid at the source after the sales tax
+    /// there, or 0 with none. It is not paid, and spends nothing of the budget.
+    pub value: f64,
+    /// Of the units carried, at `value`.
+    pub cost: f64,
+    /// Before tax.
+    pub sale: f64,
+    pub profit: f64,
+    pub volume: f64,
+    /// The least a unit sells for.
+    pub lowest_bid: f64,
     /// What is sold into each buy order.
     pub bids: Vec<Sold>,
     pub flags: Flags,
@@ -300,7 +349,8 @@ pub struct Deal {
     pub from: Spot,
     pub to: Spot,
     pub jumps: u16,
-    /// Of the goods alone, contracts included.
+    /// Of the goods alone, contracts included, and the assets' at what they would sell for at the
+    /// source (ADR 0037), which is not paid.
     pub cost: f64,
     /// Before tax.
     pub sale: f64,
@@ -318,6 +368,9 @@ pub struct Deal {
     /// The contracts bought whole, the most profitable first. Their prices are in the cost, the
     /// sale of their carried items in the sale, and those items' volume in the volume.
     pub lots: Vec<Lot>,
+    /// The assets of one character that the deal carries, which its cost, sale, profit and volume
+    /// count; `None` for a deal without assets (ADR 0037).
+    pub assets: Option<Assets>,
     /// When ESI took the oldest of the books used, in unix seconds.
     pub as_of: Option<i64>,
     pub flags: Flags,
@@ -343,23 +396,32 @@ impl Deal {
         per_jump(self.profit, self.jumps)
     }
 
-    /// The types of the items carried: the market lines', and those of each contract's items that
-    /// are carried. A type in two of them is one item. A re-check fetches a listing for each.
+    /// The types of the items carried: the market lines', those of each contract's items that
+    /// are carried, and the assets'. A type in two of them is one item. A re-check fetches a
+    /// listing for each.
     pub fn carried_types(&self) -> BTreeSet<i32> {
         let lines = self.lines.iter().map(|line| line.type_id);
         let sold = self.lots.iter().flat_map(|lot| &lot.items);
         let sold = sold
             .filter(|item| item.carried > 0)
             .map(|item| item.type_id);
-        lines.chain(sold).collect()
+        let held = self.assets.iter().flat_map(|assets| &assets.lines);
+        let held = held.map(|line| line.type_id);
+        lines.chain(sold).chain(held).collect()
     }
 
-    /// The letters of the flags, and `C` after them when the deal buys a contract. `C` marks and
-    /// does not warn, so it is not in [`Flags`], which `--hide-flagged` and the warnings read
-    /// (ADR 0030).
+    /// The character whose assets the deal carries, `None` for a deal without assets.
+    pub fn character(&self) -> Option<u64> {
+        self.assets.as_ref().map(|assets| assets.character)
+    }
+
+    /// The letters of the flags, and `C` after them when the deal buys a contract, then `A` when
+    /// it carries a character's assets. `C` and `A` mark and do not warn, so they are not in
+    /// [`Flags`], which `--hide-flagged` and the warnings read (ADR 0030, ADR 0037).
     pub fn letters(&self) -> String {
         let contract = if self.lots.is_empty() { "" } else { "C" };
-        format!("{}{contract}", self.flags.letters())
+        let assets = if self.assets.is_none() { "" } else { "A" };
+        format!("{}{contract}{assets}", self.flags.letters())
     }
 
     /// The goods and the extra cost.
@@ -432,5 +494,72 @@ mod tests {
             assert_eq!(SortKey::parse(&key.name().to_uppercase()), Ok(key));
         }
         assert!(SortKey::parse("best").is_err());
+    }
+
+    #[test]
+    fn a_deal_is_marked_with_c_for_a_contract_and_a_for_assets_after_the_flags() {
+        let spot = Spot {
+            system: 1,
+            location: 1,
+        };
+        let mut deal = Deal {
+            from: spot,
+            to: spot,
+            jumps: 1,
+            cost: 1.0,
+            sale: 2.0,
+            profit: 1.0,
+            extra: Extra::default(),
+            min_item_roi: 0.0,
+            volume: 1.0,
+            lines: Vec::new(),
+            lots: Vec::new(),
+            assets: None,
+            as_of: None,
+            flags: Flags::default(),
+            own_tax: None,
+            others: Vec::new(),
+        };
+        let lot = Lot {
+            contract_id: 7,
+            price: 1.0,
+            title: None,
+            issuer_id: None,
+            expires: 0,
+            items: Vec::new(),
+            sale: 0.0,
+            profit: 0.0,
+            volume: 0.0,
+            viable: 0.0,
+            total_volume: 0.0,
+            flags: Flags::default(),
+        };
+        let assets = Assets {
+            character: 1,
+            name: "Pilot".to_string(),
+            lines: Vec::new(),
+        };
+        deal.lots = vec![lot];
+        assert_eq!(deal.letters(), "C");
+        deal.assets = Some(assets);
+        assert_eq!(
+            deal.letters(),
+            "CA",
+            "assets come after the contract's mark"
+        );
+        deal.lots.clear();
+        assert_eq!(deal.letters(), "A");
+        deal.flags = Flags {
+            price: true,
+            single: true,
+            new: true,
+            structure: true,
+        };
+        assert_eq!(deal.letters(), "P1NSA");
+        // Neither mark is a flag: `--hide-flagged` and the warnings read `flags` alone.
+        deal.flags = Flags::default();
+        assert!(!deal.flags.any());
+        deal.assets = None;
+        assert_eq!(deal.letters(), "");
     }
 }

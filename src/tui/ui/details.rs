@@ -1,14 +1,19 @@
 //! The details of the selected deal.
 
 use super::*;
-use crate::deals::change::{Change, Figures, LotChange, LotFigures, LotItemFigures};
+use crate::deals::change::{
+    AssetChange, AssetFigures, Change, Figures, LotChange, LotFigures, LotItemFigures,
+};
 use crate::deals::{LotItem, LotUse};
 use crate::favorites::Favorite;
-use crate::report::{lot_head, lot_item_entry, lot_item_label, raised_text};
+use crate::format::printable;
+use crate::report::{asset_units, lot_head, lot_item_entry, lot_item_label, raised_text};
 use crate::tui::row::Checked;
 use std::collections::{BTreeMap, BTreeSet};
 
 const COLUMNS: [&str; 5] = ["units", "buy up to", "sell down to", "profit", "m3"];
+/// The columns of a character's assets carried (ADR 0037).
+const ASSET_COLUMNS: [&str; 5] = ["units", "cost at source", "sells for", "profit", "m3"];
 /// The columns of a contract's items. Then come the flags and what is done with the item.
 const LOT_COLUMNS: [&str; 4] = ["units", "carried", "sells for", "m3"];
 
@@ -151,6 +156,7 @@ pub(super) fn lines(row: &Row, width: usize, now: i64, least: f64) -> Vec<Styled
         add(String::new(), 0, plain);
         lines.extend(items(row, width));
     }
+    lines.extend(assets(row, width));
     lines.extend(lots(
         row,
         width,
@@ -351,6 +357,56 @@ fn items(row: &Row, width: usize) -> Vec<Styled> {
     grid(head, &COLUMNS, "flags", &entries, width)
 }
 
+/// The character's assets that the deal carries, after an empty row: whose they are, what they
+/// count as costing and sell for, and each type with its units, its cost at the source and its
+/// sale (ADR 0037). They are not bought, so the cost is not paid.
+fn assets(row: &Row, width: usize) -> Vec<Styled> {
+    let Some(assets) = &row.deal.assets else {
+        return Vec::new();
+    };
+    let (plain, bold) = (Style::new(), Style::new().bold());
+    let sale: f64 = assets.lines.iter().map(|line| line.sale).sum();
+    let profit: f64 = assets.lines.iter().map(|line| line.profit).sum();
+    let text = format!(
+        "Assets of {}, held at the source and not bought. They count as costing {}, the best bid \
+         there after tax, which is not paid, and sell for {}, profit {}",
+        printable(&assets.name),
+        short(assets.cost()),
+        short(sale),
+        short(profit)
+    );
+    let mut lines = vec![(String::new(), plain)];
+    lines.extend(wrap(&text, width, 2).into_iter().map(|row| (row, bold)));
+    let entries: Vec<Entry> = assets
+        .lines
+        .iter()
+        .zip(&row.asset_items)
+        .map(|(line, name)| Entry {
+            name: name.clone(),
+            cells: vec![
+                asset_units(line.units, line.held),
+                short(line.cost),
+                short(line.sale),
+                short(line.profit),
+                format_number(line.volume, 1),
+            ],
+            tail: line.flags.letters(),
+            style: match line.flags.any() {
+                true => Style::new().yellow(),
+                false => Style::new(),
+            },
+        })
+        .collect();
+    lines.extend(grid(
+        "item".to_string(),
+        &ASSET_COLUMNS,
+        "flags",
+        &entries,
+        width,
+    ));
+    lines
+}
+
 /// The colour of a contract's item by what is done with it: green for those needed for the viable
 /// volume, cyan for the other carried ones, and dimmed for those left behind.
 fn lot_style(item: &LotItem) -> Style {
@@ -526,6 +582,10 @@ fn findings(checked: &Checked, when: &str) -> Vec<Styled> {
     for (name, change) in &checked.changes {
         entries.push((format!("{name}: {}", change_text(change)), Style::new()));
     }
+    for (name, change) in &checked.assets {
+        let text = asset_change_text(change);
+        entries.push((format!("Asset {name}: {text}"), Style::new()));
+    }
     for lot in &checked.lots {
         let text = lot_change_text(lot, &checked.lot_names);
         entries.push((
@@ -533,7 +593,7 @@ fn findings(checked: &Checked, when: &str) -> Vec<Styled> {
             Style::new(),
         ));
     }
-    for problem in &checked.problems {
+    for problem in checked.problems.iter().chain(&checked.assets_problem) {
         entries.push((format!("! {problem}"), Style::new().red()));
     }
     entries
@@ -591,6 +651,54 @@ fn lot_change_text(change: &LotChange, names: &BTreeMap<i32, String>) -> String 
     match parts.is_empty() {
         true => "by less than is shown".to_string(),
         false => parts.join(", "),
+    }
+}
+
+/// What changed in a type of the character's assets: that it is no longer carried, or came, or
+/// its units carried, units held, cost at the source, price sold down to and profit (ADR 0037).
+fn asset_change_text(change: &AssetChange) -> String {
+    let all = |figures: &AssetFigures| {
+        let noun = if (figures.units, figures.held) == (1, 1) {
+            "unit"
+        } else {
+            "units"
+        };
+        format!(
+            "{} {noun}, cost at source {}, sell down to {}, profit {}",
+            asset_units(figures.units, figures.held),
+            format_number(figures.value, 2),
+            format_number(figures.lowest_bid, 2),
+            short(figures.profit)
+        )
+    };
+    match (&change.before, &change.after) {
+        (Some(before), None) => format!("no longer carried, was {}", all(before)),
+        (None, Some(after)) => format!("new, {}", all(after)),
+        (Some(before), Some(after)) => {
+            // A figure that moved, as it reads before and after.
+            let diff = |name: &str, before: f64, after: f64, decimals| {
+                let (before, after) = (
+                    format_number(before, decimals),
+                    format_number(after, decimals),
+                );
+                (before != after).then(|| format!("{name} {before} to {after}"))
+            };
+            let profit = (short(before.profit) != short(after.profit))
+                .then(|| format!("profit {} to {}", short(before.profit), short(after.profit)));
+            let parts = [
+                diff("units", before.units as f64, after.units as f64, 0),
+                diff("held", before.held as f64, after.held as f64, 0),
+                diff("cost at source", before.value, after.value, 2),
+                diff("sell down to", before.lowest_bid, after.lowest_bid, 2),
+                profit,
+            ];
+            let parts: Vec<String> = parts.into_iter().flatten().collect();
+            match parts.is_empty() {
+                true => "by less than is shown".to_string(),
+                false => parts.join(", "),
+            }
+        }
+        (None, None) => String::new(),
     }
 }
 

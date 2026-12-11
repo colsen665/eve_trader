@@ -47,6 +47,7 @@ fn deal(from: Spot, to: Spot, profit: f64) -> Deal {
         volume: 50.0,
         lines: Vec::new(),
         lots: Vec::new(),
+        assets: None,
         as_of: Some(1000),
         flags: Flags::default(),
         own_tax: None,

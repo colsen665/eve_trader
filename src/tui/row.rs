@@ -1,9 +1,9 @@
 //! What the view shows of a search, with every name looked up, so drawing needs nothing else.
 
-use crate::deals::change::{Change, LotChange, changes, lot_changes};
+use crate::deals::change::{AssetChange, Change, LotChange, asset_changes, changes, lot_changes};
 use crate::deals::flags::Flags;
 use crate::deals::{Deal, Extra, Lot, Spot};
-use crate::engine::{Engine, Filter, LeftOut, Loaded, Rechecked};
+use crate::engine::{AssetScan, Engine, Filter, LeftOut, Loaded, Rechecked};
 use crate::favorites::{self, Favorite, Figures, Finding};
 use crate::market::contracts::ContractScan;
 use crate::market::query::Query;
@@ -33,6 +33,9 @@ pub struct Row {
     pub items: Vec<String>,
     /// The names of the items of each of the deal's contracts, in the order of its items.
     pub lot_items: Vec<Vec<String>>,
+    /// The names of the items of the character's assets that the deal carries, in the order of
+    /// their lines (ADR 0037).
+    pub asset_items: Vec<String>,
     /// The names of the deal's other delivery places, in their order.
     pub others: Vec<String>,
     /// The deal's items that are of interest for its hold (ADR 0015).
@@ -67,6 +70,7 @@ impl Row {
                 .collect(),
             items: item_names(&deal, engine),
             lot_items: lot_item_names(&deal, engine),
+            asset_items: asset_item_names(&deal, engine),
             others: deal.others.iter().map(|other| place(other.to)).collect(),
             of_interest: BTreeSet::new(),
             checked: None,
@@ -120,6 +124,7 @@ impl Row {
             route: Vec::new(),
             items: Vec::new(),
             lot_items: Vec::new(),
+            asset_items: Vec::new(),
             others: Vec::new(),
             of_interest: BTreeSet::new(),
             checked: None,
@@ -127,10 +132,10 @@ impl Row {
         }
     }
 
-    /// Whether it has a deal to carry, rather than a favorite's figures alone: market goods or a
-    /// contract.
+    /// Whether it has a deal to carry, rather than a favorite's figures alone: market goods, a
+    /// contract, or a character's assets.
     pub fn has_deal(&self) -> bool {
-        !self.deal.lines.is_empty() || !self.deal.lots.is_empty()
+        !self.deal.lines.is_empty() || !self.deal.lots.is_empty() || self.deal.assets.is_some()
     }
 
     /// The pair of stations of its deal, by their locations.
@@ -162,12 +167,14 @@ impl Row {
     }
 
     /// Whether `text`, in lower case, is in a name of a station, system, or item of the deal, those
-    /// of its contracts included.
+    /// of its contracts and assets included, or the name of the character whose assets it carries.
     pub fn matches(&self, text: &str) -> bool {
         [&self.from, &self.to, &self.from_system, &self.to_system]
             .into_iter()
             .chain(&self.items)
             .chain(self.lot_items.iter().flatten())
+            .chain(&self.asset_items)
+            .chain(self.deal.assets.iter().map(|assets| &assets.name))
             .any(|name| name.to_lowercase().contains(text))
     }
 }
@@ -188,6 +195,7 @@ fn figures_deal(favorite: &Favorite) -> Deal {
         volume: figures.volume,
         lines: Vec::new(),
         lots: Vec::new(),
+        assets: None,
         as_of: Some(figures.seen),
         flags: Flags::default(),
         own_tax: None,
@@ -276,6 +284,11 @@ fn lot_item_names(deal: &Deal, engine: &Engine) -> Vec<Vec<String>> {
     deal.lots.iter().map(names).collect()
 }
 
+fn asset_item_names(deal: &Deal, engine: &Engine) -> Vec<String> {
+    let lines = deal.assets.iter().flat_map(|assets| &assets.lines);
+    lines.map(|line| item_name(line.type_id, engine)).collect()
+}
+
 /// The names of the types that the changes of contracts speak of.
 fn lot_changes_names(lots: &[LotChange], engine: &Engine) -> BTreeMap<i32, String> {
     let sides = lots.iter().flat_map(|lot| [&lot.before, &lot.after]);
@@ -320,6 +333,11 @@ pub struct Checked {
     pub changes: Vec<(String, Change)>,
     /// The contracts that changed (ADR 0030).
     pub lots: Vec<LotChange>,
+    /// The types of the character's assets that changed, with their names (ADR 0037).
+    pub assets: Vec<(String, AssetChange)>,
+    /// Why the character's assets could not be read again, when they could not, which the listings'
+    /// `problems` do not say (ADR 0037).
+    pub assets_problem: Option<String>,
     /// The names of the items of those contracts, by type.
     pub lot_names: BTreeMap<i32, String>,
     pub without: Option<Without>,
@@ -385,17 +403,20 @@ impl Row {
         let now = now.or(found.left_out.as_ref().map(|left_out| &left_out.deal));
         let changed = changes(&self.deal, now);
         let lots_changed = lot_changes(&self.deal, now);
+        let assets_changed = asset_changes(&self.deal, now);
         let params = &options.params;
         let types = self.deal.carried_types();
         let whole = types.iter().filter(|id| !found.unreplaced.contains(id));
         let items = (whole.count(), types.len());
-        let same = changed.is_empty() && lots_changed.is_empty();
+        let same = changed.is_empty() && lots_changed.is_empty() && assets_changed.is_empty();
+        let problems = found.problems;
+        let assets_problem = found.assets_problem;
         let state = match &found.deal {
             _ if !found.replaced => State::Failed,
             None if found.left_out.is_some() => State::Filtered,
             None => State::Gone,
             Some(deal) if !deal.meets_minimums(params) => State::BelowMinimum,
-            Some(_) if same && found.problems.is_empty() => State::Same,
+            Some(_) if same && problems.is_empty() && assets_problem.is_none() => State::Same,
             Some(_) if same => State::Partly,
             Some(_) => State::Changed,
         };
@@ -408,9 +429,11 @@ impl Row {
                 after: Some(totals(&self.deal)),
                 changes: Vec::new(),
                 lots: Vec::new(),
+                assets: Vec::new(),
+                assets_problem,
                 lot_names: BTreeMap::new(),
                 without: None,
-                problems: found.problems,
+                problems,
                 items,
                 earlier: self.lost().cloned().map(Box::new),
             });
@@ -423,6 +446,11 @@ impl Row {
             after: found.deal.as_ref().map(totals),
             lot_names: lot_changes_names(&lots_changed, engine),
             lots: lots_changed,
+            assets: assets_changed
+                .into_iter()
+                .map(|change| (item_name(change.type_id, engine), change))
+                .collect(),
+            assets_problem,
             changes: changed
                 .into_iter()
                 .map(|change| (item_name(change.type_id, engine), change))
@@ -430,7 +458,7 @@ impl Row {
             without: found
                 .left_out
                 .map(|left_out| Without::new(&left_out, options)),
-            problems: found.problems,
+            problems,
             items,
             earlier: None,
         });
@@ -442,6 +470,7 @@ impl Row {
             };
             row.items = item_names(&row.deal, engine);
             row.lot_items = lot_item_names(&row.deal, engine);
+            row.asset_items = asset_item_names(&row.deal, engine);
             row.mark(&engine.interest_types(params.limits.cargo));
         }
         row
@@ -510,6 +539,7 @@ impl Results {
         let mut warnings = warnings(&loaded.books, &engine.statics);
         warnings.extend(loaded.averages_error.clone());
         warnings.extend(loaded.contracts.iter().flat_map(ContractScan::warnings));
+        warnings.extend(loaded.assets.iter().flat_map(AssetScan::warnings));
         warnings.extend(engine.interest.lock().unwrap().note.clone());
         let results = Self {
             rows,
@@ -611,6 +641,41 @@ mod tests {
         }
         drop(names);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_deal_of_assets_alone_is_a_deal_and_its_names_and_character_are_looked_in() {
+        use crate::tui::test_support::with_assets;
+        let mut only = with_assets();
+        only.deal.lines.clear();
+        only.items.clear();
+        assert!(only.has_deal(), "assets are something to carry");
+        only.deal.assets = None;
+        assert!(!only.has_deal());
+        let row = with_assets();
+        for text in ["gamma rig", "delta ore", "epsilon", "pilot"] {
+            assert!(row.matches(text), "{text}");
+        }
+        assert!(!row.matches("zeta"));
+        assert!(!self::row(0).matches("pilot"));
+    }
+
+    #[tokio::test]
+    async fn a_row_has_the_names_of_the_assets_it_carries() {
+        let client = Arc::new(EsiClient::new(EsiConfig::default()));
+        let dir = scratch_dir("row_asset_names");
+        let engine = Engine::new(world(&[(1, 0.9, 1)], &[]), client, &dir);
+        let names = engine.names.lock().unwrap();
+        let mut deal = crate::tui::test_support::with_assets().deal;
+        let assets = deal.assets.as_mut().unwrap();
+        assets.lines.truncate(2);
+        let row = Row::new(deal, &Query::default(), &engine, &names);
+        // The static data of the test world has no such types, so each is named by its number.
+        assert_eq!(row.asset_items, ["type 21", "type 22"]);
+        assert_eq!(
+            row.deal.assets.as_ref().unwrap().lines.len(),
+            row.asset_items.len()
+        );
     }
 
     #[test]

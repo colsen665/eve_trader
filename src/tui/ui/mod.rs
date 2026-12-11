@@ -37,7 +37,7 @@ use text::{cut, distinct, pad_end, tail, width_of, wrap, wrap_parts};
 
 pub(super) const MIN_WIDTH: u16 = 80;
 
-/// The eighteen filters need this much, with room for a note and a mistake under them.
+/// The filters need this much, with room for a note and a mistake under them.
 pub(super) const MIN_HEIGHT: u16 = 24;
 
 /// What is drawn and is not part of the state.
@@ -185,12 +185,20 @@ fn places(settings: &Settings) -> String {
         true => ", with structures",
         false => "",
     };
+    let market = match settings.flag(Field::Market) {
+        false => ", without the market",
+        true => "",
+    };
     let contracts = match settings.has(Field::Contracts) {
         true => ", with contracts",
         false => "",
     };
+    let assets = match settings.has(Field::Assets) {
+        true => ", with assets",
+        false => "",
+    };
     format!(
-        "{} ({}) to {} ({}), route {}{jumps}{structures}{contracts}",
+        "{} ({}) to {} ({}), route {}{jumps}{structures}{market}{contracts}{assets}",
         get(Field::From, "any"),
         get(Field::FromSecurity, "0.5.."),
         get(Field::To, "any"),

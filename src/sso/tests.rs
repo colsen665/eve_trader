@@ -120,7 +120,8 @@ fn the_authorize_url_carries_the_client_the_scope_the_callback_and_the_challenge
         ("client_id", "0123456789abcdef"),
         (
             "scope",
-            "esi-ui.write_waypoint.v1 esi-location.read_location.v1 esi-location.read_online.v1",
+            "esi-ui.write_waypoint.v1 esi-location.read_location.v1 esi-location.read_online.v1 \
+             esi-assets.read_assets.v1",
         ),
         ("code_challenge", challenge.as_str()),
         ("code_challenge_method", "S256"),
@@ -214,6 +215,7 @@ async fn without_the_settings_file_login_says_where_and_how_and_writes_nothing()
         "client_id",
         "port",
         "esi-ui.write_waypoint.v1",
+        "esi-assets.read_assets.v1",
         "http://localhost:PORT/callback",
         "developers.eveonline.com",
     ] {
@@ -659,6 +661,7 @@ fn session_on<S: RefreshStore + Send + Sync + 'static>(
         Saved {
             refresh_token: refresh_token.to_string(),
             character: None,
+            scopes: None,
         },
         plain(),
     )
@@ -696,6 +699,7 @@ async fn the_access_token_is_refreshed_when_it_has_expired_and_a_new_refresh_tok
     let saved = Saved {
         refresh_token: "refresh-1".to_string(),
         character: None,
+        scopes: None,
     };
     store.save(&saved, None).unwrap();
     let session = session_on(&server, store.clone(), "refresh-1");
@@ -844,6 +848,7 @@ async fn a_refusal_followed_by_success_saves_and_says_nothing() {
             &Saved {
                 refresh_token: "refresh-1".to_string(),
                 character: None,
+                scopes: None,
             },
             None,
         )
@@ -1137,6 +1142,7 @@ async fn open_says_there_is_no_login_before_it_looks_at_the_settings() {
             &Saved {
                 refresh_token: "r".to_string(),
                 character: None,
+                scopes: None,
             },
             None,
         )
@@ -1170,6 +1176,7 @@ fn pilot(id: u64, name: &str, refresh_token: &str) -> Saved {
             id,
             name: name.to_string(),
         }),
+        scopes: Some(fit_scopes(SCOPES.iter().map(ToString::to_string).collect())),
     }
 }
 
@@ -1224,11 +1231,13 @@ fn a_login_adds_a_character_and_one_logged_in_again_keeps_its_number() {
     let unnamed = Saved {
         refresh_token: "r-u".to_string(),
         character: None,
+        scopes: None,
     };
     assert_eq!(logins.put(unnamed.clone(), None), Some(4));
     let renewed = Saved {
         refresh_token: "r-u2".to_string(),
         character: None,
+        scopes: None,
     };
     assert_eq!(logins.put(renewed, Some(&unnamed)), Some(4));
     let _ = std::fs::remove_dir_all(dir);
@@ -1245,9 +1254,14 @@ fn the_single_login_of_p13_1_is_character_1_and_is_kept_by_the_next_login() {
         r#"{"refresh_token": "r-old", "character": {"id": 1, "name": "Old Pilot"}}"#,
     )
     .unwrap();
-    assert_eq!(list(&paths).unwrap(), " 1  Old Pilot");
+    // Kept before the scopes were read, so without the assets scope (ADR 0037).
+    let lacking = format!("  (without the scope {ASSETS_SCOPE}: {GRANTS_SCOPE})");
+    assert_eq!(list(&paths).unwrap(), format!(" 1  Old Pilot{lacking}"));
     store.save(&pilot(2, "New Pilot", "r-2"), None).unwrap();
-    assert_eq!(list(&paths).unwrap(), " 1  Old Pilot\n 2  New Pilot");
+    assert_eq!(
+        list(&paths).unwrap(),
+        format!(" 1  Old Pilot{lacking}\n 2  New Pilot")
+    );
     let written = std::fs::read_to_string(store.path()).unwrap();
     assert!(written.starts_with(r#"{"characters":["#), "{written}");
     // An empty object is no login; a damaged file is replaced by a new login alone.
@@ -1529,6 +1543,7 @@ async fn a_refresh_stopped_by_its_caller_still_saves_its_new_refresh_token() {
     let saved = Saved {
         refresh_token: "refresh-1".to_string(),
         character: None,
+        scopes: None,
     };
     store.save(&saved, None).unwrap();
     let session = Arc::new(session_on(&server, store.clone(), "refresh-1"));
@@ -1719,6 +1734,7 @@ fn a_refresh_in_flight_as_the_program_quits_is_waited_for_and_saved() {
     let saved = Saved {
         refresh_token: "refresh-1".to_string(),
         character: None,
+        scopes: None,
     };
     store.save(&saved, None).unwrap();
     let view = tokio::runtime::Runtime::new().unwrap();
@@ -1768,6 +1784,7 @@ fn refusing_once(dir: &Path) -> (TokenFile, RefusesOnce) {
     let saved = Saved {
         refresh_token: "refresh-1".to_string(),
         character: None,
+        scopes: None,
     };
     file.save(&saved, None).unwrap();
     let store = RefusesOnce {
@@ -2072,6 +2089,7 @@ fn the_readme_names_the_files_the_callback_and_the_scope() {
         "`esi-ui.write_waypoint.v1`",
         "`esi-location.read_location.v1`",
         "`esi-location.read_online.v1`",
+        "`esi-assets.read_assets.v1`",
         "`127.0.0.1`",
         "`::1`",
         "`--login`",
@@ -2288,5 +2306,223 @@ async fn a_rate_limited_or_passing_refusal_of_a_refresh_asks_for_no_new_login() 
         }
         assert_eq!(server.requests().len(), 1, "{status}: not sent again");
         assert!(!dir.exists(), "nothing was written");
+    }
+}
+
+/// An access token whose `scp` claim is `scp`, or that has none where it is `None`.
+fn jwt_granting(scp: Option<serde_json::Value>) -> String {
+    let mut claims = serde_json::json!({
+        "sub": "CHARACTER:EVE:2112000001",
+        "name": "Some Pilot",
+        "exp": 2_000_000_000,
+    });
+    if let Some(scp) = scp {
+        claims["scp"] = scp;
+    }
+    format!(
+        "{}.{}.signature",
+        URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","typ":"JWT"}"#),
+        URL_SAFE_NO_PAD.encode(claims.to_string())
+    )
+}
+
+/// The waypoint and location scopes of P13-5, without the assets scope.
+const BEFORE_ASSETS: [&str; 3] = [SCOPES[0], SCOPES[1], SCOPES[2]];
+
+#[test]
+fn the_scopes_of_a_token_are_read_from_a_list_or_one_string() {
+    assert_eq!(ASSETS_SCOPE, "esi-assets.read_assets.v1");
+    assert_eq!(SCOPES[3], ASSETS_SCOPE);
+    let list = jwt_granting(Some(serde_json::json!(SCOPES)));
+    let mut all: Vec<String> = SCOPES.iter().map(ToString::to_string).collect();
+    all.sort();
+    assert_eq!(scopes_of(&list), Some(all));
+    let one = jwt_granting(Some(serde_json::json!(ASSETS_SCOPE)));
+    assert_eq!(scopes_of(&one), Some(vec![ASSETS_SCOPE.to_string()]));
+    assert_eq!(scopes_of(&jwt_granting(None)), None);
+    // Another shape is no claim, and the token's character still reads.
+    let odd = jwt_granting(Some(serde_json::json!({"scope": ASSETS_SCOPE})));
+    assert_eq!(scopes_of(&odd), None);
+    assert!(character_of(&odd).is_some());
+    // Scopes that could not be shown as they are, or are too long, are left out.
+    let long = "x".repeat(101);
+    let unprintable = jwt_granting(Some(serde_json::json!([
+        "a\u{1b}[2Jb",
+        "",
+        long,
+        ASSETS_SCOPE,
+        ASSETS_SCOPE
+    ])));
+    assert_eq!(
+        scopes_of(&unprintable),
+        Some(vec![ASSETS_SCOPE.to_string()])
+    );
+    assert_eq!(scopes_of("not a token"), None);
+}
+
+#[test]
+fn a_login_without_the_assets_scope_is_said_to_lack_it_with_the_login_that_grants_it() {
+    let granted = |scopes: Option<&[&str]>| Saved {
+        scopes: scopes.map(|scopes| scopes.iter().map(ToString::to_string).collect()),
+        ..pilot(1, "Some Pilot", "r-1")
+    };
+    assert!(granted(Some(&SCOPES)).holds_scope(ASSETS_SCOPE));
+    assert!(granted(Some(&SCOPES)).lacking(ASSETS_SCOPE).is_none());
+    for (saved, unnamed) in [
+        (granted(Some(&BEFORE_ASSETS)), false),
+        (granted(None), true),
+    ] {
+        assert!(!saved.holds_scope(ASSETS_SCOPE));
+        // The others are held as before, where the login names them.
+        assert_eq!(
+            saved.holds_scope("esi-ui.write_waypoint.v1"),
+            !unnamed,
+            "{saved:?}"
+        );
+        let error = saved.lacking(ASSETS_SCOPE).unwrap();
+        assert!(error.needs_login());
+        let text = error.to_string();
+        for part in ["Some Pilot", "esi-assets.read_assets.v1", GRANTS_SCOPE] {
+            assert!(text.contains(part), "{part} in {text}");
+        }
+        assert_eq!(text.contains("names no scopes"), unnamed, "{text}");
+    }
+}
+
+#[test]
+fn list_says_which_characters_lack_the_assets_scope() {
+    let dir = scratch_dir("sso_list_scope");
+    let paths = paths(&dir);
+    let store = TokenFile::in_dir(&paths.data);
+    store.save(&pilot(1, "First Pilot", "r-1"), None).unwrap();
+    let before = Saved {
+        scopes: Some(BEFORE_ASSETS.iter().map(ToString::to_string).collect()),
+        ..pilot(2, "Second Pilot", "r-2")
+    };
+    store.save(&before, None).unwrap();
+    assert_eq!(
+        list(&paths).unwrap(),
+        " 1  First Pilot\n 2  Second Pilot  (without the scope esi-assets.read_assets.v1: --login \
+         with the character again grants it, once the application on EVE's developer site has \
+         the scope)"
+    );
+    // The scopes are kept in the file, and left out of it where there are none.
+    let written = std::fs::read_to_string(store.path()).unwrap();
+    assert!(
+        written.contains(r#""scopes":["esi-ui.write_waypoint.v1""#),
+        "{written}"
+    );
+    let unnamed = Logins {
+        characters: vec![Saved {
+            scopes: None,
+            ..pilot(3, "Third Pilot", "r-3")
+        }],
+    };
+    assert!(!unnamed.text().contains("scopes"), "{}", unnamed.text());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// L5 of P19-2's security review: a `scopes` of the wrong kind in the file reads as none, and loses
+/// no login; I1: scopes read back keep only what a token's claim keeps.
+#[test]
+fn scopes_in_the_file_are_read_leniently_and_kept_fit_to_show() {
+    let text = r#"{"characters": [
+        {"refresh_token": "r-1", "character": {"id": 1, "name": "First"}, "scopes": 5},
+        {"refresh_token": "r-2", "character": {"id": 2, "name": "Second"},
+         "scopes": ["esi-assets.read_assets.v1", 7]},
+        {"refresh_token": "r-3", "character": {"id": 3, "name": "Third"}, "scopes": null},
+        {"refresh_token": "r-4", "character": {"id": 4, "name": "Fourth"},
+         "scopes": ["esi-ui.write_waypoint.v1", "a\u001b[2Jb", "c\u202ed", "",
+                    "esi-assets.read_assets.v1", "esi-assets.read_assets.v1"]}
+    ]}"#;
+    let logins = Logins::parse(text).unwrap();
+    let scopes: Vec<Option<Vec<String>>> = logins
+        .characters
+        .iter()
+        .map(|saved| saved.scopes.clone())
+        .collect();
+    assert_eq!(
+        scopes,
+        [
+            None,
+            None,
+            None,
+            Some(vec![
+                ASSETS_SCOPE.to_string(),
+                "esi-ui.write_waypoint.v1".to_string()
+            ])
+        ]
+    );
+    // Through the file: the next login keeps every character.
+    let dir = scratch_dir("sso_lenient_scopes");
+    let paths = paths(&dir);
+    std::fs::create_dir_all(&paths.data).unwrap();
+    let store = TokenFile::in_dir(&paths.data);
+    std::fs::write(store.path(), text).unwrap();
+    assert_eq!(list(&paths).unwrap().lines().count(), 4);
+    store.save(&pilot(5, "Fifth", "r-5"), None).unwrap();
+    assert_eq!(store.logins().unwrap().characters.len(), 5);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_login_keeps_the_scopes_its_token_was_granted() {
+    for (scp, holds) in [
+        (Some(serde_json::json!(SCOPES)), true),
+        (Some(serde_json::json!(BEFORE_ASSETS)), false),
+        (None, false),
+    ] {
+        let access = jwt_granting(scp.clone());
+        let server = Server::start(move |request| match request.method.as_str() {
+            "POST" => tokens(&access, "refresh-1"),
+            _ => Reply::new(404, ""),
+        })
+        .await;
+        let dir = scratch_dir("sso_login_scopes");
+        let store = TokenFile::in_dir(&dir);
+        let run = run_login(&server, &store, false, |url, port| {
+            let host = format!("localhost:{port}");
+            vec![("127.0.0.1", get(&callback_of(url, "the-code"), &host))]
+        })
+        .await;
+        let scope = query_of(&run.url, "scope");
+        assert!(scope.ends_with(" esi-assets.read_assets.v1"), "{scope}");
+        let saved = run.result.unwrap();
+        assert_eq!(saved.holds_scope(ASSETS_SCOPE), holds, "{scp:?}");
+        assert_eq!(saved.scopes.is_some(), scp.is_some());
+        assert_eq!(store.logins().unwrap().characters, vec![saved]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A login kept before the scopes were read lacks the assets scope until a refresh names it; a
+/// refresh that hands out a new refresh token keeps the scopes in the file.
+#[tokio::test]
+async fn a_session_says_what_it_lacks_from_its_latest_token() {
+    for (scp, holds) in [
+        (Some(serde_json::json!(SCOPES)), true),
+        (Some(serde_json::json!(BEFORE_ASSETS)), false),
+    ] {
+        let access = jwt_granting(scp);
+        let server = Server::start(move |_| tokens(&access, "refresh-2")).await;
+        let dir = scratch_dir("sso_session_scopes");
+        let store = TokenFile::in_dir(&dir);
+        let old = Saved {
+            refresh_token: "refresh-1".to_string(),
+            character: None,
+            scopes: None,
+        };
+        store.save(&old, None).unwrap();
+        let session = session_on(&server, store.clone(), "refresh-1");
+        let before = session.lacking(ASSETS_SCOPE).await.unwrap();
+        assert!(before.to_string().contains("names no scopes"), "{before}");
+        assert!(server.requests().is_empty(), "said without a request");
+        session.access_token_at(1_800_000_000).await.unwrap();
+        assert_eq!(session.lacking(ASSETS_SCOPE).await.is_none(), holds);
+        let kept = &store.logins().unwrap().characters[0];
+        assert_eq!(kept.refresh_token, "refresh-2");
+        assert_eq!(kept.holds_scope(ASSETS_SCOPE), holds);
+        assert!(kept.scopes.is_some());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

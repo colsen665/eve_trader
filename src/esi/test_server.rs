@@ -195,3 +195,129 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Request> {
         arrived: Instant::now(),
     })
 }
+
+/// A stand-in for a character's assets (ADR 0037), `GET /characters/{character_id}/assets/`, as
+/// ESI is recalled to serve them: the records in pages, with `X-Pages`, `Expires`,
+/// `Last-Modified` and an ETag, for the access token of the character alone. A request without
+/// `Authorization: Bearer <token>` is answered 401, and one for another character 403, as
+/// recalled; a page in `failing` is answered with its status.
+#[derive(Debug, Clone)]
+pub(crate) struct Assets {
+    pub character: u64,
+    pub token: String,
+    /// The records of each page, in order.
+    pub pages: Vec<Vec<serde_json::Value>>,
+    /// Pages answered with a status of their own.
+    pub failing: Vec<(u32, u16)>,
+    /// `Last-Modified` of every page, in unix seconds, but those of `modified_at`.
+    pub modified: i64,
+    pub modified_at: Vec<(u32, i64)>,
+    /// How long the pages are current by their `Expires`, against their `Date`, in seconds.
+    pub lifetime: i64,
+}
+
+impl Assets {
+    pub fn new(character: u64, token: &str, pages: Vec<Vec<serde_json::Value>>) -> Self {
+        Self {
+            character,
+            token: token.to_string(),
+            pages,
+            failing: Vec::new(),
+            modified: 1_700_000_000,
+            modified_at: Vec::new(),
+            lifetime: 3600,
+        }
+    }
+
+    /// The answer to `request`, or `None` where it is not for a character's assets.
+    pub fn answer(&self, request: &Request) -> Option<Reply> {
+        let path = request.target.split('?').next().unwrap_or("");
+        let character: u64 = path
+            .strip_prefix("/characters/")?
+            .strip_suffix("/assets/")?
+            .parse()
+            .ok()?;
+        let bearer = format!("Bearer {}", self.token);
+        if request.headers.get("authorization") != Some(&bearer) {
+            return Some(Reply::new(401, r#"{"error":"authentication failure"}"#));
+        }
+        if character != self.character {
+            return Some(Reply::new(403, r#"{"error":"token not valid for scope"}"#));
+        }
+        let number = request.page();
+        if let Some((_, status)) = self.failing.iter().find(|(page, _)| *page == number) {
+            return Some(Reply::new(*status, r#"{"error":"a failing page"}"#));
+        }
+        let Some(records) = (number as usize)
+            .checked_sub(1)
+            .and_then(|at| self.pages.get(at))
+        else {
+            return Some(Reply::new(
+                404,
+                r#"{"error":"Requested page does not exist!"}"#,
+            ));
+        };
+        let now = chrono::Utc::now().timestamp();
+        // The tag follows the records, as a real one follows the answer: a page that changed is
+        // not answered 304 to the tag of what it was.
+        let body = serde_json::Value::from(records.clone()).to_string();
+        let etag = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            body.hash(&mut hasher);
+            format!("\"assets-{number}-{:x}\"", hasher.finish())
+        };
+        if request.headers.get("if-none-match") == Some(&etag) {
+            return Some(
+                Reply::new(304, "")
+                    .header("date", http_date(now))
+                    .header("expires", http_date(now + self.lifetime)),
+            );
+        }
+        let modified = self
+            .modified_at
+            .iter()
+            .find(|(page, _)| *page == number)
+            .map_or(self.modified, |(_, at)| *at);
+        // The route's group and the cost of a 200, as P19-3 measured them.
+        Some(
+            Reply::new(200, body)
+                .header("x-ratelimit-group", "char-asset")
+                .header("x-ratelimit-limit", "1800/15m")
+                .header("x-ratelimit-remaining", 1798)
+                .header("x-ratelimit-used", 2)
+                .header("x-pages", self.pages.len())
+                .header("date", http_date(now))
+                .header("expires", http_date(now + self.lifetime))
+                .header("last-modified", http_date(modified))
+                .header("etag", etag),
+        )
+    }
+}
+
+/// The unix time `seconds` as an HTTP date, as in `Date` and `Expires`.
+pub(crate) fn http_date(seconds: i64) -> String {
+    let time = chrono::DateTime::from_timestamp(seconds, 0).unwrap();
+    time.to_rfc2822().replace("+0000", "GMT")
+}
+
+/// An asset record in ESI's recalled shape (ADR 0037).
+pub(crate) fn asset_json(
+    item_id: i64,
+    type_id: i32,
+    quantity: i64,
+    location: (i64, &str),
+    location_flag: &str,
+    is_singleton: bool,
+) -> serde_json::Value {
+    let (location_id, location_type) = location;
+    serde_json::json!({
+        "item_id": item_id,
+        "type_id": type_id,
+        "quantity": quantity,
+        "location_id": location_id,
+        "location_type": location_type,
+        "location_flag": location_flag,
+        "is_singleton": is_singleton,
+    })
+}

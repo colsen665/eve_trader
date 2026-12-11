@@ -7,11 +7,14 @@ use super::row::{Answer, Results, Row, State};
 #[cfg(not(target_arch = "wasm32"))]
 use super::waypoint;
 use crate::deals::{Deal, Spot};
-use crate::engine::{Engine, Loaded, Plan, Refreshed, Step, blocking, spent_text};
+use crate::engine::{
+    AssetScan, Engine, Loaded, NO_SOURCE, NO_SOURCE_SAID, Plan, Refreshed, Step, blocking,
+    spent_text,
+};
 use crate::esi::markets::{Side, orders_path};
 use crate::esi::{Budget, ErrorLimit, Freshness, Spent, unix_now};
 use crate::favorites::{self, Favorite, Favorites, Finding};
-use crate::format::{format_number, short};
+use crate::format::{format_number, plural, short};
 use crate::interest::{self, Refresh};
 use crate::market::contracts::{Pace, Report};
 use crate::market::outage::Unavailable;
@@ -707,6 +710,10 @@ impl Session {
     fn prepare(&self, settings: &Settings) -> Result<(Options, Plan), Refused> {
         let options =
             Options::parse(settings, &self.engine.statics, true).map_err(Refused::Mistakes)?;
+        // What is in memory answers a search with no source, with no deal and with that said.
+        if !options.has_source() && self.in_memory(&options).is_none() {
+            return Err(Refused::Plan(NO_SOURCE.to_string()));
+        }
         let plan = self.plan(&options).map_err(Refused::Plan)?;
         Ok((options, plan))
     }
@@ -754,7 +761,8 @@ impl Session {
 
     /// What is in memory, when it holds what a search with `options` needs: the same places, and
     /// with contracts, those of a budget at least as high, since a dearer contract had no items
-    /// asked for (ADR 0030).
+    /// asked for (ADR 0030). With assets, the scan in memory has to have read them; without, it
+    /// does not matter whether it did, since the search leaves them out (ADR 0037).
     fn in_memory(&self, options: &Options) -> Option<Data> {
         let data = self.data.as_ref()?;
         let held = data.read().unwrap();
@@ -765,6 +773,9 @@ impl Session {
         let mut wanted = options.query.clone();
         if !wanted.contracts {
             wanted.contract_scan_count = held.query.contract_scan_count;
+        }
+        if !wanted.assets || held.assets.is_some() {
+            wanted.assets = held.query.assets;
         }
         let same = held.query == wanted && contracts;
         drop(held);
@@ -783,6 +794,9 @@ impl Session {
         let Some(options) = app.results.as_ref().map(|results| results.options.clone()) else {
             return;
         };
+        if !options.has_source() {
+            return app.complain(NO_SOURCE);
+        }
         match self.plan(&options) {
             Ok(plan) => self.scan(app, options, plan, Freshness::Revalidate),
             Err(why) => app.complain(why),
@@ -814,6 +828,10 @@ impl Session {
             if let Some(contracts) = &loaded.contracts {
                 reporter.send(Event::Log(contracts.text()));
             }
+            // The scan screen has what was read (`Step::Assets`); the log keeps it, and what failed.
+            for line in loaded.assets.iter().flat_map(AssetScan::lines) {
+                reporter.send(Event::Log(line));
+            }
             let data = Arc::new(RwLock::new(loaded));
             reporter.send(Event::Loaded(data.clone()));
             // A scan that is stopped before this point scores nothing (ADR 0015).
@@ -839,6 +857,9 @@ impl Session {
             return;
         };
         let (options, settings) = (results.options.clone(), results.settings.clone());
+        if !options.has_source() {
+            return app.complain(NO_SOURCE);
+        }
         let cargo = options.params.limits.cargo;
         let (refresh, count) = {
             let loaded = data.read().unwrap();
@@ -940,10 +961,17 @@ impl Session {
     }
 
     /// Searches `data`, after fetching the books that are needed and not in it. `said` is what to
-    /// say when nothing needed fetching.
+    /// say when nothing needed fetching. With no source on nothing is fetched and the search finds
+    /// no deal, which it says (ADR 0037).
     fn search_in(&mut self, app: &mut App, data: Data, options: Options, said: String) {
-        let with_asks = options.params.bids.needs_asks();
-        let missing = self.engine.missing(&data.read().unwrap(), with_asks);
+        let (missing, said) = match options.has_source() {
+            true => {
+                let with_asks = options.params.bids.needs_asks();
+                let missing = self.engine.missing(&data.read().unwrap(), with_asks);
+                (missing, said)
+            }
+            false => (Vec::new(), NO_SOURCE_SAID.to_string()),
+        };
         let engine = self.engine.clone();
         let ask = Ask::new(app.settings.clone(), options, &app.favorites);
         if missing.is_empty() {
@@ -997,9 +1025,26 @@ impl Session {
         }
         let listings = self.engine.listings(&row.deal, &options.params).len();
         let items = row.deal.carried_types().len();
+        // A deal with a character's assets reads them again, a request for each page that the scan
+        // read of them (ADR 0037).
+        let pages = row.deal.assets.as_ref().map(|assets| {
+            let held = data.read().unwrap();
+            let pages = held
+                .assets
+                .as_ref()
+                .and_then(|scan| scan.pages_of(&assets.name));
+            (assets.name.clone(), pages.unwrap_or(1))
+        });
+        let requests = listings + pages.as_ref().map_or(0, |(_, pages)| *pages);
+        let with = match &pages {
+            Some((name, pages)) => format!(", {pages} of them for the assets of {name}"),
+            None => String::new(),
+        };
         let title = format!(
-            "Re-checking {items} items with {listings} requests, about {} tokens",
-            2 * listings
+            "Re-checking {} with {}{with}, about {} tokens",
+            plural(items, "item"),
+            plural(requests, "request"),
+            2 * requests
         );
         app.started(Job::Recheck, title, listings);
         let engine = self.engine.clone();
@@ -1032,6 +1077,9 @@ impl Session {
             return;
         };
         let (options, settings) = (results.options.clone(), results.settings.clone());
+        if !options.has_source() {
+            return app.complain(NO_SOURCE);
+        }
         let (from, to) = (favorite.from, favorite.to);
         let text = favorite.pair_text();
         let with_asks = options.params.bids.needs_asks();
@@ -1234,7 +1282,9 @@ fn said_of(row: &Row, items: usize) -> (String, bool) {
             let items =
                 (!checked.changes.is_empty()).then(|| plural(checked.changes.len(), "item"));
             let lots = (!checked.lots.is_empty()).then(|| plural(checked.lots.len(), "contract"));
-            let what: Vec<String> = items.into_iter().chain(lots).collect();
+            let assets =
+                (!checked.assets.is_empty()).then(|| plural(checked.assets.len(), "asset"));
+            let what: Vec<String> = items.into_iter().chain(lots).chain(assets).collect();
             (
                 format!("{done}, {} changed{profit}", what.join(" and ")),
                 false,
@@ -1278,6 +1328,14 @@ fn said_of(row: &Row, items: usize) -> (String, bool) {
             None => ("Nothing could be re-checked".to_string(), true),
         },
     };
+    // The assets that could not be read again are said apart from the listings.
+    let (text, problem) = match checked.assets_problem {
+        Some(_) => (
+            format!("{text}. The assets could not be read again, see the details"),
+            true,
+        ),
+        None => (text, problem),
+    };
     match checked.problems.len() {
         0 => (text, problem),
         count => (
@@ -1287,14 +1345,6 @@ fn said_of(row: &Row, items: usize) -> (String, bool) {
             ),
             true,
         ),
-    }
-}
-
-/// `count` and `noun`, with an `s` unless it is one.
-fn plural(count: usize, noun: &str) -> String {
-    match count {
-        1 => format!("1 {noun}"),
-        count => format!("{count} {noun}s"),
     }
 }
 

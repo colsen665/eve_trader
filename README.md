@@ -205,10 +205,13 @@ the program opens the view. It needs a terminal of at least 80 columns and 24 ro
 The view starts with the filter form: the places, the three securities, the hold, the budget, the
 collateral, the extra cost of a haul and of each of its jumps, the most jumps, the minimum profit and
 return, the least return of each unit carried, the Accounting level, whether player structures take
-part, whether public contracts do, and how many contracts a scan asks the items of. Beside each
+part, whether the market's sell orders are a source (*Market*, on by default), whether public
+contracts are, whether the logged-in characters' assets are (*Assets*, off by default, not in the
+WASM build, which has no login), and how many contracts a scan asks the items of. Beside each
 field is what it takes or, in red, what is wrong with it; under the form are a note that belongs to
 no field and the focused field's hint or mistake in full, after an empty row. Where the fields and
-these notes do not fit, as the 18 fields do not at 80x24 with a note and a mistake, the fields
+these notes do not fit, as the 20 fields do not at 80x24, with or without a note (the 19 did
+not either, the 18 did without one, before *Market*), the fields
 scroll with the focused one always in view, the notes stay at the bottom, and a dim line at the
 top or the bottom of the fields says how many are hidden ("↑ 2 more", "↓ 3 more"). Nothing
 scrolls at 120x40. Enter scans, and the list of
@@ -261,6 +264,18 @@ characters take, so a title in Chinese or Japanese does not push the issuer and 
 pane. A deal of only contracts has nothing to copy: `e` says so and opens no window. After a
 re-check, the details list the contracts that changed, as they do the items.
 
+A haul that carries a character's assets (`--assets`, *Assets*, ADR 0037) lists them in the details
+after the market goods, under a line that names the character and says what the assets count as
+costing, the best bid at the source after tax, which is not paid, and what they sell for and earn.
+Then each type has a row: its units, its cost at the source and what it sells for, its profit and
+volume, and its flags. Where the character holds more of the type at the source than the haul
+carries, the units read "3 of 1,200". After a re-check, the details list the types of assets that
+changed, are gone, or are new, as they do the items; a re-check that could not read the
+character's assets again says so, and the haul keeps what the scan read, also where only some of
+the pages arrived. A deal of only assets has
+nothing to copy: `e` says so and opens no window, and with market goods `e` and `c` leave the
+assets out of the lines and say how many were left out.
+
 Keys of the list, which `?` also shows:
 
 | Key | What it does |
@@ -270,13 +285,13 @@ Keys of the list, which `?` also shows:
 | `Space` | The menu: a letter goes down one level of a tree, `Space` opens the level reached as a whole, `Tab` and `Backspace` go up one level, and `/` searches it (*The space menu*). `Esc` leaves it |
 | `u` | Scan again with the settings on screen, asking ESI about every page |
 | `a` | With `--contracts`, add the contracts the fetch between scans has found since the scan on screen, the count in the line above the list, to that scan's data, and search again in memory with the settings on screen, asking ESI for nothing. With none found it says so and changes nothing. A re-check, `i`, and `r` on a favorite refuse it, and a scan takes no keys. Not in the page, which has no fetch between scans |
-| `r` | Re-check the selected haul: fetch only its items, and show what changed |
+| `r` | Re-check the selected haul: fetch only its items, and show what changed. For a haul with a character's assets it also reads that character's assets again, which ESI serves from a cache of about an hour (observed on 2026-12-11), so an earlier re-check finds what the scan did |
 | `b` | Both ways: sets From to the selected haul's destination system and then its source system, and To to the source and then the destination, by name, and scans from the cache, or searches what is in memory where the places are those in memory, as `f` does. `b` again, while From and To are still what it set, puts the earlier ones back, with no haul selected too |
 | `m` | Mark the selected haul's two stations as a favorite, or take the mark off. It works while a re-check, `i`, or a search in memory runs, since it only changes the favorites |
 | `M` | The favorites in place of the list, and back to the list |
 | `g` | Set the autopilot's waypoints for a character logged in with `--login` (*Waypoints*). In the list: the selected haul's source station with the other waypoints cleared, then its destination. In the favorites: every favorite's source and destination in their order. It opens the character dialog first, which lists each character with its jumps to the first waypoint and whether it is in game. Without a login it says how to log in. `Esc` stops it. Not in the page |
 | `i` | Fetch only the items of interest of the hold, by item or by whole region where that costs fewer tokens, and search again in memory |
-| `e` | The selected haul's items as lines to import into the game's multibuy window, those of its market goods and not of a contract. There, `c` sends them to the clipboard |
+| `e` | The selected haul's items as lines to import into the game's multibuy window, those of its market goods and not of a contract or of a character's assets. There, `c` sends them to the clipboard |
 | `c`, `C` | Send the selected haul's source station name to the clipboard, and with `C` its destination station name |
 | `Esc` | Stop a scan, a re-check, `i`, or `r` on a favorite. It also stops `g` between two of its requests |
 | `/` | Look for a station, system, or item. `n` goes to the next match and `N` to the one before |
@@ -313,7 +328,7 @@ and shows the deals' list. While a scan or fetch runs it says so, as they do.
 | `f c` `f` / `j` / `a` | costs: fixed, per jump, accounting |
 | `f p` | min profit, of a deal |
 | `f r` `d` / `i` | ROI: of the deal, of an item |
-| `f s` `s` / `c` / `n` | sources: structures, contracts, contract count |
+| `f s` `s` / `m` / `c` / `a` / `n` | sources: structures, market, contracts, assets, contract count; the WASM build has no `a`, as it has no login |
 | `v` then `Space` | the bids dialog, whole |
 | `v b` `s` / `m` / `n` | bids: skip, min bids, NPC buy orders |
 | `v m` `v` / `s` / `i` | market: min volume, max spread, min imbalance |
@@ -328,7 +343,7 @@ from, or to the search with its query and selection; a group followed by `Space`
 with the group's fields only, which `Tab` moves between. The dialogs are the form's own editor
 limited to those fields, so `Enter` applies the value and searches again as the filters form or the
 bids dialog does, a value that does not read is said at its field and the dialog stays open, `Esc` discards the change, and a field that is on or
-off (structures, contracts, NPC buy orders) is turned by `Space` as in its form. `Ctrl-S` and `Ctrl-O`
+off (structures, market, contracts, assets, NPC buy orders) is turned by `Space` as in its form. `Ctrl-S` and `Ctrl-O`
 do nothing in a dialog; the whole-level `Space` at `f` and `v` still opens the full form. The footer
 of a dialog names its keys. The WASM build has the same dialogs. `p o` and `p s` open the filters form and
 then do what `Ctrl-O` and `Ctrl-S` do there, so `p o` with no preset saved says so over the open form. The WASM build has no presets,
@@ -352,7 +367,7 @@ from the first one. In the help, the warnings, and the order
 window, `Up`, `Down`, `j`, `k`, `PgUp`, and `PgDn` scroll, `c` sends the lines of the order window,
 and any other key closes it.
 
-In the filter form, `Ctrl-S` and `Ctrl-O` keep and load presets: the form's 18 fields, as they are
+In the filter form, `Ctrl-S` and `Ctrl-O` keep and load presets: the form's 19 fields, as they are
 typed with the empty ones too, under a name. The display form's fields are not part of a preset, and
 loading one leaves them as they are. `Ctrl-S` asks for a name, up to 40 characters, and saves; if a
 preset of that name is saved, it asks whether to overwrite it, `y` does and `n` or `Esc` keeps the
@@ -425,6 +440,13 @@ details then say how many of the haul's items were re-checked, and `i` how many 
 full.
 
 After a scan, `r`, or `i`, the log (`w`) has the tokens that its order requests spent, by ESI's count.
+A scan with `--assets` (or *Assets*) logs one line of what it read of the characters' assets, such
+as "Assets: read for 1 of 2 characters, 650 units at 2 places at the sources", with a count of
+the units kept elsewhere, those at structures that were left out, and the regions whose buy orders
+were fetched to value them where there are any, and a line "warning: ..." for each character
+skipped, each failed read, and no character being logged in. The scan screen shows the first line
+as *Assets* and each warning under it in red once the assets are read, and the warnings are among
+those that `w` shows and the line above the list counts.
 A scan with `--contracts` also logs what it did with them: the pages listed, the item exchanges
 listed and kept by the rules, those whose items were known, those asked for with how many were gone
 or failed, and how many were left for later scans, and the scan screen shows the item requests as
@@ -443,9 +465,12 @@ Flags in the list: `P` a bid above 3 times CCP's average price, `1` a single buy
 they do not hide them unless `F` or `--hide-flagged` is used. A haul that buys a public contract
 also has `C` after them, and its whole row is purple (magenta in the terminal's palette), in the
 terminal and in the page. `C` marks and does not warn: it is not a flag of that kind, so `F` and
-`--hide-flagged` leave the haul in. A row already coloured for another reason (gone, no longer
-meeting a minimum or the filters, or a favorite no longer found) keeps that colour, and the
-selected row is shown reversed, so a selected contract haul is a purple bar.
+`--hide-flagged` leave the haul in. A haul that carries a character's assets has `A` after the
+flags and after `C`, which marks and does not warn either, and its row is cyan where nothing else
+colours it (purple, for a contract, wins where it has both, ADR 0037). A row already
+coloured for another reason (gone, no longer meeting a minimum or the filters, or a favorite no
+longer found) keeps that colour, and the selected row is shown reversed, so a selected contract
+haul is a purple bar. The flags column is as wide as its letters, six at most (`P1NSCA`).
 
 The order window of `e` has a line per item: its name, a tab, and the units. Beside each line on
 screen is the price to buy up to, which is not sent: the game ignores pasted prices, so the prices
@@ -477,6 +502,16 @@ count, as with `--interest`.
 With `--contracts`, a haul that buys a contract lists it under its items, with the same figures and
 items as the view's details. The scan's counts of contracts are on standard error, and `--interest`
 and `--scan-stats` fetch none.
+
+With `--assets`, a haul that carries a character's assets lists them under its items, after a line
+naming the character and what they count as costing: each type with the units carried, the units
+the character holds at the source, the cost of a unit there (the best bid after tax, 0 with none),
+the price to sell down to, the profit, and the m3. The units read "3 of 1,200" where the character
+holds more of the type than is carried, and are the units carried alone where it holds no more.
+Standard error says how many characters' assets
+were read and how many units at the sources, a warning for each character skipped or whose assets
+failed, or that no character is logged in, and the tokens the asset requests spent by ESI's
+count.
 
 `--interest` with `--report` fetches only the items of interest for the hold's size instead of whole
 regions, by item or by whole region where that costs fewer tokens, and prints the report. A book
@@ -511,15 +546,17 @@ eve_trader --logout all
 ```
 
 The program logs in to EVE's SSO to set the autopilot's waypoints, which `g` in the terminal view
-does (*Waypoints*); the WASM build has no login. It asks for three scopes, with OAuth 2.0's
-authorization code flow and PKCE, so it holds no secret
+does (*Waypoints*), and to read the characters' assets; the WASM build has no login. It asks for
+four scopes, with OAuth 2.0's authorization code flow and PKCE, so it holds no secret
 ([ADR 0032](docs/decisions/0032-eve-login-and-waypoints.md)): `esi-ui.write_waypoint.v1` to set
-waypoints, and `esi-location.read_location.v1` and `esi-location.read_online.v1` to read where a
-character is and whether it is in game, for the character dialog. Several characters can be logged
-in at once.
+waypoints, `esi-location.read_location.v1` and `esi-location.read_online.v1` to read where a
+character is and whether it is in game, for the character dialog, and `esi-assets.read_assets.v1`
+to read a character's assets ([ADR 0037](docs/decisions/0037-assets-and-a-choice-of-sources.md)).
+A scan with `--assets` uses them (*Options*); `examples/count_assets.rs` reads them, to measure
+what ESI answers. Several characters can be logged in at once.
 
 It needs an application registered on EVE's developer site,
-<https://developers.eveonline.com/>, by the user, with those three scopes and the callback
+<https://developers.eveonline.com/>, by the user, with those four scopes and the callback
 `http://localhost:PORT/callback`, where `PORT` is a free port of your choice, written exactly so. Its client ID and that port go in `sso.json` in the configuration directory (*Files*):
 
 ```json
@@ -576,8 +613,21 @@ the next `--login` replaces it, with the new character alone, and `--logout all`
 `--list` says both. A character logged in before the two
 location scopes were asked for has a token without them, and logs in again to grant them.
 
+So it is with the assets scope: every character logged in before the program asked for it lacks
+it, and needs a new `--login` once the scope is added to the application on EVE's developer site;
+the waypoints and the character dialog work with such a login as before. Each login keeps in
+`login.json` the scopes its access token names, from the token's `scp` claim (recalled, not
+checked), and a refresh that hands out a new refresh token keeps those of the new access token. A
+login that names no scopes, as every one kept before, is taken to lack the assets scope. `--login`
+says when the new login lacks it. A scan with `--assets` skips such a character with a warning
+in that wording, and reads the others.
+
 `--list` prints each character logged in, a line each with its number and its name; the number is
-its place in the order of login, from 1. With none it says how to log in.
+its place in the order of login, from 1. A character whose login lacks the assets scope has
+`(without the scope esi-assets.read_assets.v1: --login with the character again grants it, once
+the application on EVE's developer site has the scope)` after its name, the wording `--login` and
+the error for such a login use too. A `scopes` in `login.json` that is not a list of texts reads
+as none, so a damaged value loses no login. With none it says how to log in.
 
 `--logout N` logs out the character with the number `N` in that list, and only it, and says which;
 the numbers of those after it go down by one. With the last one it deletes `login.json`. A number
@@ -692,8 +742,10 @@ the status) are recalled from ESI's documentation and **unverified** (*Unverifie
 | `--route-security LEVEL` | The lowest security passed through between the two ends, or `any`. `0.5` by default |
 | `--max-jumps N` | The most jumps between the two ends. No limit by default |
 | `--structures` | Include player structures, flagged |
+| `--no-market` | Leave the market's sell orders out of the sources, so that goods come from contracts only, with `--contracts`, or from the characters' assets, with `--assets`. The buy orders are fetched and used as before, since goods are sold to them. With `--no-market` and neither `--contracts` nor `--assets`, a scan sends no request: the view refuses it on the form and `--report` stops, each saying that no source is on (exit status 1). On by default; the view's *Market* checkbox is its opposite and is kept as `market`. Used by the view and `--report`; `--scan-stats` warns that it does not apply |
 | `--contracts` | Buy public item-exchange contracts at the sources too, asking ESI for the items of at most `--contract-scan-count` a scan. Off by default, since a first scan of a hub region needs many requests. Used by the view and `--report`, not by `--interest` or `--scan-stats`. The view also asks for the items that are left between scans, which `--report` does not |
 | `--contract-scan-count N` | With `--contracts`, how many contracts a scan asks the items of, newest first: a whole number from 1 to 50000, and 500 by default. 0, a larger number, and anything that is not a whole number are refused, by the flag and by the form's *Contract count* field alike. It caps a scan, not the fetch between scans. Without `--contracts` it changes nothing |
+| `--assets` | Haul the items in the hangars of the characters logged in too (ADR 0037): those in a station's item hangar and in a container there, not ships, their cargo, or fitted modules. At a scan, the assets of every character whose login holds the scope `esi-assets.read_assets.v1` are read, one request per page; a character whose login lacks it is skipped with a warning that `--login` with it again grants it, a failed refresh or read of one character is said and the others are read, and with no character logged in the scan says so and goes on without assets. An asset counts as costing what the best bid at its own station pays after the sales tax there, of the bids the search would sell to, and 0 with none; it is not paid, so it spends nothing of `--budget`, and it counts in the cost, the return, `--min-item-roi` and the collateral. A deal carries the assets of one character, with market goods and contracts, beside the deal without assets. Assets at a structure count only with `--structures` and where the scan holds an order there. Off by default. Used by the view and `--report`, not by `--interest` or `--scan-stats`; the view takes it from the command line and keeps it as `assets` in `settings.json`, and has the *Assets* checkbox on the filters form, just after *Contracts*, `a` in the space menu's *sources* level, and a place in presets, which mark a preset without it. The WASM build has no login and reads no assets, and no checkbox |
 | `--cargo M3` | The hold's size, such as `60k` |
 | `--budget ISK` | The most the goods may cost, such as `2B`. No limit by default |
 | `--collateral ISK` | The most the goods may sell for, before tax. No limit by default |
@@ -718,8 +770,8 @@ the status) are recalled from ESI's documentation and **unverified** (*Unverifie
 | `--scan-stats` | Scan, and print what was fetched and what it cost |
 | `--update-static` | Download the static data again. Alone, print what it holds |
 | `--clear-cache` | Delete the cached ESI responses, and nothing else |
-| `--login` | Log in one more EVE character for setting waypoints, with the application in `sso.json`; the others stay (*Login*) |
-| `--list` | Print the EVE characters logged in, each with its number |
+| `--login` | Log in one more EVE character for setting waypoints and reading its assets, with the application in `sso.json`; the others stay (*Login*) |
+| `--list` | Print the EVE characters logged in, each with its number, and whether its login lacks the assets scope |
 | `--logout N` | Log out the EVE character with the number `N` that `--list` gives, and only it; `--logout all` logs out every one and deletes `login.json`, also a damaged one |
 | `--cache-dir DIR` | Keep the cached ESI responses in `DIR` |
 | `--cache-minutes N` | Use cached responses up to N minutes past their expiry. 0 by default |
@@ -731,7 +783,7 @@ the status) are recalled from ESI's documentation and **unverified** (*Unverifie
 
 Amounts take `k`, `M`, `B`, and `T`, such as `1.5M`. The bid filters, from `--skip-bids` to `--min-imbalance`, are off
 unless set. They leave an item's best bid out of its price until the bids behind it pass, and never
-look at what is bought. `--max-spread` and `--min-imbalance` also fetch the destination's sell orders.
+look at what is bought, nor at the value of an asset. `--max-spread` and `--min-imbalance` also fetch the destination's sell orders.
 
 An order is taken to be an NPC's when it lasts over 90 days and the corporation that owns its
 station lists its type in its trades, as demand for a buy order and as supply for a sell order
@@ -773,26 +825,31 @@ used.
   the names of stations as ESI gives them, kept for good; and `interest.json`, the items of
   interest. A damaged or older `interest.json` is replaced by the next scan, and one of a newer
   version is left as it is. After `--login` it holds `login.json`, `{"characters":
-  [{"refresh_token": "...", "character": {"id": ..., "name": "..."}}, ...]}`, the characters
+  [{"refresh_token": "...", "character": {"id": ..., "name": "..."}, "scopes": ["...", ...]},
+  ...]}`, the characters
   logged in in the order of their login, readable and writable by the user alone; `--logout N`
   takes one out, and the file goes with the last or with `--logout all`. Beside it, the empty
   `login.lock`, which a change of `login.json` locks while it reads and writes it, so that a
   view's save of a new refresh token and a `--login` or `--logout` at the same time do not undo
   each other. A change waits up to 10 seconds for another program's lock, then fails and says so,
   changing nothing. `character` is `null` where the access token
-  named none. The form of a single login, `{"refresh_token": "...", "character": ...}`, is read as
-  character 1. It is a credential: it lets whoever holds it set the characters' waypoints, and read
-  where they are and whether they are in game, until it is revoked at EVE.
+  named none, and `scopes` is left out where it named no scopes. The form of a single login, `{"refresh_token": "...", "character": ...}`, is read as
+  character 1. It is a credential: it lets whoever holds it set the characters' waypoints, read
+  where they are and whether they are in game, and read their assets, until it is revoked at EVE.
 - The configuration directory holds `settings.json`, the view's settings, with the text as typed
-  under each option's name without the dashes and `true` under each of the four flags that is on
-  (`structures`, `contracts`, `hide-flagged`, and `include-npc-orders`), and `favorites.json`, the
+  under each option's name without the dashes and `true` under each of five flags that is on
+  (`structures`, `contracts`, `assets`, `hide-flagged`, and `include-npc-orders`), `false` under `market`
+  where the market is off, and `favorites.json`, the
   favorites, with the names of their stations as last known. A damaged `favorites.json` is not used
   and is overwritten by the next change of the favorites, and the view says so as it does for the
   settings; an entry in it that cannot be read is left out, and so is lost at the next write.
   `presets.json` holds the presets of the filter form, `{"presets": [{"name": ..., "fields":
   {"from": ..., "cargo": ..., "structures": false, ...}}]}`, in the order saved, each field named as
   its option is without the dashes, with the text as typed (`""` for an empty field) or, for the
-  flags of the form, `structures` and `contracts`, `true` or `false`. The count of contracts is text, under `contract-scan-count`. It is not read in the page. A
+  flags of the form, `structures`, `market`, `contracts` and `assets`, `true` or `false`; `market` is
+  `false` where the form's *Market* checkbox is off, and a settings file without it has the market on,
+  where a preset without it leaves the form's value as it was, as it does for `assets` (ADR 0033,
+  ADR 0037). The count of contracts is text, under `contract-scan-count`. It is not read in the page. A
   damaged one is not used and is said, as for the favorites, and is overwritten by the next save or
   delete; an entry without a name, or that repeats one, is left out; a value of the wrong type is
   left out of its preset, which then keeps the form's value for that field, as a field it lacks
@@ -838,6 +895,41 @@ used.
   route's security. A haul within one system counts as 1 jump. Zarzakh is never passed through.
 - Hauls from the same source station that earn at least 80% of their profit from items sold at the
   same prices are one row, with the others listed as other delivery places.
+- The market's sell orders, public contracts, and the characters' assets are the sources of a
+  scan (ADR 0037). *Market* in the filter form, the `m` of the space menu's *sources*, is on by
+  default and `--no-market` turns it off: the sell orders then give no goods, while the buy orders
+  are fetched and sold to as before, and the books are fetched whole, so the scan makes the same
+  requests (inference from the routes, not measured). Turning it off on the form searches what is
+  in memory, with no request. With *Market*, *Contracts* and `--assets` off, no source is on: the form
+  says so and sends nothing, and `--report` prints the error and exits with status 1. `i`, `r` on a favorite that what is in
+  memory does not cover, and `u` are refused with it, and a search in memory fetches nothing. A
+  settings file without `market` has the market on; a preset without it keeps the form's value and
+  marks the field as the other fields a preset lacks (ADR 0033). The items of interest are scored with the market's sell orders
+  whatever *Market* says.
+- The assets of the characters logged in can be a source too (ADR 0037) with `--assets`, off by
+  default. A scan reads the assets of every character whose login holds the assets scope, in
+  memory only, and keeps those in a station's item hangar and in a container there. It also fetches
+  the buy orders of the source regions where the assets are, where the scan would not fetch them
+  otherwise. A unit counts as costing what the best bid a cargo may count on at its own station
+  pays, after the sales tax there: the bids that can be filled there, without the NPCs' unless
+  they are let in, and of those exactly the ones the flag toggle shows (none where the type has a
+  single buy order in the region); the bid filters (`v`) do not apply to it, since they guard against
+  a bid that leaves while the cargo travels and an asset would be sold now (chosen by the user on
+  2026-12-11; the first build applied them, which valued every asset at 0 in the P19-6 view with
+  `--skip-bids 2`, observed in the capture, corrected); with none it costs 0. So a haul counts only what it gains over selling where the items are. Its units are
+  asks at that cost, ranked with the sell orders of the type, limited to what the character holds
+  there; they spend nothing of the budget, so they are carried after sell orders that the budget
+  stopped, and count in the cost, the return, the least return of a unit, and the collateral. For a pair and a delivery place, each character with assets at the
+  source is filled on its own, with market goods and contracts, beside the deal without assets,
+  and its deal is listed only where it carries some of that character's assets: no hold carries
+  two characters' assets. A character's deal is merged (ADR 0019) only with another of that
+  character's, so the list can hold a row without assets and a row of a character's assets for the
+  same places. A haul from a source without bids has a return without end, as a contract at no
+  price does. Turning `--assets` off searches what is in memory; turning it on searches it only
+  where the scan in memory read them, and else scans again. A re-check of a deal with assets also
+  fetches the buy orders of its items at the source, which value them, and the deal's data age
+  counts theirs, and reads the character's assets again, replacing what the scan holds of that
+  character, before it fills again for the same character (ADR 0037, P19-5).
 - Public item-exchange contracts can be a source too (ADR 0030) with `--contracts`, or *Contracts*
   in the filter form, which stay off by default. A contract is bought
   whole at its price, at its start location, and its items are sold to buy orders as market goods
@@ -1006,6 +1098,25 @@ These are assumptions the results depend on that have not been checked in the ga
   answered with a 4xx and worked again in the next view; which answer EVE gave then is not known.
   Whether EVE's login sends `Retry-After`, and which OAuth codes it answers which fault with, are
   **unverified**; the sorting of its answers (P13-6) is tested against a local stand-in only.
+- A character's assets (ADR 0037): P19-3 measured one character with
+  `examples/count_assets.rs` on 2026-12-11: one page, the item hangar flagged `Hangar`, a
+  container's contents `Unlocked`, the rate-limit group `char-asset` at `1800/15m` with 2 tokens
+  for a 200, `Expires` an hour after `Last-Modified`, and the `scp` claim naming the scope. Still
+  **unverified**: items at a structure (that the location is the structure's ID with the type
+  `item`), deliveries, asset safety, and more than one page. Six characters' assets were read in
+  one scan with no warning (seen by the user on 2026-12-11). A container is
+  told from a ship by the static data's ship types alone (inferred to be enough, not checked).
+  The search with `--assets` (P19-4) is tested against made-up assets and a local stand-in of
+  ESI and the SSO. In P19-6 the user saw deals with real assets, from containers and the item
+  hangar, with costs and sales that agree; whether a unit sells where the search says, and at
+  the cost it counts, is **unverified**, accepted by the user on 2026-12-11 without following a
+  deal in game. The view's rows, details and re-check of an asset deal (P19-5) are tested
+  against made-up assets and the same stand-ins; that ESI's cache of a character's assets, an
+  hour by the one answer seen, leaves a re-check within it with what the scan read, is inferred
+  from that `Expires`, and **unverified** otherwise (accepted by the user on 2026-12-11 without a
+  check). That an asset's best bid
+  at its own station is what it would fetch there is an inference: the bid can be gone, or its
+  minimum volume unmet, by the time the items would be sold.
 - The character dialog (ADR 0032): the routes `GET /characters/{character_id}/location/` and
   `GET /characters/{character_id}/online/`, the scopes `esi-location.read_location.v1` and
   `esi-location.read_online.v1` they need, their answers (`solar_system_id`, `station_id`,
@@ -1058,6 +1169,20 @@ The program reads the public, unauthenticated market routes of ESI, CCP's API fo
   `GET /characters/{character_id}/online/` of ESI for each character logged in, with its access
   token, and `g` on a dimmed character asks the second again (*Waypoints*). Their answers are not
   cached, and their rate-limit group and cost were not seen.
+- **Assets.** `examples/count_assets.rs`, run by the user, asks
+  `GET /characters/{character_id}/assets/` of ESI for each character logged in whose login holds
+  the scope, with its access token, every page one after another, at most 100 (ADR 0037). The
+  answers are kept in memory only, never in the cache directory, as the location's are (chosen by
+  the user on 2026-12-11): within a run a page answers again until its `Expires`, and after that
+  is asked for with its ETag. A later page that fails is said and the others are still read; once
+  ESI does not answer a page, the rest are not asked for. What is said of a failed page names no
+  character and no item: a transport error is said without its URL, a character ID in a text is
+  masked, and a page that does not read is said by its kind, line and column; the example's log
+  lines mask the character ID too. The example has no option to send the requests elsewhere than
+  ESI. A scan with `--assets` reads them the same way, for every character whose login holds the
+  scope, one character after another, while the books are fetched, and their tokens are counted
+  as the order requests' are, from ESI's headers; `--report` says what they spent. P19-3 saw the
+  route in the rate-limit group `char-asset`, `1800/15m`, and 2 tokens for a page answered 200.
 - **Waypoints.** `g` sends `POST /ui/autopilot/waypoint/` to ESI with the access token (*Waypoints*).
   Checked in game by the user on 2026-12-10: `g` set the waypoints for a deal and for the favorites
   list, with one "Waypoint set: <station>" line in the log per station, and for a route starting at

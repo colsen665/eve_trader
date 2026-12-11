@@ -4,7 +4,7 @@ use super::app::App;
 use super::keys::{KeyCode, KeyEvent, KeyModifiers};
 use super::row::{Answer, Checked, Results, Row, State};
 use crate::deals::flags::Flags;
-use crate::deals::{Deal, Extra, Left, Line, Lot, LotItem, Other, Spot};
+use crate::deals::{AssetLine, Assets, Deal, Extra, Left, Line, Lot, LotItem, Other, Spot};
 use crate::favorites::Favorite;
 use crate::graph::tests::world;
 use crate::options::{Field, Options, Settings};
@@ -65,6 +65,7 @@ pub(crate) fn row(number: usize) -> Row {
             format!("Second Item {number}"),
         ],
         lot_items: Vec::new(),
+        asset_items: Vec::new(),
         others: vec![format!("Other{number} I - Moon 1 - Other Station")],
         of_interest: BTreeSet::new(),
         checked: None,
@@ -80,6 +81,7 @@ pub(crate) fn row(number: usize) -> Row {
             volume: 1234.0,
             lines,
             lots: Vec::new(),
+            assets: None,
             as_of: Some(NOW - 60 * (number as i64 + 1)),
             flags: Flags::default(),
             own_tax: None,
@@ -157,6 +159,42 @@ pub(crate) fn with_contract() -> Row {
     row
 }
 
+/// A deal that carries the assets of the character `Pilot`, of three types: 650 units all carried
+/// at a cost of 12.50 a unit, 3 of 1,200 held at no cost, and 1 of 1. It carries the market goods
+/// of [`row`] too.
+pub(crate) fn with_assets() -> Row {
+    let line = |type_id: i32, units: u64, held: u64, value: f64| {
+        let price = 20.0;
+        AssetLine {
+            type_id,
+            held,
+            units,
+            value,
+            cost: value * units as f64,
+            sale: price * units as f64,
+            profit: (price - value) * units as f64,
+            volume: units as f64 * 0.5,
+            lowest_bid: price,
+            bids: Vec::new(),
+            flags: Flags::default(),
+        }
+    };
+    let mut row = row(0);
+    row.deal.assets = Some(Assets {
+        character: 7,
+        name: "Pilot".to_string(),
+        lines: vec![
+            line(21, 650, 650, 12.5),
+            line(22, 3, 1_200, 0.0),
+            line(23, 1, 1, 7.25),
+        ],
+    });
+    row.asset_items = ["Gamma Rig", "Delta Ore", "Epsilon Filter"]
+        .map(str::to_string)
+        .to_vec();
+    row
+}
+
 pub(crate) fn checked(state: State) -> Checked {
     Checked {
         state,
@@ -166,6 +204,8 @@ pub(crate) fn checked(state: State) -> Checked {
         changes: Vec::new(),
         lots: Vec::new(),
         lot_names: Default::default(),
+        assets: Vec::new(),
+        assets_problem: None,
         without: None,
         problems: Vec::new(),
         items: (2, 2),

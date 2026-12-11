@@ -119,6 +119,8 @@ fn params() -> Params {
         hide_flagged: false,
         bids: BidFilter::default(),
         include_npc: false,
+        market: true,
+        assets: false,
     }
 }
 
@@ -500,10 +502,7 @@ fn every_deal(setup: &Setup, query: &Query, params: &Params) -> Vec<Deal> {
                         volume: 1.0,
                         asks: asks
                             .iter()
-                            .map(|o| Ask {
-                                price: o.price,
-                                units: o.volume_remain as u64,
-                            })
+                            .map(|o| Ask::paid(o.price, o.volume_remain as u64))
                             .collect(),
                         bids: bids
                             .iter()
@@ -567,6 +566,7 @@ fn every_deal(setup: &Setup, query: &Query, params: &Params) -> Vec<Deal> {
                     volume: filled.shares.iter().map(|share| share.units as f64).sum(),
                     lines,
                     lots: Vec::new(),
+                    assets: None,
                     as_of: None,
                     own_tax: (tax != params.tax).then_some(OwnTax {
                         rate: tax,
@@ -1185,6 +1185,7 @@ fn the_pruned_search_finds_what_evaluating_every_pair_finds() {
             structures: true,
             contracts: false,
             contract_scan_count: 500,
+            assets: false,
         };
         let maybe = |rng: &mut StdRng, high: f64| {
             if rng.gen_bool(0.5) {
@@ -1209,6 +1210,8 @@ fn the_pruned_search_finds_what_evaluating_every_pair_finds() {
             hide_flagged: false,
             bids: BidFilter::default(),
             include_npc: false,
+            market: true,
+            assets: false,
         };
         let expected = every_deal(&setup, &query, &params);
         found_any += usize::from(!expected.is_empty());
@@ -1785,6 +1788,8 @@ fn random_params(rng: &mut StdRng, round: usize) -> Params {
         bids: BidFilter::default(),
         // A quarter of the rounds leave NPC buy orders out, the rest let them in.
         include_npc: !(round / SortKey::ALL.len()).is_multiple_of(4),
+        market: true,
+        assets: false,
     }
 }
 
@@ -2229,7 +2234,7 @@ fn places(setup: &Setup, params: &Params) -> Vec<i64> {
     let mut pairs = index.pairs(&market, &query, params);
     pairs.retain(|pair| index.sources[pair.source as usize].number == 0);
     assert_eq!(pairs.len(), 1);
-    let items = index.items(&market, params, &pairs[0], None, &[]);
+    let items = index.items(&market, params, &pairs[0], None, &[], None);
     let places = index.places(&market, params, &pairs[0], &items);
     places.into_iter().collect()
 }
@@ -2716,7 +2721,7 @@ fn every_distinct_set_of_orders_has_a_place_and_no_other_place_is_added() {
         let market = setup.market();
         let index = Index::new(&market, &ends, &params);
         for pair in index.pairs(&market, &query, &params) {
-            let items = index.items(&market, &params, &pair, None, &[]);
+            let items = index.items(&market, &params, &pair, None, &[], None);
             let found = index.places(&market, &params, &pair, &items);
             let from = index.sources[pair.source as usize].station;
             let system = setup.graph.id(pair.system as usize);
@@ -3044,5 +3049,6 @@ fn an_extra_cost_changes_no_goods_only_the_figures() {
     assert!(same > 300 && dropped > 50, "{same} {dropped}");
 }
 
+mod assets;
 mod contracts;
 mod retry;

@@ -3,12 +3,12 @@
 
 use super::Unsaved;
 use super::{
-    CONFIG_FILE, Character, Endpoints, LOCK_FILE, Logins, Pkce, RefreshStore, Saved, Session,
-    SsoConfig, SsoError, TOKEN_FILE, authorize_url, character_of, exchange_code, http_client,
-    name_of, new_state, read_callback,
+    ASSETS_SCOPE, CONFIG_FILE, Character, Endpoints, GRANTS_SCOPE, LOCK_FILE, Logins, Pkce,
+    RefreshStore, Saved, Session, SsoConfig, SsoError, TOKEN_FILE, authorize_url, character_of,
+    exchange_code, http_client, name_of, new_state, read_callback, scopes_of,
 };
 use crate::Paths;
-use crate::format::{cut, printable};
+use crate::format::{cut, json_problem, printable};
 use crate::text_store::{FileStore, TextStore};
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -398,18 +398,6 @@ pub async fn finish_refreshes() {
     }
 }
 
-/// What is wrong with a JSON text, without any of the text: its kind and where.
-fn json_problem(error: &serde_json::Error) -> String {
-    use serde_json::error::Category;
-    let kind = match error.classify() {
-        Category::Io => "it could not be read",
-        Category::Syntax => "it is not JSON",
-        Category::Data => "a field is missing or of the wrong kind",
-        Category::Eof => "it ends too soon",
-    };
-    format!("{kind}, at line {} column {}", error.line(), error.column())
-}
-
 impl RefreshStore for TokenFile {
     /// A new login replaces a damaged file, which no other could use; a refreshed one does not,
     /// and the damage is said.
@@ -474,6 +462,34 @@ pub fn open(
         sessions.push(session);
     }
     Ok(sessions)
+}
+
+/// The saved logins, read again at each use, as [`open`] reads them: a session of a login read
+/// again as it was is used again, with its access token. One is shared by the waypoints and the
+/// scans that read assets, so that a character has one session in a program, and one refresh of
+/// its token at a time.
+pub struct SavedLogins {
+    paths: Paths,
+    kept: std::sync::Mutex<Vec<Arc<Session<TokenFile>>>>,
+}
+
+impl SavedLogins {
+    pub fn new(paths: Paths) -> Self {
+        Self {
+            paths,
+            kept: std::sync::Mutex::default(),
+        }
+    }
+
+    /// A session for each character logged in, in their order, as [`open`] gives them.
+    pub fn open(&self) -> Result<Vec<Arc<Session<TokenFile>>>, SsoError> {
+        let mut kept = self
+            .kept
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *kept = open(&self.paths, &kept)?;
+        Ok(kept.clone())
+    }
 }
 
 /// The listeners the callback comes to: 127.0.0.1 and, where the host has IPv6, ::1, at one port.
@@ -566,9 +582,13 @@ pub async fn login(paths: &Paths) -> Result<String, SsoError> {
         .iter()
         .position(|kept| kept.same_as(&saved))
         .map_or(logins.characters.len(), |at| at + 1);
+    let lacking = match saved.holds_scope(ASSETS_SCOPE) {
+        true => String::new(),
+        false => format!(" Its login does not hold the scope {ASSETS_SCOPE}: {GRANTS_SCOPE}."),
+    };
     Ok(format!(
         "Logged in to EVE{}. It is number {number} of {} logged in, kept in {}; --list lists \
-         them, and --logout {number} logs this one out.",
+         them, and --logout {number} logs this one out.{lacking}",
         named(saved.character.as_ref()),
         match logins.characters.len() {
             1 => "the one character".to_string(),
@@ -579,6 +599,8 @@ pub async fn login(paths: &Paths) -> Result<String, SsoError> {
 }
 
 /// `--list`: the characters logged in, a line each with its number and name, or how to log in.
+/// A character whose login lacks the assets scope (ADR 0037) says so on its line, with the
+/// `--login` that grants it.
 pub fn list(paths: &Paths) -> Result<String, SsoError> {
     let logins = TokenFile::in_dir(&paths.data).logins()?;
     if logins.characters.is_empty() {
@@ -588,7 +610,17 @@ pub fn list(paths: &Paths) -> Result<String, SsoError> {
         .characters
         .iter()
         .enumerate()
-        .map(|(at, saved)| format!("{:>2}  {}", at + 1, name_of(saved.character.as_ref())))
+        .map(|(at, saved)| {
+            let lacking = match saved.holds_scope(ASSETS_SCOPE) {
+                true => String::new(),
+                false => format!("  (without the scope {ASSETS_SCOPE}: {GRANTS_SCOPE})"),
+            };
+            format!(
+                "{:>2}  {}{lacking}",
+                at + 1,
+                name_of(saved.character.as_ref())
+            )
+        })
         .collect();
     Ok(lines.join("\n"))
 }
@@ -639,6 +671,7 @@ pub async fn login_with(
         let saved = Saved {
             refresh_token,
             character: character_of(&tokens.access_token),
+            scopes: scopes_of(&tokens.access_token),
         };
         store.save(&saved, None)?;
         Ok(saved)

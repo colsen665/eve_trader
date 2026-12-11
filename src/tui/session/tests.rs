@@ -40,6 +40,15 @@ impl View {
     }
 
     async fn with_statics(name: &str, statics: StaticData) -> Self {
+        Self::with_logins(name, statics, |_, _| crate::engine::Logins::None).await
+    }
+
+    /// The same, reading the assets of the characters `logins` makes.
+    async fn with_logins(
+        name: &str,
+        statics: StaticData,
+        logins: impl FnOnce(&TestMarket, &std::path::Path) -> crate::engine::Logins,
+    ) -> Self {
         let dir = scratch_dir(&format!("session_{name}"));
         let market = TestMarket::start().await;
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -51,7 +60,9 @@ impl View {
             bearer_https_only: false,
             ..EsiConfig::default()
         });
-        let engine = Arc::new(Engine::new(statics, Arc::new(client), &dir.join("data")));
+        let logins = logins(&market, &dir);
+        let engine = Engine::new(statics, Arc::new(client), &dir.join("data")).with_logins(logins);
+        let engine = Arc::new(engine);
         Self {
             app: App::new(Settings::default()),
             session: Session::new(engine, dir.join("config"), sender),
@@ -477,6 +488,93 @@ async fn the_contracts_flag_of_the_form_scans_with_contracts_and_the_scan_report
 }
 
 #[tokio::test]
+async fn the_market_flag_of_the_form_searches_in_memory_and_leaves_the_contracts_the_only_source() {
+    let mut view = View::new("market_flag").await;
+    put_contract(&view, 7, "Cheap");
+    view.fill(Field::From, "S1");
+    view.fill(Field::To, "S4");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    // The market is on until it is turned off, and contracts until they are turned on.
+    view.app.form.as_mut().unwrap().focus = Field::Contracts;
+    view.type_text(" ");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert!(!view.saved().has(Field::Market), "on, and nothing is kept");
+    let row = view.app.selected_row().unwrap();
+    assert!(!row.deal.lines.is_empty() && row.deal.lots.len() == 1);
+    // The names of the stations are fetched after the deals.
+    view.named().await;
+    let before = view.requests();
+    view.press(KeyCode::Char('f'));
+    let form = view.app.form.as_mut().unwrap();
+    assert!(form.is_on(Field::Market));
+    form.focus = Field::Market;
+    view.type_text(" ");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Search), "not a scan");
+    view.idle().await;
+    assert_eq!(view.requests(), before, "nothing was fetched");
+    assert!(view.saved().has(Field::Market), "kept for the next run");
+    let results = view.app.results.as_ref().unwrap();
+    assert!(!results.options.params.market && results.options.query.contracts);
+    let row = view.app.selected_row().unwrap();
+    assert!(row.deal.lines.is_empty(), "no market line");
+    assert_eq!(row.deal.lots.len(), 1, "the contract is bought");
+    // Turned on again, the market's goods are back, in memory too.
+    view.press(KeyCode::Char('f'));
+    view.app.form.as_mut().unwrap().focus = Field::Market;
+    view.type_text(" ");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    assert_eq!(view.requests(), before);
+    assert!(!view.app.selected_row().unwrap().deal.lines.is_empty());
+    assert!(!view.saved().has(Field::Market));
+}
+
+#[tokio::test]
+async fn with_no_source_on_a_scan_sends_nothing_and_says_so_and_a_search_in_memory_finds_none() {
+    let mut view = View::new("no_source").await;
+    view.fill(Field::From, "S1");
+    view.fill(Field::To, "S4");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.app.form.as_mut().unwrap().focus = Field::Market;
+    view.type_text(" ");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, None);
+    let form = view.app.form.as_ref().unwrap();
+    let note = form.note.as_deref().unwrap_or_default();
+    assert!(note.starts_with("no source is on"), "{note}");
+    assert_eq!(view.requests(), 0, "the server was not asked");
+    assert!(!view.dir.join("config").exists(), "and nothing is kept");
+    // What is in memory answers with no deal and the same words.
+    let mut view = View::with_deals("no_source_memory").await;
+    let before = view.requests();
+    view.press(KeyCode::Char('f'));
+    view.app.form.as_mut().unwrap().focus = Field::Market;
+    view.type_text(" ");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Search));
+    view.idle().await;
+    assert_eq!(view.requests(), before);
+    assert!(view.app.results.as_ref().unwrap().rows.is_empty());
+    assert!(
+        view.status().contains("No source is on"),
+        "{}",
+        view.status()
+    );
+    // Other places with no source are a scan, which is refused as the first was.
+    view.press(KeyCode::Char('f'));
+    view.fill(Field::To, "S2");
+    view.press(KeyCode::Enter);
+    assert!(view.app.job.is_none());
+    let note = view.app.form.as_ref().and_then(|form| form.note.clone());
+    assert!(note.unwrap().starts_with("no source is on"));
+    assert_eq!(view.requests(), before);
+}
+
+#[tokio::test]
 async fn failed_contract_pages_and_stopped_item_requests_are_warnings_of_the_search() {
     let view = View::with_deals("contracts_warn").await;
     let loaded = view.session.data.clone().unwrap();
@@ -502,6 +600,29 @@ async fn failed_contract_pages_and_stopped_item_requests_are_warnings_of_the_sea
         found.warnings
     );
     assert!(found.warnings[1].contains("40 contracts wait"));
+}
+
+#[tokio::test]
+async fn assets_off_are_answered_from_memory_and_on_only_where_the_scan_read_them() {
+    let view = View::with_deals("assets_memory").await;
+    let mut options = view.app.results.as_ref().unwrap().options.clone();
+    let held = |options: &Options| view.session.in_memory(options).is_some();
+    assert!(held(&options));
+    // The scan read no assets: a search with them scans again.
+    options.query.assets = true;
+    options.params.assets = true;
+    assert!(!held(&options));
+    // One that read them answers with them, and without them.
+    let data = view.session.data.clone().unwrap();
+    {
+        let mut data = data.write().unwrap();
+        data.query.assets = true;
+        data.assets = Some(crate::engine::AssetScan::default());
+    }
+    assert!(held(&options));
+    options.query.assets = false;
+    options.params.assets = false;
+    assert!(held(&options));
 }
 
 #[tokio::test]
@@ -1794,6 +1915,7 @@ async fn a_row_stays_as_it_was_shown_when_nothing_could_be_fetched() {
         left_out: None,
         replaced: false,
         unreplaced: BTreeSet::new(),
+        assets_problem: None,
     };
     let options = view.app.results.as_ref().unwrap().options.clone();
     let after = row.rechecked(found, &options, &view.session.engine, TAKEN);
@@ -1833,6 +1955,7 @@ async fn a_recheck_reports_a_change_in_a_contract_as_one_in_a_line() {
         left_out: None,
         replaced: true,
         unreplaced: BTreeSet::new(),
+        assets_problem: None,
     };
     let engine = &view.session.engine;
     let same = row.rechecked(found(vec![lot.clone()]), &options, engine, TAKEN);
@@ -2731,6 +2854,7 @@ fn rechecked_by(view: &View, found: &[&str]) -> Row {
             problems: vec![format!("problem {number}")],
             replaced: *what != "failed",
             unreplaced: BTreeSet::new(),
+            assets_problem: None,
         };
         let at = 100 * (number as i64 + 1);
         rechecked = rechecked.rechecked(found, &options, &view.session.engine, at);
@@ -4027,6 +4151,7 @@ async fn a_recheck_names_the_items_of_a_contract_that_came_into_the_deal() {
         left_out: None,
         replaced: true,
         unreplaced: BTreeSet::new(),
+        assets_problem: None,
     };
     let options = view.app.results.as_ref().unwrap().options.clone();
     let after = row.rechecked(found, &options, &view.session.engine, TAKEN);
@@ -4164,6 +4289,7 @@ fn login_of(
             id,
             name: name.to_string(),
         }),
+        scopes: None,
     };
     let store = TokenFile::in_dir(&view.dir.join("data"));
     // A refused refresh is sent once more after a pause, shorter here.
@@ -4432,7 +4558,8 @@ async fn without_a_login_source_the_key_says_how_to_log_in_and_changes_nothing_e
 async fn with_nothing_saved_the_key_says_how_to_log_in_and_changes_nothing_else() {
     let mut view = with_favorites("waypoint_nothing_saved", &[(1, 4)]).await;
     let paths = paths_in("waypoint_nothing_saved_files");
-    view.session.waypoints = Run::with_login(Login::Files(paths));
+    view.session.waypoints =
+        Run::with_login(Login::Files(Arc::new(crate::sso::SavedLogins::new(paths))));
     says_how_to_log_in(view).await;
 }
 
@@ -4443,10 +4570,12 @@ async fn with_a_login_but_no_sso_json_the_key_says_how_to_log_in_and_changes_not
     let saved = Saved {
         refresh_token: "refresh-1".to_string(),
         character: None,
+        scopes: None,
     };
     std::fs::create_dir_all(&paths.data).unwrap();
     sso::RefreshStore::save(&TokenFile::in_dir(&paths.data), &saved, None).unwrap();
-    view.session.waypoints = Run::with_login(Login::Files(paths));
+    view.session.waypoints =
+        Run::with_login(Login::Files(Arc::new(crate::sso::SavedLogins::new(paths))));
     says_how_to_log_in(view).await;
 }
 
@@ -4890,4 +5019,420 @@ async fn a_group_dialog_applies_its_fields_together_and_leaves_the_rest() {
     assert_eq!(settings.get(Field::Budget), Some("2B"));
     assert_eq!(settings.get(Field::From), Some("S1"));
     assert_eq!(settings.get(Field::MinProfit), Some("0"));
+}
+
+#[tokio::test]
+async fn with_no_source_a_bid_filter_that_needs_the_asks_fetches_nothing_and_says_so() {
+    // The same change with the market on fetches the sell orders it compares with.
+    let asks = |view: &mut View| {
+        view.market.change(|state| {
+            state.orders.push((2, order(31, Side::Sell, 1, 4, 21.0, 5)));
+        });
+    };
+    let mut view = View::new("no_source_asks_control").await;
+    asks(&mut view);
+    let mut view = View::with_deals_in(view).await;
+    view.named().await;
+    view.press(KeyCode::Char('v'));
+    view.fill(Field::MaxSpread, "10");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Extend), "a book is fetched");
+    view.idle().await;
+    // With no source on, nothing is fetched and the status says so.
+    let mut view = View::new("no_source_asks").await;
+    asks(&mut view);
+    let mut view = View::with_deals_in(view).await;
+    view.named().await;
+    view.press(KeyCode::Char('f'));
+    view.app.form.as_mut().unwrap().focus = Field::Market;
+    view.type_text(" ");
+    view.press(KeyCode::Enter);
+    view.idle().await;
+    let before = view.requests();
+    view.press(KeyCode::Char('v'));
+    view.fill(Field::MaxSpread, "10");
+    view.press(KeyCode::Enter);
+    assert_eq!(view.app.job, Some(Job::Search), "not a fetch");
+    view.idle().await;
+    assert_eq!(view.requests(), before, "nothing was fetched");
+    assert!(
+        view.status().starts_with("No source is on"),
+        "{}",
+        view.status()
+    );
+    // `s` searches again with the same words and no request, and `i` is refused.
+    view.press(KeyCode::Char('s'));
+    view.idle().await;
+    assert!(
+        view.status().starts_with("No source is on"),
+        "{}",
+        view.status()
+    );
+    view.press(KeyCode::Char('i'));
+    assert_eq!(view.app.job, None);
+    assert!(
+        view.status().starts_with("no source is on"),
+        "{}",
+        view.status()
+    );
+    assert_eq!(view.requests(), before);
+}
+
+#[tokio::test]
+async fn with_no_source_r_on_a_favorite_the_search_did_not_cover_is_refused_and_fetches_nothing() {
+    let mut view = View::new("no_source_favorite").await;
+    uncovered(&mut view, &[]).await;
+    let favorite = view.app.selected_favorite().unwrap().clone();
+    assert!(!view.app.is_covered(&favorite));
+    view.app.settings.set_flag(Field::Market, false);
+    view.press(KeyCode::Char('s'));
+    view.idle().await;
+    assert!(!view.app.results.as_ref().unwrap().options.has_source());
+    let before = view.requests();
+    view.press(KeyCode::Char('M'));
+    assert_eq!(view.app.listing, Listing::Favorites);
+    view.press(KeyCode::Char('r'));
+    assert_eq!(view.app.job, None);
+    assert!(
+        view.status().starts_with("no source is on"),
+        "{}",
+        view.status()
+    );
+    assert_eq!(view.requests(), before);
+}
+
+/// A login of character `id`, `Pilot <id>`, with the assets scope, whose refresh token the test
+/// market's token endpoint does not know, so that its refresh fails.
+fn unknown_login(
+    market: &TestMarket,
+    dir: &std::path::Path,
+    id: u64,
+) -> Arc<crate::sso::Session<crate::sso::TokenFile>> {
+    use crate::sso::{ASSETS_SCOPE, Character, Endpoints, Saved, SsoConfig, TokenFile};
+    Arc::new(crate::sso::Session::new(
+        SsoConfig {
+            client_id: "0123456789abcdef".to_string(),
+            port: 8642,
+        },
+        Endpoints {
+            authorize: "https://sso.invalid/v2/oauth/authorize/".to_string(),
+            token: format!("{}/v2/oauth/token", market.server.base),
+        },
+        TokenFile::in_dir(dir),
+        Saved {
+            refresh_token: format!("refresh-{id}"),
+            character: Some(Character {
+                id,
+                name: format!("Pilot {id}"),
+            }),
+            scopes: Some(vec![ASSETS_SCOPE.to_string()]),
+        },
+        crate::sso::client(false),
+    ))
+}
+
+/// Scans from system 1 to system 4 with the *Assets* box on, as the form's space turns it on, and
+/// the *Market* box off where `market_off`.
+async fn scan_with_assets(view: &mut View, market_off: bool) {
+    view.fill(Field::From, "S1");
+    view.fill(Field::To, "S4");
+    view.fill(Field::Cargo, "1000");
+    view.fill(Field::MinProfit, "0");
+    view.app.form.as_mut().unwrap().focus = Field::Assets;
+    assert!(!view.app.form.as_ref().unwrap().is_on(Field::Assets));
+    view.type_text(" ");
+    if market_off {
+        view.app.form.as_mut().unwrap().focus = Field::Market;
+        view.type_text(" ");
+    }
+    view.press(KeyCode::Enter);
+    view.idle().await;
+}
+
+#[tokio::test]
+async fn the_assets_box_with_no_character_logged_in_says_so_and_goes_on_with_the_market() {
+    let mut view = View::new("assets_no_login").await;
+    scan_with_assets(&mut view, false).await;
+    assert!(view.saved().has(Field::Assets), "kept for the next run");
+    // The market's deals are listed as without assets.
+    let results = view.app.results.as_ref().unwrap();
+    assert!(results.options.query.assets);
+    assert!(!results.rows.is_empty());
+    assert!(results.rows.iter().all(|row| row.deal.assets.is_none()));
+    // The scan screen has what was read, the warnings line above the list says why, and the log
+    // keeps both.
+    let scan = view
+        .app
+        .scan
+        .assets
+        .as_ref()
+        .expect("the scan screen's step");
+    let lines = scan.lines();
+    assert_eq!(lines[0], "Assets: none were read");
+    assert!(
+        lines[1].starts_with("warning: no character is logged in"),
+        "{lines:?}"
+    );
+    assert!(
+        results
+            .warnings
+            .iter()
+            .any(|it| it.starts_with("no character is logged in")),
+        "{:?}",
+        results.warnings
+    );
+    let log: Vec<&String> = view.app.log.iter().collect();
+    for line in &lines {
+        assert!(log.contains(&line), "{line} is not in the log {log:?}");
+    }
+}
+
+#[tokio::test]
+async fn two_characters_whose_refresh_fails_are_each_said_on_the_screen_and_in_the_log_and_the_scan_goes_on()
+ {
+    let logins = |market: &TestMarket, dir: &std::path::Path| {
+        let sessions = vec![unknown_login(market, dir, 8), unknown_login(market, dir, 9)];
+        crate::engine::Logins::Open(sessions)
+    };
+    let mut view = View::with_logins("assets_two_failed", statics(), logins).await;
+    scan_with_assets(&mut view, false).await;
+    assert!(
+        !view.app.results.as_ref().unwrap().rows.is_empty(),
+        "the market goes on"
+    );
+    let scan = view
+        .app
+        .scan
+        .assets
+        .clone()
+        .expect("the scan screen's step");
+    let lines = scan.lines();
+    assert_eq!(
+        lines[0],
+        "Assets: read for 0 of 2 characters, 0 units at 0 places at the sources"
+    );
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    for (line, name) in lines[1..].iter().zip(["Pilot 8", "Pilot 9"]) {
+        let said = format!("warning: the assets of {name} were not read: ");
+        assert!(line.starts_with(&said), "{line}");
+    }
+    let log: Vec<String> = view.app.log.iter().cloned().collect();
+    for line in &lines {
+        assert!(log.contains(line), "{line} is not in the log {log:?}");
+    }
+    let warnings = &view.app.results.as_ref().unwrap().warnings;
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|it| it.starts_with("the assets of "))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn r_on_a_deal_with_assets_reads_them_again_and_says_which_are_fewer_or_gone() {
+    use crate::esi::test_server::{Assets, asset_json};
+    let logins = |market: &TestMarket, dir: &std::path::Path| {
+        crate::engine::Logins::Open(vec![unknown_login(market, dir, 7)])
+    };
+    let mut view = View::with_logins("assets_recheck", statics(), logins).await;
+    let at = 60_000_001;
+    let hold = |view: &View, quantity: Option<i64>| {
+        view.market.change(|state| {
+            let record = quantity
+                .map(|quantity| asset_json(1, 1, quantity, (at, "station"), "Hangar", false));
+            state.assets = vec![Assets::new(
+                7,
+                "access-7",
+                vec![record.into_iter().collect()],
+            )];
+        });
+    };
+    view.market.change(|state| {
+        state
+            .orders
+            .push((1, order(31, Side::Buy, 1, 1, 12.0, 100)));
+        state
+            .access
+            .insert("refresh-7".to_string(), "access-7".to_string());
+    });
+    hold(&view, Some(30));
+    scan_with_assets(&mut view, true).await;
+    let found = view
+        .app
+        .results
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .position(|row| row.deal.character() == Some(7))
+        .unwrap_or_else(|| {
+            panic!(
+                "{:?} {:?}",
+                view.app.scan.assets,
+                view.app.results.as_ref().unwrap().warnings
+            )
+        });
+    view.app.selected = found;
+    assert_eq!(view.app.selected_row().unwrap().asset_items, ["T1"]);
+    assert_eq!(view.app.scan.assets.as_ref().unwrap().units, 30);
+    // Nothing changed: re-checked, and the assets were asked for once more.
+    let before = view
+        .market
+        .targets(0)
+        .iter()
+        .filter(|it| it.contains("/assets/"))
+        .count();
+    view.press(KeyCode::Char('r'));
+    let title = view.status();
+    assert_eq!(
+        title,
+        "Re-checking 1 item with 4 requests, 1 of them for the assets of Pilot 7, about 8 tokens"
+    );
+    view.idle().await;
+    let asked = view
+        .market
+        .targets(0)
+        .iter()
+        .filter(|it| it.contains("/assets/"))
+        .count();
+    assert_eq!(asked, before + 1);
+    assert_eq!(
+        view.app
+            .selected_row()
+            .unwrap()
+            .checked
+            .as_ref()
+            .unwrap()
+            .state,
+        State::Same
+    );
+    assert!(view.status().starts_with("Re-checked"), "{}", view.status());
+    // The title counts a request for each page that the scan read of the assets.
+    {
+        let data = view.session.data.clone().unwrap();
+        let mut held = data.write().unwrap();
+        let scan = held.assets.as_mut().unwrap();
+        assert_eq!(scan.pages_of("Pilot 7"), Some(1));
+        scan.characters[0].1.as_mut().unwrap().pages = 3;
+    }
+    view.press(KeyCode::Char('r'));
+    assert_eq!(
+        view.status(),
+        "Re-checking 1 item with 6 requests, 3 of them for the assets of Pilot 7, about 12 tokens"
+    );
+    view.idle().await;
+    // Assets that cannot be read again leave the figures as the scan had them: partly re-checked.
+    view.market
+        .change(|state| state.assets[0].failing = vec![(1, 403)]);
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    let checked = row.checked.as_ref().unwrap();
+    assert_eq!(checked.state, State::Partly);
+    assert!(checked.problems.is_empty(), "the listings are not blamed");
+    let said = checked.assets_problem.as_deref().unwrap();
+    assert!(
+        said.starts_with("The assets of Pilot 7 could not be read again: "),
+        "{said}"
+    );
+    assert_eq!(row.deal.assets.as_ref().unwrap().lines[0].units, 30);
+    assert_eq!(
+        view.status(),
+        "Re-checked, nothing changed in them. The assets could not be read again, see the details"
+    );
+    view.market.change(|state| state.assets[0].failing.clear());
+    // Fewer: 10 of the 30 are left.
+    hold(&view, Some(10));
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    let checked = row.checked.as_ref().unwrap();
+    assert_eq!(checked.state, State::Changed);
+    assert_eq!(checked.assets.len(), 1);
+    assert_eq!(row.deal.assets.as_ref().unwrap().lines[0].units, 10);
+    assert!(
+        view.status().contains("1 asset changed"),
+        "{}",
+        view.status()
+    );
+    // Gone: none are left, and with the market off nothing else is carried, so the deal is gone
+    // and keeps its figures from before.
+    hold(&view, None);
+    view.press(KeyCode::Char('r'));
+    view.idle().await;
+    let row = view.app.selected_row().unwrap();
+    let checked = row.checked.as_ref().unwrap();
+    assert_eq!(checked.state, State::Gone);
+    assert!(
+        checked
+            .assets
+            .iter()
+            .any(|(_, change)| change.after.is_none())
+    );
+    assert_eq!(row.deal.assets.as_ref().unwrap().lines[0].units, 10);
+    assert!(view.status().contains("it is gone"), "{}", view.status());
+}
+
+#[test]
+fn what_a_recheck_says_of_the_assets_agrees_with_every_count() {
+    use crate::deals::change::{AssetChange, Change, Figures};
+    use crate::tui::test_support::{checked, with_assets};
+    let asset = |type_id| {
+        let change = AssetChange {
+            type_id,
+            before: None,
+            after: None,
+        };
+        (format!("Asset {type_id}"), change)
+    };
+    let said = |assets: usize, items: usize, unread: bool| {
+        let mut row = with_assets();
+        let mut found = checked(State::Changed);
+        found.assets = (0..assets as i32).map(asset).collect();
+        found.changes = (0..items as i32)
+            .map(|id| {
+                let none = Change {
+                    type_id: id,
+                    before: None::<Figures>,
+                    after: None::<Figures>,
+                };
+                (format!("Item {id}"), none)
+            })
+            .collect();
+        if unread {
+            found.assets_problem =
+                Some("The assets of Pilot could not be read again: refused".into());
+        }
+        row.checked = Some(found);
+        said_of(&row, 3)
+    };
+    let profit = ", profit 50.0M to 40.0M";
+    assert_eq!(
+        said(1, 0, false).0,
+        format!("Re-checked, 1 asset changed{profit}")
+    );
+    assert_eq!(
+        said(2, 0, false).0,
+        format!("Re-checked, 2 assets changed{profit}")
+    );
+    assert_eq!(
+        said(2, 1, false).0,
+        format!("Re-checked, 1 item and 2 assets changed{profit}")
+    );
+    assert_eq!(
+        said(1, 3, false).0,
+        format!("Re-checked, 3 items and 1 asset changed{profit}")
+    );
+    // The assets that were not read are named apart from the listings, and are a problem.
+    let (text, problem) = said(1, 0, true);
+    assert_eq!(
+        text,
+        format!(
+            "Re-checked, 1 asset changed{profit}. The assets could not be read again, see the details"
+        )
+    );
+    assert!(problem);
+    assert!(!text.contains("listing"), "{text}");
 }

@@ -20,11 +20,16 @@ fn text(preset: &Preset, field: Field) -> Option<&str> {
 }
 
 #[test]
-fn a_preset_has_the_forms_eighteen_fields_and_no_others() {
-    assert_eq!(FIELDS.len(), 18);
-    // The count of contracts is the last, after the contracts flag (ADR 0030).
-    assert_eq!(FIELDS[17], Field::ContractScanCount);
-    assert_eq!(FIELDS[16], Field::Contracts);
+fn a_preset_has_the_forms_twenty_fields_and_no_others() {
+    assert_eq!(FIELDS.len(), 20);
+    // The count of contracts is the last, after the assets' flag (ADR 0037), which follows the
+    // contracts flag (ADR 0030), which follows the market's flag (ADR 0037), which follows the
+    // structures'.
+    assert_eq!(FIELDS[19], Field::ContractScanCount);
+    assert_eq!(FIELDS[18], Field::Assets);
+    assert_eq!(FIELDS[17], Field::Contracts);
+    assert_eq!(FIELDS[16], Field::Market);
+    assert_eq!(FIELDS[15], Field::Structures);
     // The extra costs follow the collateral (ADR 0034).
     let at = |field| FIELDS.iter().position(|it| *it == field);
     let collateral = at(Field::Collateral).unwrap();
@@ -488,4 +493,101 @@ fn a_preset_is_added_only_where_its_name_is_free() {
     assert!(!presets.add(Preset::new("a", [(Field::Cargo, Value::Text("2".into()))])));
     assert_eq!(presets.len(), 1);
     assert_eq!(text(presets.get(0).unwrap(), Field::Cargo), Some("1"));
+}
+
+#[test]
+fn the_market_is_kept_in_a_preset_and_a_preset_without_it_leaves_it_as_it_was() {
+    let store = MemoryTextStore::default();
+    let mut presets = Presets::default();
+    presets.put(Preset::new("Off", [(Field::Market, Value::Flag(false))]));
+    presets.put(Preset::new("On", [(Field::Market, Value::Flag(true))]));
+    presets.put(Preset::new(
+        "Old",
+        [(Field::Budget, Value::Text("1B".into()))],
+    ));
+    save_to(&store, &presets).unwrap();
+    let file = store.get("presets.json").unwrap().unwrap();
+    assert!(file.contains("\"market\": false"), "{file}");
+    assert!(file.contains("\"market\": true"), "{file}");
+    assert!(!file.contains("no-market"), "{file}");
+    let read = load_from(&store);
+    assert_eq!((&read.presets, &read.note), (&presets, &None));
+    let off = read.presets.named("Off").unwrap();
+    assert_eq!(off.value(Field::Market), Some(&Value::Flag(false)));
+    let none = Settings::default();
+    assert!(!off.over(&none).flag(Field::Market), "market off");
+    let mut base = Settings::default();
+    base.set_flag(Field::Market, false);
+    let on = read.presets.named("On").unwrap();
+    assert!(
+        on.over(&base).flag(Field::Market),
+        "market on over a base that had it off"
+    );
+    // A preset made before the field existed lacks it and keeps what the base has (ADR 0033).
+    let old = read.presets.named("Old").unwrap();
+    assert_eq!(old.value(Field::Market), None);
+    assert!(
+        old.over(&none).flag(Field::Market),
+        "on, as the defaults have it"
+    );
+    assert!(
+        !old.over(&base).flag(Field::Market),
+        "off, as the base had it"
+    );
+    // A value of the wrong type is left out of its preset, which then keeps the base's.
+    store
+        .set(
+            "presets.json",
+            r#"{"presets": [{"name": "W", "fields": {"market": "no"}}]}"#,
+        )
+        .unwrap();
+    let read = load_from(&store);
+    assert_eq!(read.presets.named("W").unwrap().value(Field::Market), None);
+    assert!(read.note.unwrap().contains("market"));
+}
+
+#[test]
+fn assets_are_kept_in_a_preset_and_a_preset_without_them_leaves_them_as_they_were() {
+    let store = MemoryTextStore::default();
+    let mut presets = Presets::default();
+    presets.put(Preset::new("On", [(Field::Assets, Value::Flag(true))]));
+    presets.put(Preset::new("Off", [(Field::Assets, Value::Flag(false))]));
+    presets.put(Preset::new(
+        "Old",
+        [(Field::Budget, Value::Text("1B".into()))],
+    ));
+    save_to(&store, &presets).unwrap();
+    let file = store.get("presets.json").unwrap().unwrap();
+    assert!(file.contains("\"assets\": true"), "{file}");
+    assert!(file.contains("\"assets\": false"), "{file}");
+    let read = load_from(&store);
+    assert_eq!((&read.presets, &read.note), (&presets, &None));
+    let none = Settings::default();
+    let mut on_base = Settings::default();
+    on_base.set_flag(Field::Assets, true);
+    let on = read.presets.named("On").unwrap();
+    assert!(on.over(&none).flag(Field::Assets));
+    let off = read.presets.named("Off").unwrap();
+    assert!(!off.over(&on_base).flag(Field::Assets));
+    // A preset made before the field existed lacks it and keeps what the base has (ADR 0033).
+    let old = read.presets.named("Old").unwrap();
+    assert_eq!(old.value(Field::Assets), None);
+    assert!(
+        !old.over(&none).flag(Field::Assets),
+        "off, as the defaults have it"
+    );
+    assert!(
+        old.over(&on_base).flag(Field::Assets),
+        "on, as the base had it"
+    );
+    // A value of the wrong type is left out of its preset.
+    store
+        .set(
+            "presets.json",
+            r#"{"presets": [{"name": "W", "fields": {"assets": "yes"}}]}"#,
+        )
+        .unwrap();
+    let read = load_from(&store);
+    assert_eq!(read.presets.named("W").unwrap().value(Field::Assets), None);
+    assert!(read.note.unwrap().contains("assets"));
 }

@@ -10,6 +10,29 @@ use super::{Limits, returns};
 pub struct Ask {
     pub price: f64,
     pub units: u64,
+    /// Whether its price is paid in ISK, against the budget. A character's assets are not: their
+    /// price is what they would sell for where they are, which counts in the cost and the return
+    /// and spends nothing (ADR 0037).
+    pub paid: bool,
+}
+
+impl Ask {
+    /// An ask paid for in ISK, as a sell order is.
+    pub fn paid(price: f64, units: u64) -> Self {
+        Self {
+            price,
+            units,
+            paid: true,
+        }
+    }
+
+    /// What a unit takes of the budget.
+    fn spends(&self) -> f64 {
+        match self.paid {
+            true => self.price,
+            false => 0.0,
+        }
+    }
 }
 
 /// A buy order that can be filled at the destination.
@@ -82,6 +105,8 @@ pub struct Fill {
 #[derive(Debug, Clone, Copy)]
 struct Segment {
     ask: f64,
+    /// What a unit takes of the budget: the ask, or nothing for an ask that is not paid.
+    spend: f64,
     ask_index: usize,
     bid: f64,
     bid_index: usize,
@@ -117,13 +142,13 @@ impl Room {
         segment
             .units
             .min(most(self.cargo, volume))
-            .min(most(self.budget, segment.ask))
+            .min(most(self.budget, segment.spend))
             .min(most(self.collateral, segment.bid))
     }
 
     fn take(&mut self, units: u64, volume: f64, segment: &Segment) {
         self.cargo -= units as f64 * volume;
-        self.budget -= units as f64 * segment.ask;
+        self.budget -= units as f64 * segment.spend;
         self.collateral -= units as f64 * segment.bid;
     }
 }
@@ -148,6 +173,7 @@ fn segments(candidate: &Candidate, usable: &[bool], keep: f64, least: f64) -> Ve
         if units > 0 {
             found.push(Segment {
                 ask: offer.price,
+                spend: offer.spends(),
                 ask_index,
                 bid: price,
                 bid_index: index,
@@ -171,6 +197,21 @@ fn segments(candidate: &Candidate, usable: &[bool], keep: f64, least: f64) -> Ve
 /// How much of each limit a unit's profit is set against: m³, cost, and sale value.
 type Weights = [f64; 3];
 
+/// The units taken of each segment of each item.
+type Taken = Vec<Vec<u64>>;
+
+/// The segment after `index` that an item goes on with: the next, where `index` fitted whole, and
+/// else the next whose ask spends no budget, as a character's asset does (ADR 0037), since the
+/// budget may be what stopped it. The ones after a segment that did not fit whole earn less, and
+/// need the same room but the budget.
+fn next_segment(segments: &[Segment], index: usize, whole: bool) -> Option<usize> {
+    let later = index + 1..segments.len();
+    match whole {
+        true => later.into_iter().next(),
+        false => later.into_iter().find(|&at| segments[at].spend == 0.0),
+    }
+}
+
 /// Takes from the items in order of profit per weighted share of the limits, each item's segments
 /// in their order. `only` restricts it to one item.
 fn greedy(
@@ -180,11 +221,11 @@ fn greedy(
     keep: f64,
     weights: Weights,
     only: Option<usize>,
-) -> Vec<u64> {
+) -> Taken {
     let score = |item: usize, segment: &Segment| {
         let part = |each: f64, limit: f64| if limit.is_finite() { each / limit } else { 0.0 };
         let used = weights[0] * part(candidates[item].volume, limits.cargo)
-            + weights[1] * part(segment.ask, limits.budget)
+            + weights[1] * part(segment.spend, limits.budget)
             + weights[2] * part(segment.bid, limits.collateral);
         (segment.bid * keep - segment.ask) / used
     };
@@ -201,25 +242,25 @@ fn greedy(
         })
         .collect();
     let mut room = Room::new(limits);
-    let mut units = vec![0u64; candidates.len()];
+    let mut taken: Taken = segments.iter().map(|it| vec![0; it.len()]).collect();
     while let Some(Open { item, index, .. }) = open.pop() {
         let segment = &segments[item][index];
         let volume = candidates[item].volume;
         let count = room.fits(volume, segment);
         room.take(count, volume, segment);
-        units[item] += count;
-        // An item whose segment did not fit whole is done: the ones after it earn less.
-        if count == segment.units
-            && let Some(next) = segments[item].get(index + 1)
+        taken[item][index] += count;
+        let whole = count == segment.units;
+        if (whole || segment.spend > 0.0)
+            && let Some(next) = next_segment(&segments[item], index, whole)
         {
             open.push(Open {
-                score: score(item, next),
+                score: score(item, &segments[item][next]),
                 item,
-                index: index + 1,
+                index: next,
             });
         }
     }
-    units
+    taken
 }
 
 struct Open {
@@ -247,18 +288,12 @@ impl Ord for Open {
     }
 }
 
-/// The profit of carrying so many units of one item, taken in segment order.
-fn profit_of(segments: &[Segment], mut units: u64, keep: f64) -> f64 {
-    let mut profit = 0.0;
-    for segment in segments {
-        let count = units.min(segment.units);
-        profit += count as f64 * (segment.bid * keep - segment.ask);
-        units -= count;
-        if units == 0 {
-            break;
-        }
-    }
-    profit
+/// The profit of carrying the units `taken` of each segment of one item.
+fn profit_of(segments: &[Segment], taken: &[u64], keep: f64) -> f64 {
+    let pairs = segments.iter().zip(taken);
+    pairs
+        .map(|(segment, &count)| count as f64 * (segment.bid * keep - segment.ask))
+        .sum()
 }
 
 /// Every way to set profit against the limits that exist.
@@ -290,12 +325,12 @@ pub fn fill(candidates: &[Candidate], limits: &Limits, tax: f64, least: f64) -> 
             .zip(&usable)
             .map(|(candidate, usable)| segments(candidate, usable, keep, least))
             .collect();
-        let units = best_units(candidates, &segments, limits, keep)?;
+        let taken = best_units(candidates, &segments, limits, keep)?;
         // A bid is refused a sale below its minimum. It is left out and everything is tried again,
         // since what it freed may go to other items.
         let mut dropped = false;
         for item in 0..candidates.len() {
-            for (index, count) in per_bid(&segments[item], units[item]) {
+            for (index, count) in per_bid(&segments[item], &taken[item]) {
                 if count < candidates[item].bids[index].least() {
                     usable[item][index] = false;
                     dropped = true;
@@ -304,7 +339,7 @@ pub fn fill(candidates: &[Candidate], limits: &Limits, tax: f64, least: f64) -> 
         }
         if !dropped {
             let shares: Vec<Share> = (0..candidates.len())
-                .map(|item| share(&candidates[item], &segments[item], units[item]))
+                .map(|item| share(&candidates[item], &segments[item], &taken[item]))
                 .collect();
             let profit = shares
                 .iter()
@@ -321,17 +356,16 @@ fn best_units(
     segments: &[Vec<Segment>],
     limits: &Limits,
     keep: f64,
-) -> Option<Vec<u64>> {
-    let mut best: Option<(f64, Vec<u64>)> = None;
-    let mut offer = |units: Vec<u64>| {
-        let profit: f64 = units
+) -> Option<Taken> {
+    let mut best: Option<(f64, Taken)> = None;
+    let mut offer = |taken: Taken| {
+        let profit: f64 = taken
             .iter()
             .zip(segments)
-            .filter(|(units, _)| **units > 0)
-            .map(|(units, segments)| profit_of(segments, *units, keep))
+            .map(|(taken, segments)| profit_of(segments, taken, keep))
             .sum();
         if profit > 0.0 && best.as_ref().is_none_or(|(other, _)| profit > *other) {
-            best = Some((profit, units));
+            best = Some((profit, taken));
         }
     };
     for weights in weightings(limits) {
@@ -343,37 +377,36 @@ fn best_units(
         .filter(|item| !segments[*item].is_empty())
         .map(|item| {
             let mut room = Room::new(limits);
-            let mut profit = 0.0;
-            let mut units = 0;
-            for segment in &segments[item] {
+            let mut taken = vec![0; segments[item].len()];
+            let mut at = Some(0);
+            while let Some(index) = at {
+                let segment = &segments[item][index];
                 let count = room.fits(candidates[item].volume, segment);
                 room.take(count, candidates[item].volume, segment);
-                profit += count as f64 * (segment.bid * keep - segment.ask);
-                units += count;
-                if count < segment.units {
-                    break;
-                }
+                taken[index] = count;
+                let whole = count == segment.units;
+                at = (whole || segment.spend > 0.0)
+                    .then(|| next_segment(&segments[item], index, whole))
+                    .flatten();
             }
-            (profit, item, units)
+            (profit_of(&segments[item], &taken, keep), item, taken)
         })
         .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
-    if let Some((_, item, units)) = alone {
-        let mut only = vec![0; candidates.len()];
-        only[item] = units;
+    if let Some((_, item, taken)) = alone {
+        let mut only: Taken = segments.iter().map(|it| vec![0; it.len()]).collect();
+        only[item] = taken;
         offer(only);
     }
     best.map(|(_, units)| units)
 }
 
 /// The units that go to each bid, by its index.
-fn per_bid(segments: &[Segment], mut units: u64) -> Vec<(usize, u64)> {
+fn per_bid(segments: &[Segment], taken: &[u64]) -> Vec<(usize, u64)> {
     let mut found: Vec<(usize, u64)> = Vec::new();
-    for segment in segments {
-        if units == 0 {
-            break;
+    for (segment, &count) in segments.iter().zip(taken) {
+        if count == 0 {
+            continue;
         }
-        let count = units.min(segment.units);
-        units -= count;
         match found.last_mut() {
             Some((index, total)) if *index == segment.bid_index => *total += count,
             _ => found.push((segment.bid_index, count)),
@@ -382,18 +415,15 @@ fn per_bid(segments: &[Segment], mut units: u64) -> Vec<(usize, u64)> {
     found
 }
 
-fn share(candidate: &Candidate, segments: &[Segment], units: u64) -> Share {
+fn share(candidate: &Candidate, segments: &[Segment], taken: &[u64]) -> Share {
     let mut share = Share {
-        units,
+        units: taken.iter().sum(),
         ..Share::default()
     };
-    let mut left = units;
-    for segment in segments {
-        if left == 0 {
-            break;
+    for (segment, &count) in segments.iter().zip(taken) {
+        if count == 0 {
+            continue;
         }
-        let count = left.min(segment.units);
-        left -= count;
         share.cost += count as f64 * segment.ask;
         share.sale += count as f64 * segment.bid;
         share.highest_ask = segment.ask;
@@ -408,7 +438,7 @@ fn share(candidate: &Candidate, segments: &[Segment], units: u64) -> Share {
             },
         });
     }
-    share.bids = per_bid(segments, units)
+    share.bids = per_bid(segments, taken)
         .into_iter()
         .map(|(index, count)| Sold {
             order_id: candidate.bids[index].order_id,
@@ -437,7 +467,7 @@ pub(crate) mod tests {
             volume,
             asks: asks
                 .iter()
-                .map(|&(price, units)| Ask { price, units })
+                .map(|&(price, units)| Ask::paid(price, units))
                 .collect(),
             bids: bids
                 .iter()
@@ -554,6 +584,69 @@ pub(crate) mod tests {
             3
         );
         assert_eq!(of(cargo(7.5)), 7);
+    }
+
+    #[test]
+    fn an_ask_that_is_not_paid_spends_nothing_of_the_budget_and_counts_in_the_profit_and_collateral()
+     {
+        // A character's 5 units at 12 before 100 sell orders at 10 (ADR 0037).
+        let mut one = item(1.0, &[(12.0, 5), (10.0, 100)], &[(30.0, 100, 1)]);
+        one.asks[0].paid = false;
+        let of = |limits| {
+            let fill = fill(std::slice::from_ref(&one), &limits, 0.0, 0.0).unwrap();
+            (fill.shares[0].units, fill.profit)
+        };
+        // A budget of 95 buys 9 of the sell orders; the 5 not paid come as well, and earn 18 each.
+        let budget = Limits {
+            budget: 95.0,
+            ..OPEN
+        };
+        assert_eq!(of(budget), (14, 5.0 * 18.0 + 9.0 * 20.0));
+        // A budget of nothing still carries them.
+        let none = Limits {
+            budget: 0.0,
+            ..OPEN
+        };
+        assert_eq!(of(none), (5, 90.0));
+        // The collateral counts them as any other unit.
+        let collateral = Limits {
+            collateral: 95.0,
+            ..OPEN
+        };
+        assert_eq!(of(collateral), (3, 54.0));
+    }
+
+    #[test]
+    fn an_ask_that_is_not_paid_is_taken_after_sell_orders_the_budget_stopped() {
+        // 50 sell orders at 10, then a character's 5 at 12 (ADR 0037), all wanted at 30: a budget
+        // of 100 buys 10 of the sell orders, and the 5 not paid come after them.
+        let mut one = item(1.0, &[(10.0, 50), (12.0, 5)], &[(30.0, 100, 1)]);
+        one.asks[1].paid = false;
+        let limits = Limits {
+            budget: 100.0,
+            ..OPEN
+        };
+        let fill = fill(std::slice::from_ref(&one), &limits, 0.0, 0.0).unwrap();
+        assert_eq!((fill.shares[0].units, fill.profit), (15, 290.0));
+        let parts: Vec<(usize, u64)> = (fill.shares[0].parts.iter())
+            .map(|part| (part.ask, part.sold.units))
+            .collect();
+        assert_eq!(parts, [(0, 10), (1, 5)]);
+        assert_eq!(fill.shares[0].cost, 160.0);
+        // A paid ask after them is not taken: the budget is spent.
+        one.asks.push(Ask::paid(13.0, 5));
+        let fill = fill_of(&one, &limits);
+        assert_eq!(fill.shares[0].units, 15);
+        // Where the hold stopped the sell orders, the asset does not fit either.
+        let small = Limits {
+            cargo: 10.0,
+            ..limits
+        };
+        assert_eq!(fill_of(&one, &small).shares[0].units, 10);
+    }
+
+    fn fill_of(one: &Candidate, limits: &Limits) -> Fill {
+        fill(std::slice::from_ref(one), limits, 0.0, 0.0).unwrap()
     }
 
     #[test]

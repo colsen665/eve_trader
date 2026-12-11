@@ -71,7 +71,7 @@ pub fn save_to(store: &dyn TextStore, settings: &Settings) -> io::Result<()> {
         .filter_map(|field| {
             let text = settings.get(field)?;
             let value = match field.is_flag() {
-                true => true.into(),
+                true => settings.flag(field).into(),
                 false => text.into(),
             };
             Some((field.key().to_string(), value))
@@ -224,6 +224,51 @@ mod tests {
     }
 
     #[test]
+    fn the_market_is_on_where_the_file_does_not_say_and_off_where_market_is_false() {
+        let dir = scratch_dir("saved_market");
+        let market = |dir: &Path| {
+            let saved = load(dir, &statics());
+            let options = Options::parse(&saved.settings, &statics(), false).unwrap();
+            (
+                saved.settings.flag(Field::Market),
+                options.params.market,
+                saved.note,
+            )
+        };
+        // A file from before the setting says nothing of it, and the market is on.
+        write(
+            &dir,
+            r#"{"structures": true, "to": "S1", "contracts": true}"#,
+        );
+        assert_eq!(market(&dir), (true, true, None));
+        write(&dir, r#"{"market": true}"#);
+        assert_eq!(market(&dir), (true, true, None));
+        write(&dir, r#"{"market": false}"#);
+        assert_eq!(market(&dir), (false, false, None));
+        // A value of the wrong type is left out and said, and the market is on.
+        write(&dir, r#"{"market": "yes"}"#);
+        let (on, searched, note) = market(&dir);
+        assert!(on && searched);
+        assert!(note.unwrap().contains("market has the wrong type"));
+        // A key of an earlier build is not known, and is neither used nor said.
+        write(&dir, r#"{"no-market": true}"#);
+        assert_eq!(market(&dir), (true, true, None));
+        // Saved, it is kept under its positive key where it is off, and a market that is on, turned
+        // off and on again, writes nothing.
+        let mut settings = Settings::default();
+        settings.set_flag(Field::Market, false);
+        save(&dir, &settings).unwrap();
+        let file = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+        assert!(file.contains("\"market\": false"), "{file}");
+        assert_eq!(load(&dir, &statics()).settings, settings);
+        settings.set_flag(Field::Market, true);
+        save(&dir, &settings).unwrap();
+        let file = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+        assert!(!file.contains("market"), "{file}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn contracts_are_off_where_the_file_does_not_say() {
         let dir = scratch_dir("saved_contracts");
         // A file from before the setting, then one that has it on, off, and of the wrong type.
@@ -242,6 +287,29 @@ mod tests {
         let saved = load(&dir, &statics());
         assert!(!saved.settings.has(Field::Contracts));
         assert!(saved.note.unwrap().contains("contracts has the wrong type"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn assets_are_off_where_the_file_does_not_say_and_kept_as_true_where_on() {
+        let dir = scratch_dir("saved_assets");
+        write(&dir, r#"{"contracts": true, "to": "S1"}"#);
+        let saved = load(&dir, &statics());
+        assert!(!saved.settings.has(Field::Assets));
+        assert_eq!(saved.note, None);
+        let mut settings = Settings::default();
+        settings.set_flag(Field::Assets, true);
+        save(&dir, &settings).unwrap();
+        let file = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+        assert!(file.contains("\"assets\": true"), "{file}");
+        let saved = load(&dir, &statics());
+        assert_eq!(saved.settings, settings);
+        let options = Options::parse(&saved.settings, &statics(), false).unwrap();
+        assert!(options.query.assets && options.params.assets);
+        write(&dir, r#"{"assets": "yes"}"#);
+        let saved = load(&dir, &statics());
+        assert!(!saved.settings.has(Field::Assets));
+        assert!(saved.note.unwrap().contains("assets has the wrong type"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

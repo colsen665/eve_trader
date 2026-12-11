@@ -187,6 +187,9 @@ pub struct Query {
     pub contracts: bool,
     /// How many contracts a scan asks the items of, at most, with `contracts` (ADR 0030).
     pub contract_scan_count: usize,
+    /// Whether a scan reads the assets of the characters logged in (ADR 0037). Off by default. The
+    /// search uses them where `Params::assets` says so.
+    pub assets: bool,
 }
 
 impl Default for Query {
@@ -201,6 +204,7 @@ impl Default for Query {
             structures: false,
             contracts: false,
             contract_scan_count: ITEMS_PER_SCAN,
+            assets: false,
         }
     }
 }

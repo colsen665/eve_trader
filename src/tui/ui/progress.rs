@@ -121,6 +121,12 @@ fn entries(app: &App, info: &Info) -> Vec<(&'static str, String, Style)> {
         );
         entries.push(("Contracts", text, plain));
     }
+    if let Some(assets) = &scan.assets {
+        // What was read of the characters' assets, and a line each for what failed (ADR 0037).
+        entries.push(("Assets", assets.summary(), plain));
+        let warnings = assets.warnings().into_iter();
+        entries.extend(warnings.map(|warning| ("", warning, red)));
+    }
     for again in &scan.again {
         if let Progress::Again {
             region,

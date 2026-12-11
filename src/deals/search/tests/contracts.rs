@@ -464,6 +464,7 @@ fn a_contract_and_another_place_with_the_same_bids_are_the_same_haul() {
             total_volume: 10.0,
             flags: Flags::default(),
         }],
+        assets: None,
         as_of: None,
         flags: Flags::default(),
         own_tax: None,
@@ -982,21 +983,64 @@ fn unpruned(setup: &Setup, query: &Query, params: &Params) -> Vec<Deal> {
     best.finish()
 }
 
-/// What rows are compared by: the places, the profit, and the contracts bought.
-fn rows(deals: &[Deal]) -> Vec<(Spot, Spot, u64, Vec<i64>)> {
+/// A row's places, profit, contracts, and character.
+type RowKey = (Spot, Spot, u64, Vec<i64>, Option<u64>);
+
+/// What rows are compared by: the places, the profit, the contracts bought, and whose assets are
+/// carried (ADR 0037).
+fn rows(deals: &[Deal]) -> Vec<RowKey> {
     let row = |deal: &Deal| {
         let lots = deal.lots.iter().map(|lot| lot.contract_id).collect();
-        (deal.from, deal.to, deal.profit.to_bits(), lots)
+        (
+            deal.from,
+            deal.to,
+            deal.profit.to_bits(),
+            lots,
+            deal.character(),
+        )
     };
     deals.iter().map(row).collect()
 }
 
+/// Up to 3 characters' assets, each of up to 5 types at random stations of `systems`, and now and
+/// then at a structure, with the characters' names (ADR 0037).
+fn random_assets(rng: &mut StdRng, setup: &mut Setup, systems: &[i32], stations: i64) {
+    for character in 1..=rng.gen_range(0..=3_u64) {
+        for _ in 0..rng.gen_range(1..=5) {
+            let system = systems[rng.gen_range(0..systems.len())];
+            let location = match rng.gen_bool(0.1) {
+                true => FIRST_STRUCTURE_ID + i64::from(system),
+                false => 60_000_000 + i64::from(system) + 1000 * rng.gen_range(0..stations),
+            };
+            let at = setup.snapshot.assets.entry(location).or_insert_with(|| {
+                crate::market::snapshot::HeldAt {
+                    system,
+                    units: BTreeMap::new(),
+                }
+            });
+            let units = at
+                .units
+                .entry((character, rng.gen_range(1..=5)))
+                .or_default();
+            *units += rng.gen_range(1..=30);
+        }
+        let name = format!("Pilot {character}");
+        setup.snapshot.characters.insert(character, name);
+    }
+}
+
 #[test]
-fn the_bound_of_every_pair_holds_with_contracts_and_pruning_changes_nothing() {
+fn the_bound_of_every_pair_holds_with_contracts_and_assets_and_pruning_changes_nothing() {
     let mut rng = StdRng::seed_from_u64(31);
+    // The assets come from a generator of their own, so that the rest is drawn as before them.
+    let mut assets_rng = StdRng::seed_from_u64(37);
     let (mut checked, mut with_lots, mut mixed, mut lost, mut repackaged) = (0, 0, 0, 0, 0);
-    // Contracts bought with a least return of a unit.
+    // Contracts bought with a least return of a unit, and deals with assets: all, those with a
+    // contract too, and those of assets that cost nothing.
     let mut held = 0;
+    let (mut with_assets, mut assets_and_lots, mut free) = (0, 0, 0);
+    // Characters' fills that `held_pays` skipped.
+    let mut skipped = 0;
     for round in 0..500 {
         let stations = rng.gen_range(1..=3);
         let (statics, systems) = random_world_of(&mut rng, stations);
@@ -1005,13 +1049,15 @@ fn the_bound_of_every_pair_holds_with_contracts_and_pruning_changes_nothing() {
         spread(&mut rng, &mut sells, stations);
         spread(&mut rng, &mut buys, stations);
         let lots = random_contracts(&mut rng, &systems, stations);
-        let setup = with(statics, sells, buys, lots);
+        let mut setup = with(statics, sells, buys, lots);
+        random_assets(&mut assets_rng, &mut setup, &systems, stations);
         let query = random_query(&mut rng);
         let mut params = random_params(&mut rng, round);
         if rng.gen_bool(0.3) {
             params.bids = random_filter(&mut rng);
         }
         params.hide_flagged = rng.gen_bool(0.2);
+        params.assets = assets_rng.gen_bool(0.7);
         let market = setup.market();
         let ends = Ends::find(&query, &setup.graph, &setup.statics);
         let index = Index::new(&market, &ends, &params);
@@ -1035,7 +1081,18 @@ fn the_bound_of_every_pair_holds_with_contracts_and_pruning_changes_nothing() {
                     system: system as u32,
                     jumps: distances[system],
                 };
-                for deal in index.deals(&market, &params, &pair, None) {
+                let deals = index.deals(&market, &params, &pair, None);
+                // Skipping the characters whose assets cannot earn there changes nothing: every
+                // character filled gives the same deals.
+                let lots = index.lots_at(&pair, &params);
+                let mut every = index.deals_with(&market, &params, &pair, None, &lots, None);
+                for held in &index.sources[source].held {
+                    skipped += usize::from(!index.held_pays(held, system));
+                    let found = index.deals_with(&market, &params, &pair, None, &lots, Some(held));
+                    every.extend(found.into_iter().filter(|deal| deal.assets.is_some()));
+                }
+                assert_eq!(deals, every, "round {round}");
+                for deal in deals {
                     checked += 1;
                     with_lots += usize::from(!deal.lots.is_empty());
                     mixed += usize::from(!deal.lots.is_empty() && !deal.lines.is_empty());
@@ -1045,6 +1102,23 @@ fn the_bound_of_every_pair_holds_with_contracts_and_pruning_changes_nothing() {
                         let earns = lot.profit / lot.price;
                         assert!(earns >= params.min_item_roi, "round {round}: {lot:?}");
                         held += usize::from(params.min_item_roi > 0.0);
+                    }
+                    // Each unit of an asset returns the least return too, and its deal is of one
+                    // character, listed only with some of its assets (ADR 0037).
+                    if let Some(assets) = &deal.assets {
+                        assert!(params.assets && !assets.lines.is_empty(), "round {round}");
+                        with_assets += 1;
+                        assets_and_lots += usize::from(!deal.lots.is_empty());
+                        for line in &assets.lines {
+                            assert!(line.units > 0 && line.units <= line.held, "round {round}");
+                            match line.cost > 0.0 {
+                                true => {
+                                    let earns = line.profit / line.cost;
+                                    assert!(earns >= params.min_item_roi * (1.0 - 1e-9) - 1e-9);
+                                }
+                                false => free += 1,
+                            }
+                        }
                     }
                     lost += items().filter(|it| it.left == Some(Left::RigLost)).count();
                     repackaged += items().filter(|it| it.assembled > 0).count();
@@ -1064,9 +1138,11 @@ fn the_bound_of_every_pair_holds_with_contracts_and_pruning_changes_nothing() {
             rows(&unpruned(&setup, &query, &params)),
             "round {round}"
         );
-        // A deal is found again between its two places, as a favorite is (ADR 0031).
+        // A deal is found again between its two places, as a favorite is (ADR 0031), for its
+        // character where it carries one's assets.
         for deal in &found {
-            let again = between(&market, &query, &params, deal.from, deal.to);
+            let pair = (deal.from, deal.to);
+            let again = between_for(&market, &query, &params, pair, deal.character());
             let again = again.unwrap_or_else(|| panic!("round {round}: {deal:?}"));
             assert_eq!(
                 rows(&[again]),
@@ -1077,10 +1153,16 @@ fn the_bound_of_every_pair_holds_with_contracts_and_pruning_changes_nothing() {
     }
     println!(
         "{checked} deals, {with_lots} with contracts, {mixed} of them with market goods, {held} \
-         contracts with a least return of a unit"
+         contracts with a least return of a unit, {with_assets} with assets, {assets_and_lots} of \
+         them with contracts, {free} asset lines at no cost, {skipped} characters' fills skipped"
     );
+    assert!(skipped > 100, "{skipped}");
     assert!(with_lots > 300 && mixed > 100, "{with_lots} {mixed}");
     assert!(held > 100, "{held}");
+    assert!(
+        with_assets > 300 && assets_and_lots > 50 && free > 50,
+        "{with_assets} {assets_and_lots} {free}"
+    );
     // The assembled ships and the rigs taken as fitted are among them.
     assert!(lost > 3 && repackaged > 100, "{lost} {repackaged}");
 }

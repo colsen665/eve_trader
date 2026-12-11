@@ -1,6 +1,6 @@
 //! What is different between a deal and the same haul after a re-check (ADR 0016).
 
-use super::{Deal, Left, Line, Lot};
+use super::{AssetLine, Deal, Left, Line, Lot};
 use crate::deals::fill::Sold;
 
 /// The figures of one item that a person trading it acts on.
@@ -62,6 +62,62 @@ fn differ<T, K: PartialEq + Copy, F: PartialEq>(
         .map(|entry| (key(entry), of(before, key(entry)), of(after, key(entry))))
         .filter(|(_, before, after)| before != after)
         .collect()
+}
+
+/// The figures of one type of a character's assets that a person carrying it acts on (ADR 0037).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AssetFigures {
+    pub units: u64,
+    /// What the character holds of it at the source.
+    pub held: u64,
+    /// What a unit counts as costing.
+    pub value: f64,
+    pub lowest_bid: f64,
+    pub profit: f64,
+}
+
+impl AssetFigures {
+    fn of(line: &AssetLine) -> Self {
+        Self {
+            units: line.units,
+            held: line.held,
+            value: line.value,
+            lowest_bid: line.lowest_bid,
+            profit: line.profit,
+        }
+    }
+}
+
+/// A type of the assets whose figures changed. Without figures before it is new in the cargo, and
+/// without figures after it is no longer in it: gone from the hangar, fewer than are carried, or no
+/// longer worth carrying.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AssetChange {
+    pub type_id: i32,
+    pub before: Option<AssetFigures>,
+    pub after: Option<AssetFigures>,
+}
+
+/// The types of the assets that changed, those of `before` first. `after` is `None` for a haul
+/// that is gone. A deal without assets has none, so assets that are no longer carried are all
+/// reported.
+pub fn asset_changes(before: &Deal, after: Option<&Deal>) -> Vec<AssetChange> {
+    let lines = |deal: Option<&Deal>| -> Vec<AssetLine> {
+        let assets = deal.and_then(|deal| deal.assets.as_ref());
+        assets.map_or_else(Vec::new, |assets| assets.lines.clone())
+    };
+    let found = differ(
+        &lines(Some(before)),
+        &lines(after),
+        |line| line.type_id,
+        AssetFigures::of,
+    );
+    let change = |(type_id, before, after)| AssetChange {
+        type_id,
+        before,
+        after,
+    };
+    found.into_iter().map(change).collect()
 }
 
 /// The figures of a contract that a person buying it acts on: its profit, and for each item, the
@@ -163,6 +219,7 @@ mod tests {
             volume: 1.0,
             lines,
             lots: Vec::new(),
+            assets: None,
             as_of: None,
             flags: Flags::default(),
             own_tax: None,

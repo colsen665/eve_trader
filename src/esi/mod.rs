@@ -1,5 +1,6 @@
 //! A client for EVE Online's ESI: caching, rate limits, retries, and parallel pages.
 
+pub mod assets;
 // The Cache API exists only in the browser; its URLs and times are also checked natively.
 #[cfg(any(target_arch = "wasm32", test))]
 mod browser_store;
@@ -249,6 +250,10 @@ pub struct EsiClient {
     stats: Arc<Mutex<ClientStats>>,
     permits: Semaphore,
     limits: Limits,
+    /// Answers about a character that may be used again ([`page_authorized`](Self::page_authorized)),
+    /// by their URL, whose path names the character: in memory only, never in [`cache`](Self::cache)
+    /// (ADR 0032, ADR 0037).
+    character_answers: Mutex<std::collections::HashMap<String, Entry>>,
 }
 
 /// Adds one to a counter of the stats until dropped.
@@ -310,6 +315,7 @@ impl EsiClient {
             permits: Semaphore::new(config.max_inflight.max(1)),
             stats: Arc::default(),
             limits: Limits::default(),
+            character_answers: Mutex::default(),
             config,
         }
     }
@@ -487,6 +493,64 @@ impl EsiClient {
     ) -> Result<Page<T>, EsiError> {
         self.page_kept(path, &[], number, Freshness::Cached, Some(until))
             .await
+    }
+
+    /// GET page `number` of `path` as the character whose access token `token` is, with the token
+    /// as `Authorization: Bearer`, marked sensitive and not logged. The answer is kept in memory
+    /// only, never in the cache, as a character's location is (ADR 0032, ADR 0037): until its
+    /// `Expires` it answers again without a request, as the cache would with `freshness`, and
+    /// after it is asked for with its ETag. Unlike [`page`](Self::page), a 404 on a later page is
+    /// an error, not the end of the pages. Returns the page and when it stops being current, in
+    /// unix seconds of this machine's clock from its `Expires`.
+    pub(crate) async fn page_authorized<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        number: u32,
+        token: &str,
+        freshness: Freshness,
+    ) -> Result<(Page<T>, i64), EsiError> {
+        let url = self.url(path, &[("page", number.to_string())])?;
+        let key = url.as_str().to_string();
+        let kept = self.character_answers.lock().unwrap().get(&key).cloned();
+        let entry = match kept {
+            // Until its own `Expires`, without the cache's grace.
+            Some(kept)
+                if freshness == Freshness::Cached
+                    && !self.config.expire
+                    && unix_now() < kept.meta.expires =>
+            {
+                self.count(|stats| stats.cache_hits += 1);
+                kept
+            }
+            kept => {
+                let sending = Sending {
+                    etag: kept.as_ref().and_then(|kept| kept.meta.etag.as_deref()),
+                    bearer: Some(token),
+                    ..Sending::default()
+                };
+                let entry = match (self.send(Method::GET, &url, None, sending).await?, kept) {
+                    (Answer::Body(entry), _) => entry,
+                    (Answer::NotModified(meta), Some(kept)) => Entry {
+                        meta: Meta {
+                            etag: meta.etag.or(kept.meta.etag),
+                            modified: meta.modified.or(kept.meta.modified),
+                            pages: meta.pages.or(kept.meta.pages),
+                            expires: meta.expires,
+                            keep_until: None,
+                        },
+                        body: kept.body,
+                    },
+                    (Answer::NotModified(_) | Answer::Status(_), _) => {
+                        return Err(EsiError::UnexpectedNotModified);
+                    }
+                };
+                let mut answers = self.character_answers.lock().unwrap();
+                answers.insert(key, entry.clone());
+                entry
+            }
+        };
+        let expires = entry.meta.expires;
+        Ok((self.page_of(&url, entry, number, false).await?, expires))
     }
 
     /// The page of [`page_until`](Self::page_until) from the cache alone, while it is kept there:

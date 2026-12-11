@@ -50,6 +50,11 @@ pub(crate) struct State {
     pub pilots: std::collections::HashMap<u64, (i32, bool)>,
     /// Parts of the targets that are answered 403, as for a login without the scope.
     pub forbidden: Vec<&'static str>,
+    /// The characters' assets (ADR 0037), each answered for its own character alone.
+    pub assets: Vec<super::test_server::Assets>,
+    /// A stand-in of EVE's token endpoint at `/v2/oauth/token`: the access token it hands out for
+    /// each refresh token. Any other refresh token is refused with `invalid_grant`.
+    pub access: std::collections::HashMap<String, String>,
 }
 
 /// A public item exchange at a station, in ESI's shape as P11-2 read it: issued at `issued` and
@@ -168,6 +173,8 @@ impl TestMarket {
             listing_lifetime: None,
             pilots: std::collections::HashMap::new(),
             forbidden: Vec::new(),
+            assets: Vec::new(),
+            access: std::collections::HashMap::new(),
         }));
         let shared = state.clone();
         let server = Server::start(move |request| answer(&shared.lock().unwrap(), request)).await;
@@ -213,6 +220,38 @@ fn answer(state: &State, request: &Request) -> Reply {
     }
     if state.forbidden.iter().any(|part| target.contains(part)) {
         return Reply::new(403, r#"{"error":"token not valid for scope"}"#).delay(delay);
+    }
+    if target.starts_with("/v2/oauth/token") {
+        let given = url::form_urlencoded::parse(request.body.as_bytes())
+            .find(|(name, _)| name == "refresh_token")
+            .map(|(_, value)| value.into_owned());
+        return match given.and_then(|given| state.access.get(&given)) {
+            Some(access) => Reply::new(
+                200,
+                serde_json::json!({
+                    "access_token": access,
+                    "expires_in": 1199,
+                    "token_type": "Bearer",
+                })
+                .to_string(),
+            )
+            .header("content-type", "application/json"),
+            None => Reply::new(400, r#"{"error":"invalid_grant"}"#)
+                .header("content-type", "application/json"),
+        }
+        .delay(delay);
+    }
+    let path = target.split('?').next().unwrap_or("");
+    if let Some(id) = path
+        .strip_prefix("/characters/")
+        .and_then(|rest| rest.strip_suffix("/assets/"))
+    {
+        let held = state
+            .assets
+            .iter()
+            .find(|assets| assets.character.to_string() == id);
+        let reply = held.and_then(|assets| assets.answer(request));
+        return reply.unwrap_or_else(|| Reply::new(404, "")).delay(delay);
     }
     // A character's location, cached about 5 s, and whether it is in game, about 60 s (recalled,
     // ADR 0032).

@@ -50,7 +50,8 @@ impl Flags {
 /// What the letters mean, for the report and the help.
 pub const LEGEND: &str = "P: a bid above 3 times the average price. 1: a single buy order in the region. \
                           N: a buy order under an hour old. S: a player structure. \
-                          C: buys a public contract, which is no warning.";
+                          C: buys a public contract, which is no warning. \
+                          A: carries a character's assets, which are not bought. The mark is no warning.";
 
 /// Whether a price is far above the average, which is not known for every type.
 pub fn is_far_above(price: f64, average: Option<f64>) -> bool {

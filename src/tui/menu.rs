@@ -5,7 +5,7 @@
 //! To add something to the menu, add an [`Item`] to a [`Level`]. A new kind of leaf is a variant
 //! of [`Leaf`], and the one place that acts on it is `App::menu_act`.
 
-use super::form::FormKind;
+use super::form::{FormKind, OFFERS_ASSETS};
 use crate::options::Field;
 use std::sync::OnceLock;
 
@@ -42,6 +42,12 @@ pub struct Item {
 }
 
 impl Item {
+    /// Whether this is the way to a field the page's form lacks (*Assets*), which that view leaves
+    /// out.
+    fn needs_assets(&self) -> bool {
+        matches!(self.then, Then::Do(Leaf::Field(_, Field::Assets)))
+    }
+
     /// Whether this is a way to presets only, which a view that has none (the page) leaves out: a
     /// leaf for presets, or a level all of whose items are.
     fn needs_presets(&self) -> bool {
@@ -348,7 +354,9 @@ const SOURCES: Level = Level {
     opens: Opens::Group(F),
     items: &[
         field('s', "structures", F, Field::Structures),
+        field('m', "market", F, Field::Market),
         field('c', "contracts", F, Field::Contracts),
+        field('a', "assets", F, Field::Assets),
         field('n', "contract count", F, Field::ContractScanCount),
     ],
 };
@@ -429,9 +437,14 @@ pub const ROOT: Level = Level {
 impl Level {
     /// The items of the level that a view shows, with `presets` saying whether it offers them.
     pub fn items(&self, presets: bool) -> impl Iterator<Item = &Item> {
-        self.items
-            .iter()
+        self.offered()
             .filter(move |item| presets || !item.needs_presets())
+    }
+
+    /// The items of the level that this build offers: not *Assets* where it reads no assets.
+    fn offered(&self) -> impl Iterator<Item = &Item> {
+        let offers = |item: &&Item| OFFERS_ASSETS || !item.needs_assets();
+        self.items.iter().filter(offers)
     }
 
     /// Whether Space opens something here.
@@ -450,8 +463,7 @@ impl Level {
 
     /// The fields of the leaves at or below this level, in the tree's order.
     pub fn fields(&self) -> Vec<Field> {
-        self.items
-            .iter()
+        self.offered()
             .flat_map(|item| match item.then {
                 Then::Do(Leaf::Field(_, field)) => vec![field],
                 Then::Do(_) => Vec::new(),
@@ -582,12 +594,12 @@ mod tests {
         let paths: Vec<String> = all_leaves().into_iter().map(|(path, _)| path).collect();
         for path in [
             "ffp", "ffs", "ftp", "fts", "fws", "fwj", "fhv", "fhb", "fhc", "fcf", "fcj", "fca",
-            "fp", "frd", "fri", "fss", "fsc", "fsn", "vbs", "vbm", "vbn", "vmv", "vms", "vmi",
-            "vd", "po", "ps",
+            "fp", "frd", "fri", "fss", "fsm", "fsc", "fsa", "fsn", "vbs", "vbm", "vbn", "vmv",
+            "vms", "vmi", "vd", "po", "ps",
         ] {
             assert!(paths.contains(&path.to_string()), "{path}");
         }
-        assert_eq!(paths.len(), 27);
+        assert_eq!(paths.len(), 29);
     }
 
     /// The menu after these letters, which must each go down.
@@ -672,6 +684,23 @@ mod tests {
     }
 
     #[test]
+    fn the_sources_level_has_assets_on_a_and_the_page_would_leave_it_out() {
+        // The path to its dialog, `fsa`, is in the list of leaf paths of the tests above.
+        let letters: String = SOURCES.items(true).map(|item| item.key).collect();
+        assert_eq!(letters, "smcan");
+        let fields = SOURCES.fields();
+        assert_eq!(fields.contains(&Field::Assets), OFFERS_ASSETS);
+        // The one item the page's view would drop is the way to *Assets*.
+        let dropped: Vec<char> = SOURCES
+            .items
+            .iter()
+            .filter(|item| item.needs_assets())
+            .map(|item| item.key)
+            .collect();
+        assert_eq!(dropped, ['a']);
+    }
+
+    #[test]
     fn a_path_reads_as_space_and_its_letters() {
         assert_eq!(path_text(&[]), "Space");
         assert_eq!(path_text(&['f', 's']), "Space f s");
@@ -734,10 +763,21 @@ mod tests {
         );
         assert!(found(true, "zzz").is_empty());
         assert_eq!(found(true, "WAY JUMPS").len(), 1);
-        assert_eq!(found(true, "").len(), 27);
-        assert_eq!(found(false, "").len(), 25);
+        assert_eq!(found(true, "").len(), 29);
+        assert_eq!(found(false, "").len(), 27);
         assert_eq!(found(true, "preset").len(), 2);
         assert!(found(false, "preset").is_empty());
+        // Market is the sources' second action, before contracts, and assets follow them.
+        assert_eq!(
+            found(true, "sources"),
+            [
+                "spc f filters > s sources > s structures",
+                "spc f filters > s sources > m market",
+                "spc f filters > s sources > c contracts",
+                "spc f filters > s sources > a assets",
+                "spc f filters > s sources > n contract count",
+            ]
+        );
         assert_eq!(
             found(true, "npc"),
             ["spc v bids > b bids > n NPC buy orders"]
